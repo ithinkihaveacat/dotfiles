@@ -127,16 +127,6 @@ def clean_env(tmp: Path, **overrides: str) -> dict[str, str]:
             "XDG_CACHE_HOME": str(tmp / "xdg-cache"),
             "DAYBRIEF_DIR": str(tmp / "default-store"),
             "DAYBRIEF_CACHE_DIR": str(tmp / "default-cache"),
-            "DAYBRIEF_TASKGO_ROOT": "",
-            "DAYBRIEF_PINBOARD_REPO": "",
-            "DAYBRIEF_PRIVATE_SKILLS": "",
-            "DAYBRIEF_CHALK_URL": "",
-            "DAYBRIEF_CHALK_HOST": "",
-            "DAYBRIEF_CHALK_DB": "",
-            "DAYBRIEF_CALENDAR_ICS": "",
-            "DAYBRIEF_TRIPIT_ICS": "",
-            "DAYBRIEF_OWNER_EMAILS": "",
-            "DAYBRIEF_TIMEZONE": "Europe/London",
             "GEMINI_API_KEY": "",
             "AGENT_OFFLINE": "1",
             "NO_COLOR": "1",
@@ -144,6 +134,61 @@ def clean_env(tmp: Path, **overrides: str) -> dict[str, str]:
     )
     env.update(overrides)
     return env
+
+
+def write_store_config(
+    store: Path,
+    inputs: list[dict[str, Any]],
+    *,
+    owner_emails: list[str] | None = None,
+    timezone: str = "Europe/London",
+    model: str | None = None,
+) -> Path:
+    store.mkdir(parents=True, exist_ok=True)
+    store.chmod(0o700)
+    payload: dict[str, Any] = {
+        "timezone": timezone,
+        "owner_emails": owner_emails or [],
+        "inputs": inputs,
+    }
+    if model:
+        payload["model"] = model
+    cfg_path = store / "config.json"
+    cfg_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    cfg_path.chmod(0o600)
+    return cfg_path
+
+
+def synthetic_inputs(paths: dict[str, Path]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "taskgo",
+            "kind": "taskgo",
+            "path": str(paths["taskgo"]),
+            "description": "Synthetic cycling and workshop projects.",
+        },
+        {
+            "id": "private-skills",
+            "kind": "skills",
+            "path": str(paths["private_skills"]),
+            "description": "Synthetic brand preferences and heating manual.",
+        },
+        {
+            "id": "pinboard",
+            "kind": "pinboard",
+            "path": str(paths["pinboard"]),
+            "description": "Synthetic reading bookmarks.",
+        },
+        {
+            "id": "chalk",
+            "kind": "chalk",
+            "path": str(paths["chalk_db"]),
+            "description": "Synthetic retail markdowns.",
+        },
+    ]
 
 
 @contextlib.contextmanager
@@ -542,7 +587,7 @@ def test_cli_contract_and_doctor(tmp: Path) -> str:
     assert set(init_out["created"]) == {
         "constitution.md",
         "editorial-guidance.md",
-        "config.toml",
+        "config.json",
     }
     const_path = store / "constitution.md"
     guid_path = store / "editorial-guidance.md"
@@ -627,12 +672,21 @@ def test_ics_sanitization_and_rrule(tmp: Path) -> str:
     ics_file = tmp / "synthetic.ics"
     ics_file.write_text("\r\n".join(ics_lines), encoding="utf-8")
 
-    env = clean_env(
-        tmp,
-        DAYBRIEF_DIR=str(store),
-        DAYBRIEF_CALENDAR_ICS=str(ics_file),
-        DAYBRIEF_OWNER_EMAILS="alice@example.test",
+    write_store_config(
+        store,
+        [
+            {
+                "id": "personal-cal",
+                "kind": "ics",
+                "label": "Personal",
+                "path": str(ics_file),
+                "trust": "invite_filtered",
+                "description": "Synthetic personal calendar.",
+            }
+        ],
+        owner_emails=["alice@example.test"],
     )
+    env = clean_env(tmp, DAYBRIEF_DIR=str(store))
     proc = run_cli(
         ["--dir", str(store), "collect", "--date", ref_date, "--json"], env=env
     )
@@ -677,14 +731,8 @@ def test_readonly_sources_and_boundaries(tmp: Path) -> str:
     ref_date = datetime.date(2026, 11, 28)
     paths = build_synthetic_sources(tmp / "ro", ref_date)
     store = tmp / "ro-store"
-    env = clean_env(
-        tmp,
-        DAYBRIEF_DIR=str(store),
-        DAYBRIEF_TASKGO_ROOT=str(paths["taskgo"]),
-        DAYBRIEF_PRIVATE_SKILLS=str(paths["private_skills"]),
-        DAYBRIEF_PINBOARD_REPO=str(paths["pinboard"]),
-        DAYBRIEF_CHALK_DB=str(paths["chalk_db"]),
-    )
+    write_store_config(store, synthetic_inputs(paths))
+    env = clean_env(tmp, DAYBRIEF_DIR=str(store))
     assert "PINBOARD_API_TOKEN" not in env
 
     snap = json.loads(
@@ -821,15 +869,32 @@ def test_http_cache_and_offline_mode(tmp: Path) -> str:
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
 
+    write_store_config(
+        store,
+        [
+            {
+                "id": "home-weather",
+                "kind": "weather",
+                "label": "TestBorough",
+                "latitude": 51.5000,
+                "longitude": -0.1200,
+                "url": f"http://127.0.0.1:{port}/forecast",
+                "description": "Local 7-day forecast.",
+            },
+            {
+                "id": "workshop-cal",
+                "kind": "ics",
+                "label": "Workshop",
+                "url": f"http://127.0.0.1:{port}/feed.ics",
+                "trust": "trusted",
+                "description": "Workshop schedule.",
+            },
+        ],
+    )
     base_env = clean_env(
         tmp,
         DAYBRIEF_DIR=str(store),
         DAYBRIEF_CACHE_DIR=str(cache_dir),
-        DAYBRIEF_WEATHER_URL=f"http://127.0.0.1:{port}/forecast",
-        DAYBRIEF_WEATHER_LAT="51.5000",
-        DAYBRIEF_WEATHER_LON="-0.1200",
-        DAYBRIEF_WEATHER_LABEL="TestBorough",
-        DAYBRIEF_CALENDAR_ICS=f"http://127.0.0.1:{port}/feed.ics",
     )
     try:
         # 1. Uncached URL under AGENT_OFFLINE=1 exits 1 naming AGENT_OFFLINE=0
@@ -878,13 +943,34 @@ def test_http_cache_and_offline_mode(tmp: Path) -> str:
     assert "using cached calendar data (" in offline_hit.stderr, offline_hit.stderr
 
     # 4. A different uncached URL under AGENT_OFFLINE=1 exits 1 naming AGENT_OFFLINE=0
+    other_cfg = tmp / "uncached-config.json"
+    other_cfg.write_text(
+        json.dumps(
+            {
+                "inputs": [
+                    {
+                        "id": "other-cal",
+                        "kind": "ics",
+                        "url": f"http://127.0.0.1:{port}/uncached-other.ics",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    other_cfg.chmod(0o600)
     uncached = run_cli(
-        ["--dir", str(store), "collect", "--date", ref_date, "--json"],
-        env={
-            **base_env,
-            "AGENT_OFFLINE": "1",
-            "DAYBRIEF_CALENDAR_ICS": f"http://127.0.0.1:{port}/uncached-other.ics",
-        },
+        [
+            "--dir",
+            str(store),
+            "--config",
+            str(other_cfg),
+            "collect",
+            "--date",
+            ref_date,
+            "--json",
+        ],
+        env={**base_env, "AGENT_OFFLINE": "1"},
         check=False,
     )
     assert uncached.returncode == 1, uncached.stderr
@@ -1177,16 +1263,16 @@ def setup_populated_store_via_mock_gemini(tmp: Path) -> tuple[Path, str, str, st
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
 
+    write_store_config(
+        store,
+        synthetic_inputs(paths),
+        model="gemini-test-editor",
+    )
     env = clean_env(
         tmp,
         DAYBRIEF_DIR=str(store),
-        DAYBRIEF_TASKGO_ROOT=str(paths["taskgo"]),
-        DAYBRIEF_PRIVATE_SKILLS=str(paths["private_skills"]),
-        DAYBRIEF_PINBOARD_REPO=str(paths["pinboard"]),
-        DAYBRIEF_CHALK_DB=str(paths["chalk_db"]),
         DAYBRIEF_GEMINI_BASE_URL=f"http://127.0.0.1:{port}/v1beta",
         DAYBRIEF_SCOUT_CMD=str(fake_scout),
-        DAYBRIEF_MODEL="gemini-test-editor",
         AGENT_OFFLINE="0",
     )
 
@@ -2047,15 +2133,30 @@ def test_tripit_ics_horizons_and_sanitization(tmp: Path) -> str:
 
     # Also pass the same +150d feed as generic calendar to prove +150d is outside
     # the generic +45d calendar horizon while TripIt's +365d horizon captures it.
-    env = clean_env(
-        tmp,
-        DAYBRIEF_DIR=str(store),
-        DAYBRIEF_TRIPIT_ICS=str(tripit_ics),
-        DAYBRIEF_CALENDAR_ICS=str(tripit_ics),
+    write_store_config(
+        store,
+        [
+            {
+                "id": "tripit",
+                "kind": "tripit_ics",
+                "label": "TripIt",
+                "path": str(tripit_ics),
+                "description": "Confirmed travel itinerary.",
+            },
+            {
+                "id": "cal-mirror",
+                "kind": "ics",
+                "label": "CalendarMirror",
+                "path": str(tripit_ics),
+                "trust": "trusted",
+                "description": "Generic calendar horizon check.",
+            },
+        ],
     )
+    env = clean_env(tmp, DAYBRIEF_DIR=str(store))
     run_cli(["--dir", str(store), "init"], env=env)
     doc = run_cli(["--dir", str(store), "doctor"], env=env)
-    assert "TripIt travel feeds configured: 1" in doc.stdout, doc.stdout
+    assert "Input 'tripit' (tripit_ics): TripIt" in doc.stdout, doc.stdout
 
     snap = json.loads(
         run_cli(
@@ -2394,13 +2495,10 @@ def test_scout_validation_audit_and_single_wave(tmp: Path) -> str:
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
 
+    write_store_config(store, synthetic_inputs(paths))
     env = clean_env(
         tmp,
         DAYBRIEF_DIR=str(store),
-        DAYBRIEF_TASKGO_ROOT=str(paths["taskgo"]),
-        DAYBRIEF_PRIVATE_SKILLS=str(paths["private_skills"]),
-        DAYBRIEF_PINBOARD_REPO=str(paths["pinboard"]),
-        DAYBRIEF_CHALK_DB=str(paths["chalk_db"]),
         DAYBRIEF_GEMINI_BASE_URL=f"http://127.0.0.1:{port}/v1beta",
         DAYBRIEF_SCOUT_CMD=str(fake_scout),
         AGENT_OFFLINE="0",
@@ -2586,15 +2684,17 @@ def test_stage1_deltas_and_twice_daily_briefs(tmp: Path) -> str:
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
 
+    write_store_config(
+        store,
+        [
+            *synthetic_inputs(paths),
+            {"id": "team-cal", "kind": "ics", "path": str(cal_ics)},
+            {"id": "tripit", "kind": "tripit_ics", "path": str(tripit_ics)},
+        ],
+    )
     env = clean_env(
         tmp,
         DAYBRIEF_DIR=str(store),
-        DAYBRIEF_TASKGO_ROOT=str(paths["taskgo"]),
-        DAYBRIEF_PRIVATE_SKILLS=str(paths["private_skills"]),
-        DAYBRIEF_PINBOARD_REPO=str(paths["pinboard"]),
-        DAYBRIEF_CHALK_DB=str(paths["chalk_db"]),
-        DAYBRIEF_CALENDAR_ICS=str(cal_ics),
-        DAYBRIEF_TRIPIT_ICS=str(tripit_ics),
         DAYBRIEF_GEMINI_BASE_URL=f"http://127.0.0.1:{port}/v1beta",
         AGENT_OFFLINE="0",
     )
@@ -2882,37 +2982,77 @@ def test_named_calendars_and_secret_url_hygiene(tmp: Path) -> str:
         encoding="utf-8",
     )
 
+    extra_notes_dir = tmp / "extra-notes"
+    extra_notes_dir.mkdir(parents=True)
+    (extra_notes_dir / "packing.md").write_text("Pack swim goggles\n", encoding="utf-8")
+
     run_cli(["--dir", str(store), "init"], env=clean_env(tmp))
-    cfg_path = store / "config.toml"
-    cfg_path.write_text(
-        'timezone = "Europe/London"\n\n'
-        "[sources]\n"
-        'owner_emails = ["owner@example.test"]\n\n'
-        "[[sources.calendars]]\n"
-        'label = "Personal"\n'
-        f'path = "{personal_ics}"\n'
-        'trust = "invite_filtered"\n\n'
-        "[[sources.calendars]]\n"
-        'label = "Household"\n'
-        f'path = "{household_ics}"\n'
-        'trust = "household"\n\n'
-        "[[sources.calendars]]\n"
-        f'path = "{calname_ics}"\n'
-        'trust = "public"\n',
-        encoding="utf-8",
+    cfg_path = write_store_config(
+        store,
+        [
+            {
+                "id": "personal-cal",
+                "kind": "ics",
+                "label": "Personal",
+                "path": str(personal_ics),
+                "trust": "invite_filtered",
+                "description": "Primary personal calendar with external invites.",
+            },
+            {
+                "id": "household-cal",
+                "kind": "ics",
+                "label": "Household",
+                "path": str(household_ics),
+                "trust": "trusted",
+                "description": "Shared household and clubs calendar.",
+            },
+            {
+                "id": "holidays-cal",
+                "kind": "ics",
+                "path": str(calname_ics),
+                "trust": "trusted",
+                "description": "Background public holidays; mention only when relevant.",
+            },
+            {
+                "id": "trip-notes",
+                "kind": "files",
+                "label": "Trip Notes",
+                "path": str(extra_notes_dir),
+                "description": "Extra read-only packing notes folder.",
+            },
+        ],
+        owner_emails=["owner@example.test"],
     )
-    cfg_path.chmod(0o600)
 
     cfg_env = clean_env(tmp, DAYBRIEF_CACHE_DIR=str(cache_dir))
-    cfg_env.pop("DAYBRIEF_CALENDAR_ICS", None)
-    cfg_env.pop("DAYBRIEF_OWNER_EMAILS", None)
 
     snap_res = run_cli(
         ["--dir", str(store), "collect", "--date", ref_date, "--json"],
         env=cfg_env,
     )
     assert secret_token not in snap_res.stdout
+    assert str(personal_ics) not in snap_res.stdout
+    assert str(extra_notes_dir) not in snap_res.stdout
     snap = json.loads(snap_res.stdout)
+
+    # Verify sanitized inputs[] manifest carries plain-English descriptions and omits paths/URLs
+    inp_by_id = {i["id"]: i for i in snap["inputs"]}
+    assert (
+        inp_by_id["household-cal"]["description"]
+        == "Shared household and clubs calendar."
+    )
+    assert inp_by_id["household-cal"]["browsable_files"] is False
+    assert inp_by_id["trip-notes"]["browsable_files"] is True
+    for i in snap["inputs"]:
+        assert "path" not in i
+        assert "url" not in i
+        assert "headers" not in i
+
+    loaded_cfg = cli.load_config(store)
+    assert "packing.md" in cli.safe_list_source_files(
+        loaded_cfg.file_roots, "trip-notes"
+    )
+
     evs = {e["summary"]: e for e in snap["sources"]["calendar"]["events"]}
 
     assert evs["External coffee"]["source"] == "Personal", evs
@@ -2926,7 +3066,7 @@ def test_named_calendars_and_secret_url_hygiene(tmp: Path) -> str:
 
     assert evs["Winter Holiday"]["source"] == "Public Holidays", evs
 
-    # Verify doctor warns if config.toml is group/world-readable (0644), then passes at 0600
+    # Verify doctor warns if config.json is group/world-readable (0644), then passes at 0600
     cfg_path.chmod(0o644)
     doc_warn = run_cli(
         ["--dir", str(store), "doctor", "--json"],
@@ -2935,7 +3075,7 @@ def test_named_calendars_and_secret_url_hygiene(tmp: Path) -> str:
     )
     assert doc_warn.returncode == 1, doc_warn.stdout
     assert any(
-        f["level"] == "WARN" and "config.toml" in f["summary"]
+        f["level"] == "WARN" and "config.json" in f["summary"]
         for f in json.loads(doc_warn.stdout)["findings"]
     )
     cfg_path.chmod(0o600)
@@ -2966,14 +3106,22 @@ def test_named_calendars_and_secret_url_hygiene(tmp: Path) -> str:
     try:
         good_url = f"http://127.0.0.1:{port}/private/{secret_token}/good.ics"
         bad_url = f"http://127.0.0.1:{port}/private/{secret_token}/fail.ics"
+        good_cfg = write_store_config(
+            tmp / "good-http-store",
+            [{"id": "holidays", "kind": "ics", "url": good_url, "trust": "trusted"}],
+        )
         ok_http = run_cli(
-            ["--dir", str(store), "collect", "--date", ref_date, "--json"],
-            env=clean_env(
-                tmp,
-                DAYBRIEF_CACHE_DIR=str(cache_dir),
-                DAYBRIEF_CALENDAR_ICS=f"Holidays|public={good_url}",
-                AGENT_OFFLINE="0",
-            ),
+            [
+                "--dir",
+                str(store),
+                "--config",
+                str(good_cfg),
+                "collect",
+                "--date",
+                ref_date,
+                "--json",
+            ],
+            env=clean_env(tmp, DAYBRIEF_CACHE_DIR=str(cache_dir), AGENT_OFFLINE="0"),
         )
         assert secret_token not in ok_http.stdout
         assert secret_token not in ok_http.stderr
@@ -2983,14 +3131,22 @@ def test_named_calendars_and_secret_url_hygiene(tmp: Path) -> str:
             assert secret_token not in dat.name
             assert (dat.stat().st_mode & 0o777) == 0o600
 
+        bad_cfg = write_store_config(
+            tmp / "bad-http-store",
+            [{"id": "secret-cal", "kind": "ics", "url": bad_url}],
+        )
         err_http = run_cli(
-            ["--dir", str(store), "collect", "--date", ref_date, "--json"],
-            env=clean_env(
-                tmp,
-                DAYBRIEF_CACHE_DIR=str(cache_dir),
-                DAYBRIEF_CALENDAR_ICS=f"SecretCal={bad_url}",
-                AGENT_OFFLINE="0",
-            ),
+            [
+                "--dir",
+                str(store),
+                "--config",
+                str(bad_cfg),
+                "collect",
+                "--date",
+                ref_date,
+                "--json",
+            ],
+            env=clean_env(tmp, DAYBRIEF_CACHE_DIR=str(cache_dir), AGENT_OFFLINE="0"),
             check=False,
         )
         assert err_http.returncode == 1
@@ -3152,14 +3308,29 @@ def test_chalk_api_and_sqlite_crowding(tmp: Path) -> str:
     try:
         store_dir = tmp / "chalk-api-store"
         cache_dir = tmp / "chalk-api-cache"
+        write_store_config(
+            store_dir,
+            [
+                {
+                    "id": "private-skills",
+                    "kind": "skills",
+                    "path": str(pskills),
+                    "description": "Plain-table brands and sizing.",
+                },
+                {
+                    "id": "chalk",
+                    "kind": "chalk",
+                    "url": f"http://127.0.0.1:{port}",
+                    "headers": {"Host": "chalk.example.test"},
+                    "description": "Tracked retail markdowns.",
+                },
+            ],
+        )
         snap_proc = run_cli(
             ["--dir", str(store_dir), "collect", "--date", "2026-11-28", "--json"],
             env=clean_env(
                 tmp,
                 DAYBRIEF_CACHE_DIR=str(cache_dir),
-                DAYBRIEF_PRIVATE_SKILLS=str(pskills),
-                DAYBRIEF_CHALK_URL=f"http://127.0.0.1:{port}",
-                DAYBRIEF_CHALK_HOST="chalk.example.test",
                 AGENT_OFFLINE="0",
             ),
         )

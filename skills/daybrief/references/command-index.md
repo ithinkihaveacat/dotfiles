@@ -23,41 +23,34 @@ The blocks below are generated from each command's `--help` by
 <!-- generated: ../scripts/daybrief --help -->
 
 ```text
-Usage: daybrief [-h] [--dir DIR] COMMAND ...
+Usage: daybrief [-h] [--dir DIR] [--config FILE] COMMAND ...
 
 Generate, inspect, and serve context-aware morning briefings with read-only sources and a silent Producer's Packet.
 
 positional arguments:
   COMMAND
-    init      Initialize the Daybrief state directory
-    collect   Build a read-only, sanitized context snapshot
-    generate  Collect context, run the Morning Editor, and store a briefing
-    show      Display the latest stored briefing, or a brief ID or date
-    list      List stored briefings, newest first
-    feedback  Record explicit owner feedback, answer, or snooze
-    retro     Run weekly retrospective or roll back editorial guidance
-    mcp       Serve stored briefings over MCP
-    doctor    Check store, constitution, guidance cap, and sources
+    init         Initialize the Daybrief state directory
+    collect      Build a read-only, sanitized context snapshot
+    generate     Collect context, run the Morning Editor, and store a briefing
+    show         Display the latest stored briefing, or a brief ID or date
+    list         List stored briefings, newest first
+    feedback     Record explicit owner feedback, answer, or snooze
+    retro        Run weekly retrospective or roll back editorial guidance
+    mcp          Serve stored briefings over MCP
+    doctor       Check store, constitution, guidance cap, and sources
 
 Options:
-  -h, --help  Display this help message and exit
-  --dir DIR   State directory (default: $DAYBRIEF_DIR, else
-              ~/.local/state/daybrief)
+  -h, --help     Display this help message and exit
+  --dir DIR      State directory (default: $DAYBRIEF_DIR, else
+                 ~/.local/state/daybrief)
+  --config FILE  JSON config file (default: $DAYBRIEF_CONFIG, else
+                 $DAYBRIEF_DIR/config.json)
 
 Environment:
   DAYBRIEF_DIR               State directory (default: $XDG_STATE_HOME/daybrief)
+  DAYBRIEF_CONFIG            JSON config path (default: $DAYBRIEF_DIR/config.json)
   DAYBRIEF_CACHE_DIR         HTTP cache directory (default: $XDG_CACHE_HOME/daybrief)
-  DAYBRIEF_MODEL             Model override (default: gemini-3.8-flash)
-  DAYBRIEF_TASKGO_ROOT       Taskgo control repository path
-  DAYBRIEF_PINBOARD_REPO     Pinboard Git mirror path
-  DAYBRIEF_PRIVATE_SKILLS    Private skills directory path
-  DAYBRIEF_CHALK_URL         Chalk read-only HTTP API origin
-  DAYBRIEF_CHALK_HOST        Optional Host header for Chalk HTTP API
-  DAYBRIEF_CHALK_DB          Read-only Chalk SQLite database fallback path
-  DAYBRIEF_CALENDAR_ICS      Space- or comma-separated .ics paths or URLs
-  DAYBRIEF_TRIPIT_ICS        Space- or comma-separated TripIt .ics paths/URLs
-  DAYBRIEF_OWNER_EMAILS      Trusted calendar organizer emails (comma-separated)
-  DAYBRIEF_TIMEZONE          IANA timezone (default: Europe/London)
+  DAYBRIEF_MODEL             Model override (default: config.json or gemini-3.8-flash)
   GEMINI_API_KEY             API key used by generate and retro
   AGENT_OFFLINE              Set to 1 to forbid network calls and use cache
 

@@ -59,9 +59,12 @@ State lives in `--dir DIR`, else `$DAYBRIEF_DIR`, else
   `guidance-history/`).
 - `memory.db`: SQLite store holding generated briefings, Producer's Packets,
   item cooldowns and source-state hashes, explicit feedback, and retrospective
-  audit records.
-- `config.toml`: optional source paths and coordinates (environment variables
-  override every setting).
+  audit records (`0600`).
+- `config.json`: unified input manifest (`0600`, or `--config FILE` /
+  `$DAYBRIEF_CONFIG`). Each entry in `"inputs": [...]` pairs a small mechanical
+  adapter (`kind`: `ics`, `tripit_ics`, `taskgo`, `skills`, `files`, `pinboard`,
+  `chalk`, or `weather`) with a plain-English `"description"` passed to Stage 2
+  while keeping `url`, `path`, and `headers` strictly inside Stage 1.
 
 Initialize a new store with:
 
@@ -70,44 +73,109 @@ daybrief init
 daybrief doctor
 ```
 
+Example `config.json` (`chmod 0600`):
+
+```json
+{
+  "timezone": "Europe/London",
+  "model": "gemini-3.8-flash",
+  "owner_emails": ["owner@example.test"],
+  "inputs": [
+    {
+      "id": "personal-cal",
+      "kind": "ics",
+      "label": "Personal",
+      "url": "https://calendar.example.test/private/secret/basic.ics",
+      "trust": "invite_filtered",
+      "description": "Primary personal calendar: appointments, reminders, and external invites."
+    },
+    {
+      "id": "household-cal",
+      "kind": "ics",
+      "label": "Household",
+      "url": "https://calendar.example.test/private/household/basic.ics",
+      "trust": "trusted",
+      "description": "Shared family and school calendar; multi-day entries often mark travel or holidays."
+    },
+    {
+      "id": "tripit",
+      "kind": "tripit_ics",
+      "label": "TripIt",
+      "url": "https://travel.example.test/feed/private/secret/tripit.ics",
+      "description": "Confirmed flight, train, and accommodation bookings (booking codes scrubbed)."
+    },
+    {
+      "id": "taskgo",
+      "kind": "taskgo",
+      "path": "~/.projects",
+      "description": "Active projects and tasks; look for timely intersections without nagging."
+    },
+    {
+      "id": "private-skills",
+      "kind": "skills",
+      "path": "~/.private/skills",
+      "description": "Trusted personal profile, clothing sizes and brand affinities, and home manuals."
+    },
+    {
+      "id": "pinboard",
+      "kind": "pinboard",
+      "path": "~/.pinboard",
+      "description": "Saved bookmarks and reading notes."
+    },
+    {
+      "id": "chalk",
+      "kind": "chalk",
+      "url": "http://127.0.0.1:3000",
+      "headers": { "Host": "chalk.example.test" },
+      "description": "Tracked retail markdowns; surface only standout drops in preferred brands and fitting sizes."
+    },
+    {
+      "id": "home-weather",
+      "kind": "weather",
+      "label": "Local",
+      "latitude": 51.5,
+      "longitude": -0.12,
+      "description": "7-day local home weather forecast."
+    }
+  ]
+}
+```
+
 ## Collecting Context and Generating a Briefing
 
 `daybrief collect` builds a sanitized, read-only Stage 1 snapshot across
-configured sources without calling a model:
+configured `inputs[]` in `config.json` without calling a model:
 
-- **Taskgo (`DAYBRIEF_TASKGO_ROOT`):** active, ready, blocked, due-soon, and
-  dormant projects/tasks plus recent commit activity.
-- **Calendar (`DAYBRIEF_CALENDAR_ICS` or `[[sources.calendars]]`):** local
-  `.ics` files, curated public holiday/clock-change feeds, or private Secret
-  `.ics` URLs (kept strictly `0600` in `config.toml` or host environment—never
-  logged or written into snapshots). Supports per-feed `label` (or automatic
-  `X-WR-CALNAME` fallback) and `trust`: `"invite_filtered"` (default: enforces
-  `DAYBRIEF_OWNER_EMAILS`, drops unaccepted `PARTSTAT=NEEDS-ACTION` external
-  invites, and strips `DESCRIPTION`/URLs on external organizers) or `"curated"`
-  (aliases `"household"` / `"public"`: preserves descriptions on shared
-  household/child calendars and official holiday feeds while dropping cancelled
-  or declined events).
-- **TripIt (`DAYBRIEF_TRIPIT_ICS`):** private TripIt `.ics` travel feeds
-  spanning upcoming trips (`+365d`) and compact past trips (`-18m`), stripping
-  PNRs/confirmation codes, 13-digit e-ticket numbers, loyalty/KTN numbers, PINs,
-  and URLs while preserving carriers, routes, terminals, times, and hotels.
-- **Snapshot diffs (`changes`):** deterministically diffs each run against the
-  most recent stored briefing (`delta_since_last_brief`) alongside a 7-day
-  activity window (`recent_activity_7d`), supporting morning, twice-daily, and
-  ad-hoc runs cleanly while `--dry-run` leaves baselines untouched.
-- **Bookmarks (`DAYBRIEF_PINBOARD_REPO`):** reads `bookmarks/YYYY.jsonl` from
-  the Pinboard Git mirror without `PINBOARD_API_TOKEN`.
-- **Personal & household skills (`DAYBRIEF_PRIVATE_SKILLS`):** read-only
-  excerpts and brand affinities from `personal-profile` and `home-manual`.
-- **Price drops (`DAYBRIEF_CHALK_URL` / `DAYBRIEF_CHALK_HOST`, or
-  `DAYBRIEF_CHALK_DB`):** queries Chalk's read-only `GET /api/products` HTTP API
-  (passing `my_brand` from `personal-profile` or `q` from Stage 2 with tile/size
-  aggregation and write-through caching), or falls back to `ptracker`'s
-  `products.db` via SQLite `?mode=ro&immutable=1` (`PRAGMA query_only = ON`)
-  with SQL-pushed brand, 7-day recency, and per-product variant grouping.
-- **Weather (`DAYBRIEF_WEATHER_LAT`, `DAYBRIEF_WEATHER_LON`):** 7-day Open-Meteo
-  forecast cached under `$XDG_CACHE_HOME/daybrief` (honouring
-  `AGENT_OFFLINE=1`).
+- **`taskgo`:** active, ready, blocked, due-soon, and dormant projects/tasks
+  plus recent commit activity (browsable by Stage 2 under its `id`).
+- **`ics`:** local `.ics` files, public holiday/clock-change feeds, or private
+  Secret `.ics` URLs (`0600` in `config.json`—never logged or included in
+  snapshots). Supports `label` (with automatic `X-WR-CALNAME` fallback) and
+  `trust`: `"invite_filtered"` (default: enforces `owner_emails`, drops
+  unaccepted `PARTSTAT=NEEDS-ACTION` external invites, and strips
+  `DESCRIPTION`/URLs on external organizers) or `"trusted"` (preserves
+  descriptions on shared household/child calendars and curated holiday feeds
+  while dropping cancelled or declined events).
+- **`tripit_ics`:** private TripIt `.ics` travel feeds spanning upcoming trips
+  (`+365d`) and compact past trips (`-18m`), stripping PNRs/confirmation codes,
+  13-digit e-ticket numbers, loyalty/KTN numbers, PINs, and URLs while
+  preserving carriers, routes, terminals, times, and hotels.
+- **`skills` & `files`:** read-only excerpts, sizing, and brand affinities from
+  `personal-profile` and `home-manual`, plus any extra read-only Markdown/text
+  reference directories (`kind: "files"`) browsable by Stage 2 under their `id`.
+- **`pinboard`:** reads `bookmarks/YYYY.jsonl` from the Pinboard Git mirror
+  without `PINBOARD_API_TOKEN`.
+- **`chalk`:** queries Chalk's read-only `GET /api/products` HTTP API (`url` +
+  optional `headers`, passing `my_brand` from `personal-profile` or `q` from
+  Stage 2 with tile/size aggregation and write-through caching), or falls back
+  to `products.db` (`path`) via SQLite `?mode=ro&immutable=1`.
+- **`weather`:** 7-day Open-Meteo forecast(s) cached under
+  `$XDG_CACHE_HOME/daybrief` (honouring `AGENT_OFFLINE=1`).
+- **Input descriptions & snapshot diffs:** passes each input's sanitized
+  `{id, kind, label, description, browsable_files}` entry to Stage 2 alongside
+  deterministic `delta_since_last_brief` + `recent_activity_7d` diffs
+  (supporting morning, twice-daily, and ad-hoc runs while `--dry-run` leaves
+  baselines untouched).
 
 `daybrief generate` runs Stage 1 collection followed by the multi-turn read-only
 Stage 2 Morning Editor (`list_source_files`, `search_source_text`,

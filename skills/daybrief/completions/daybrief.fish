@@ -5,7 +5,7 @@ function __fish_daybrief_needs_command
     set -e tokens[1]
     while set -q tokens[1]
         switch $tokens[1]
-            case --dir
+            case --dir --config
                 set -e tokens[1]
             case '-*'
             case '*'
@@ -21,7 +21,7 @@ function __fish_daybrief_using_command
     set -e tokens[1]
     while set -q tokens[1]
         switch $tokens[1]
-            case --dir
+            case --dir --config
                 set -e tokens[1]
             case '-*'
             case '*'
@@ -46,6 +46,7 @@ complete -f -c daybrief -n __fish_daybrief_needs_command -a doctor -d 'Check sto
 
 # Global options
 complete -c daybrief -n __fish_daybrief_needs_command -l dir -x -a '(__fish_complete_directories)' -d 'State directory'
+complete -c daybrief -n __fish_daybrief_needs_command -l config -r -F -d 'JSON configuration file'
 complete -f -c daybrief -s h -l help -d 'Display this help message and exit'
 
 # init
