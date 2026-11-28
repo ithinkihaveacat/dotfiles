@@ -99,9 +99,12 @@ configured sources without calling a model:
   the Pinboard Git mirror without `PINBOARD_API_TOKEN`.
 - **Personal & household skills (`DAYBRIEF_PRIVATE_SKILLS`):** read-only
   excerpts and brand affinities from `personal-profile` and `home-manual`.
-- **Price drops (`DAYBRIEF_CHALK_DB`):** queries `ptracker`'s `products.db` via
-  SQLite `?mode=ro&immutable=1` (`PRAGMA query_only = ON`), pre-joining recent ≥
-  15% markdowns against `personal-profile` brands.
+- **Price drops (`DAYBRIEF_CHALK_URL` / `DAYBRIEF_CHALK_HOST`, or
+  `DAYBRIEF_CHALK_DB`):** queries Chalk's read-only `GET /api/products` HTTP API
+  (passing `my_brand` from `personal-profile` or `q` from Stage 2 with tile/size
+  aggregation and write-through caching), or falls back to `ptracker`'s
+  `products.db` via SQLite `?mode=ro&immutable=1` (`PRAGMA query_only = ON`)
+  with SQL-pushed brand, 7-day recency, and per-product variant grouping.
 - **Weather (`DAYBRIEF_WEATHER_LAT`, `DAYBRIEF_WEATHER_LON`):** 7-day Open-Meteo
   forecast cached under `$XDG_CACHE_HOME/daybrief` (honouring
   `AGENT_OFFLINE=1`).

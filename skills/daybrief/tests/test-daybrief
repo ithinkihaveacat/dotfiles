@@ -130,6 +130,8 @@ def clean_env(tmp: Path, **overrides: str) -> dict[str, str]:
             "DAYBRIEF_TASKGO_ROOT": "",
             "DAYBRIEF_PINBOARD_REPO": "",
             "DAYBRIEF_PRIVATE_SKILLS": "",
+            "DAYBRIEF_CHALK_URL": "",
+            "DAYBRIEF_CHALK_HOST": "",
             "DAYBRIEF_CHALK_DB": "",
             "DAYBRIEF_CALENDAR_ICS": "",
             "DAYBRIEF_TRIPIT_ICS": "",
@@ -3006,6 +3008,178 @@ def test_named_calendars_and_secret_url_hygiene(tmp: Path) -> str:
     return "[[sources.calendars]] labels/trust, X-WR-CALNAME, 0700/0600 modes, and URL redaction verified"
 
 
+def test_chalk_api_and_sqlite_crowding(tmp: Path) -> str:
+    cli = load_cli()
+
+    # 1. Plain (non-bold) Markdown table rows + link unwrapping + sizing extraction
+    pskills = tmp / "plain-skills"
+    refs = pskills / "personal-profile" / "references"
+    refs.mkdir(parents=True)
+    (refs / "brands-and-preferences.md").write_text(
+        "# Brands\n\n"
+        "### Sizing\n\n"
+        "- **Tops:** XL\n"
+        "- **Bottoms:** M / 32\n\n"
+        "| Brand | Interest | Notes |\n"
+        "| --- | --- | --- |\n"
+        "| Northerly Mills | — | Casualwear |\n"
+        "| Crestline Works | — | Outerwear |\n\n"
+        "- **[1799 Studio](https://example.test/1799)** — Carry gear\n",
+        encoding="utf-8",
+    )
+    brands, info = cli.extract_profile_brands(pskills)
+    assert brands == ["Northerly Mills", "Crestline Works", "1799 Studio"], brands
+    assert info.get("sizing") == {"tops": "XL", "bottoms": "M / 32"}, info
+
+    # 2. SQLite crowding fix: 250 millisecond-newer unrelated variant rows must NOT
+    # hide earlier same-week preferred-brand drops or Stage 2 brand_filter queries.
+    crowd_db = tmp / "crowd-chalk.db"
+    conn = sqlite3.connect(str(crowd_db))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE products (
+                id TEXT PRIMARY KEY,
+                store TEXT NOT NULL,
+                vendor TEXT,
+                title TEXT NOT NULL,
+                product_type TEXT,
+                url TEXT,
+                available INTEGER NOT NULL
+            );
+            CREATE TABLE variants (
+                id TEXT PRIMARY KEY,
+                product_id TEXT NOT NULL,
+                title TEXT,
+                size TEXT,
+                available INTEGER NOT NULL
+            );
+            CREATE TABLE recent_price_drops (
+                variant_id TEXT NOT NULL,
+                drop_date TEXT NOT NULL,
+                prev_price_cents INTEGER NOT NULL,
+                cur_price_cents INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO products VALUES ('p-pref', 'northerly', 'Northerly Mills', "
+            "'Harbour Jacket', 'top', 'https://shop.example.test/harbour', 1)"
+        )
+        for sz in ("M", "L", "XL"):
+            vid = f"v-pref-{sz}"
+            conn.execute(
+                "INSERT INTO variants VALUES (?, 'p-pref', ?, ?, 1)", (vid, sz, sz)
+            )
+            conn.execute(
+                "INSERT INTO recent_price_drops VALUES (?, '2026-11-26T12:00:00.000Z', 24000, 14400)",
+                (vid,),
+            )
+        for idx in range(250):
+            pid = f"p-noise-{idx}"
+            vid = f"v-noise-{idx}"
+            conn.execute(
+                "INSERT INTO products VALUES (?, 'noisestore', 'Noise Label', ?, 'top', 'https://shop.example.test/n', 1)",
+                (pid, f"Noise Tee {idx}"),
+            )
+            conn.execute("INSERT INTO variants VALUES (?, ?, 'S', 'S', 1)", (vid, pid))
+            conn.execute(
+                "INSERT INTO recent_price_drops VALUES (?, ?, 10000, 7000)",
+                (vid, f"2026-11-27T06:14:{idx % 60:02d}.{idx:03d}Z"),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    db_stage1 = cli.query_chalk_db(crowd_db, brands)
+    assert len(db_stage1["preferred_matches"]) == 1, db_stage1
+    pref_hit = db_stage1["preferred_matches"][0]
+    assert pref_hit["vendor"] == "Northerly Mills"
+    assert set(pref_hit["variant"].split(",")) == {"M", "L", "XL"}
+    assert pref_hit["discount_pct"] == 40.0
+
+    db_stage2 = cli.query_chalk_db(
+        crowd_db, [], brand_filter="Northerly", min_discount_pct=25.0
+    )
+    assert len(db_stage2["drops"]) == 1
+    assert db_stage2["drops"][0]["product_id"] == "p-pref"
+
+    # 3. Native Chalk HTTP /api/products endpoint with Host header + my_brand + q
+    import urllib.parse
+
+    seen_reqs: list[tuple[str, str]] = []
+
+    class ChalkApiHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_reqs.append((self.headers.get("Host", ""), self.path))
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path != "/api/products":
+                self.send_response(404)
+                self.end_headers()
+                return
+            rows = [
+                {
+                    "product_id": 901,
+                    "store": "crestline",
+                    "brand": "Crestline Works",
+                    "title": "Field Parka",
+                    "url": "https://shop.example.test/parka",
+                    "price": 120,
+                    "prev_price": 300,
+                    "savings_pct": 60,
+                    "size_summary": "M-XL",
+                    "sizes": ["M", "L", "XL"],
+                    "event_date": "2026-11-27T10:00:00.000Z",
+                    "is_drop": True,
+                }
+            ]
+            if "q" in qs and "nomatch" in qs["q"][0]:
+                rows = []
+            body = json.dumps({"rows": rows, "total": len(rows)}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ChalkApiHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        store_dir = tmp / "chalk-api-store"
+        cache_dir = tmp / "chalk-api-cache"
+        snap_proc = run_cli(
+            ["--dir", str(store_dir), "collect", "--date", "2026-11-28", "--json"],
+            env=clean_env(
+                tmp,
+                DAYBRIEF_CACHE_DIR=str(cache_dir),
+                DAYBRIEF_PRIVATE_SKILLS=str(pskills),
+                DAYBRIEF_CHALK_URL=f"http://127.0.0.1:{port}",
+                DAYBRIEF_CHALK_HOST="chalk.example.test",
+                AGENT_OFFLINE="0",
+            ),
+        )
+        snap = json.loads(snap_proc.stdout)
+        ck = snap["sources"]["chalk"]
+        assert ck["available"] is True
+        assert ck["mode"] == "api"
+        assert len(ck["preferred_matches"]) == 1
+        assert ck["preferred_matches"][0]["variant"] == "M-XL"
+        assert len(seen_reqs) >= 1, seen_reqs
+        assert seen_reqs[0][0] == "chalk.example.test", seen_reqs
+        assert "my_brand=Northerly+Mills" in seen_reqs[0][1], seen_reqs[0][1]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=5)
+
+    return "plain-table brands/sizing, SQLite grouping/crowding fix, and Chalk /api/products verified"
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="daybrief-test."))
     populated: tuple[Path, str, str, str] | None = None
@@ -3075,6 +3249,10 @@ def main() -> int:
         case(
             "named [[sources.calendars]] trust tiers, X-WR-CALNAME, 0600/0700 modes, and URL-token redaction",
             lambda: test_named_calendars_and_secret_url_hygiene(tmp),
+        )
+        case(
+            "Chalk /api/products HTTP adapter, plain-table brands/sizing, and SQLite crowding fix",
+            lambda: test_chalk_api_and_sqlite_crowding(tmp),
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -51,7 +51,9 @@ Environment:
   DAYBRIEF_TASKGO_ROOT       Taskgo control repository path
   DAYBRIEF_PINBOARD_REPO     Pinboard Git mirror path
   DAYBRIEF_PRIVATE_SKILLS    Private skills directory path
-  DAYBRIEF_CHALK_DB          Read-only Chalk SQLite database path
+  DAYBRIEF_CHALK_URL         Chalk read-only HTTP API origin
+  DAYBRIEF_CHALK_HOST        Optional Host header for Chalk HTTP API
+  DAYBRIEF_CHALK_DB          Read-only Chalk SQLite database fallback path
   DAYBRIEF_CALENDAR_ICS      Space- or comma-separated .ics paths or URLs
   DAYBRIEF_TRIPIT_ICS        Space- or comma-separated TripIt .ics paths/URLs
   DAYBRIEF_OWNER_EMAILS      Trusted calendar organizer emails (comma-separated)

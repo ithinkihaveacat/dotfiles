@@ -108,6 +108,8 @@ timezone = "Europe/London"
 # taskgo_root = "~/.projects"
 # pinboard_repo = "~/.pinboard"
 # private_skills = "~/.private/skills"
+# chalk_url = ""
+# chalk_host = ""
 # chalk_db = ""
 # calendar_ics = []
 # tripit_ics = []
@@ -344,6 +346,8 @@ class SourceConfig:
     weather_lon: float | None
     weather_label: str
     calendars: list[CalendarFeed] | None = None
+    chalk_url: str | None = None
+    chalk_host: str | None = None
 
 
 VALID_CALENDAR_TRUST = {
@@ -451,6 +455,22 @@ def load_config(store_dir: Path) -> SourceConfig:
     cfg_chalk = sources_tbl.get("chalk_db")
     chalk_db = _opt_path(env_chalk if env_chalk is not None else cfg_chalk, None)
 
+    env_chalk_url = os.environ.get("DAYBRIEF_CHALK_URL")
+    raw_chalk_url = (
+        env_chalk_url if env_chalk_url is not None else sources_tbl.get("chalk_url")
+    )
+    chalk_url = str(raw_chalk_url).strip().rstrip("/") if raw_chalk_url else None
+    if chalk_url == "":
+        chalk_url = None
+
+    env_chalk_host = os.environ.get("DAYBRIEF_CHALK_HOST")
+    raw_chalk_host = (
+        env_chalk_host if env_chalk_host is not None else sources_tbl.get("chalk_host")
+    )
+    chalk_host = str(raw_chalk_host).strip() if raw_chalk_host else None
+    if chalk_host == "":
+        chalk_host = None
+
     env_ics = os.environ.get("DAYBRIEF_CALENDAR_ICS")
     calendars: list[CalendarFeed] = []
     if env_ics is not None:
@@ -510,6 +530,8 @@ def load_config(store_dir: Path) -> SourceConfig:
         weather_lon=lon,
         weather_label=label,
         calendars=calendars,
+        chalk_url=chalk_url,
+        chalk_host=chalk_host,
     )
 
 
@@ -527,9 +549,11 @@ def fetch_cached_bytes(
     *,
     ttl_seconds: int = 1800,
     timeout: float = 15.0,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Fetch a GET URL with write-through caching and AGENT_OFFLINE support."""
-    key = sha256_text(url)[:24]
+    hdr_sig = json.dumps(extra_headers, sort_keys=True) if extra_headers else ""
+    key = sha256_text(f"{hdr_sig}:{url}" if hdr_sig else url)[:24]
     cache_root = default_cache_dir()
     cdir = cache_root / cache_namespace
     data_path = cdir / f"{key}.dat"
@@ -551,9 +575,12 @@ def fetch_cached_bytes(
         if age < ttl_seconds:
             return data_path.read_bytes(), {"cached": True, "age_seconds": int(age)}
 
+    headers = {"User-Agent": f"daybrief/1 ({cache_namespace})"}
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": f"daybrief/1 ({cache_namespace})"},
+        headers=headers,
         method="GET",
     )
     try:
@@ -1115,6 +1142,47 @@ def collect_taskgo(root: Path, ref_date: datetime.date) -> dict[str, Any]:
     }
 
 
+BRAND_HEADER_STOPWORDS = frozenset(
+    {
+        "brand",
+        "brands",
+        "store",
+        "retailer",
+        "category",
+        "item",
+        "property",
+        "parameter",
+        "field",
+        "metric",
+        "source",
+        "name",
+        "tool",
+        "type",
+        "section",
+        "services and tickets",
+        "tops",
+        "bottoms",
+        "footwear",
+        "shoes",
+        "waist",
+        "chest",
+        "inseam",
+        "scope",
+        "---",
+    }
+)
+
+
+def _clean_brand_candidate(raw_cell: str) -> str:
+    cand = raw_cell.strip()
+    # Unwrap Markdown link syntax `[Brand](https://...)` -> `Brand`.
+    link_m = re.fullmatch(r"\[([^\]]+)\]\([^)]+\)", cand)
+    if link_m:
+        cand = link_m.group(1).strip()
+    cand = cand.strip("*_` ").rstrip(":").strip()
+    return cand
+
+
 def extract_profile_brands(
     private_skills: Path | None,
 ) -> tuple[list[str], dict[str, Any]]:
@@ -1130,22 +1198,38 @@ def extract_profile_brands(
         brands_file = profile_dir / "references" / "brands-and-preferences.md"
         if brands_file.is_file():
             text = brands_file.read_text(encoding="utf-8", errors="replace")
-            # Extract bolded brand entries and first Markdown table cells.
-            for m in re.finditer(r"^\|\s*\*\*?([^|*]+?)\*\*?\s*\|", text, re.MULTILINE):
-                cand = m.group(1).strip()
+            sizing: dict[str, str] = {}
+            for sm in re.finditer(
+                r"^-\s+\*\*(Tops|Bottoms|Footwear|Shoes):\*\*\s*(.+)$",
+                text,
+                re.MULTILINE | re.IGNORECASE,
+            ):
+                sizing[sm.group(1).strip().lower()] = sm.group(2).strip()[:40]
+            if sizing:
+                info["sizing"] = sizing
+
+            # Extract first Markdown table cells (bolded or plain) and bolded bullets.
+            for m in re.finditer(
+                r"^\|\s*(?:\*\*)?([^|\n]+?)(?:\*\*)?\s*\|", text, re.MULTILINE
+            ):
+                cand = _clean_brand_candidate(m.group(1))
                 low = cand.lower()
                 if (
                     2 <= len(cand) <= 40
-                    and low not in ("brand", "store", "retailer", "category", "---")
-                    and not set(cand).issubset({"-", ":"})
+                    and low not in BRAND_HEADER_STOPWORDS
+                    and not set(cand).issubset({"-", ":", " "})
                     and low not in seen
                 ):
                     seen.add(low)
                     brands.append(cand)
-            for m in re.finditer(r"^-\s+\*\*([^*:]+?)\*\*", text, re.MULTILINE):
-                cand = m.group(1).strip()
+            for m in re.finditer(r"^-\s+\*\*([^*\n]+?)\*\*", text, re.MULTILINE):
+                cand = _clean_brand_candidate(m.group(1))
                 low = cand.lower()
-                if 2 <= len(cand) <= 40 and low not in seen:
+                if (
+                    2 <= len(cand) <= 40
+                    and low not in BRAND_HEADER_STOPWORDS
+                    and low not in seen
+                ):
                     seen.add(low)
                     brands.append(cand)
         info["brand_count"] = len(brands)
@@ -1296,6 +1380,93 @@ def open_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+CHALK_DISCOUNT_BUCKETS = (60, 40, 25, 15, 0)
+
+
+def _chalk_discount_bucket(min_discount_pct: float) -> int:
+    for bucket in CHALK_DISCOUNT_BUCKETS:
+        if min_discount_pct >= bucket:
+            return bucket
+    return 0
+
+
+def query_chalk_api(
+    chalk_url: str,
+    preferred_brands: list[str],
+    *,
+    chalk_host: str | None = None,
+    brand_filter: str = "",
+    min_discount_pct: float = 15.0,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Query Chalk's native read-only GET /api/products HTTP endpoint."""
+    bucket = _chalk_discount_bucket(min_discount_pct)
+    page_size = min(50, max(limit * 2, 20))
+    query_pairs: list[tuple[str, str]] = [
+        ("discount", str(bucket)),
+        ("window", "7"),
+        ("sort", "savings_pct"),
+        ("page_size", str(page_size)),
+    ]
+    filt = brand_filter.strip()
+    if filt:
+        query_pairs.append(("q", filt))
+    elif preferred_brands:
+        for brand in preferred_brands[:60]:
+            query_pairs.append(("my_brand", brand))
+
+    qs = urllib.parse.urlencode(query_pairs)
+    endpoint = f"{chalk_url.rstrip('/')}/api/products?{qs}"
+    extra_hdrs = {"Host": chalk_host} if chalk_host else None
+    body, cache_meta = fetch_cached_bytes(
+        endpoint, "chalk", ttl_seconds=600, extra_headers=extra_hdrs
+    )
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except json.JSONDecodeError as e:
+        raise Error(f"invalid JSON from Chalk API: {e}") from None
+
+    pref_low = {b.lower() for b in preferred_brands}
+    rows: list[dict[str, Any]] = []
+    for r in payload.get("rows") or []:
+        pct = float(r.get("savings_pct") or 0.0)
+        if pct < min_discount_pct:
+            continue
+        vendor = str(r.get("brand") or r.get("store") or "")
+        store = str(r.get("store") or "")
+        brand_match = bool(not filt and preferred_brands) or any(
+            b == vendor.lower() or b in vendor.lower() or b in store.lower()
+            for b in pref_low
+        )
+        rows.append(
+            {
+                "product_id": r.get("product_id"),
+                "store": store,
+                "vendor": vendor,
+                "title": str(r.get("title") or ""),
+                "variant": r.get("size_summary") or ", ".join(r.get("sizes") or []),
+                "drop_date": r.get("event_date"),
+                "prev_price": r.get("prev_price"),
+                "cur_price": r.get("price"),
+                "discount_pct": pct,
+                "is_verified_drop": bool(r.get("is_drop")),
+                "preferred_brand_match": brand_match,
+                "url": r.get("url"),
+            }
+        )
+        if len(rows) >= limit:
+            break
+
+    return {
+        "available": True,
+        "mode": "api",
+        "cached": cache_meta["cached"],
+        "total_matching": payload.get("total", len(rows)),
+        "drops": rows,
+        "preferred_matches": [r for r in rows if r["preferred_brand_match"]],
+    }
+
+
 def query_chalk_db(
     db_path: Path | None,
     preferred_brands: list[str],
@@ -1316,51 +1487,112 @@ def query_chalk_db(
         }
         rows: list[dict[str, Any]] = []
         if {"recent_price_drops", "variants", "products"}.issubset(tables):
-            sql = """
-                SELECT
-                    p.id AS product_id,
-                    p.store AS store,
-                    COALESCE(p.vendor, p.store) AS vendor,
-                    p.title AS product_title,
-                    p.product_type AS product_type,
-                    p.url AS product_url,
-                    v.title AS variant_title,
-                    v.size AS size,
-                    r.drop_date AS drop_date,
-                    r.prev_price_cents AS prev_cents,
-                    r.cur_price_cents AS cur_cents,
-                    ROUND((1.0 - (CAST(r.cur_price_cents AS REAL) / NULLIF(r.prev_price_cents, 0))) * 100.0, 1) AS discount_pct
-                FROM recent_price_drops r
-                JOIN variants v ON v.id = r.variant_id
-                JOIN products p ON p.id = v.product_id
-                WHERE p.available = 1 AND v.available = 1
-                  AND r.prev_price_cents > r.cur_price_cents
-                ORDER BY r.drop_date DESC, discount_pct DESC
-                LIMIT 200
-            """
-            raw_rows = conn.execute(sql).fetchall()
-            pref_low = {b.lower() for b in preferred_brands}
+            max_day_row = conn.execute(
+                "SELECT substr(MAX(drop_date), 1, 10) AS max_day FROM recent_price_drops"
+            ).fetchone()
+            max_day_str = str(max_day_row["max_day"] or "") if max_day_row else ""
+            cutoff_day = ""
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", max_day_str):
+                with contextlib.suppress(ValueError):
+                    cutoff_day = (
+                        datetime.date.fromisoformat(max_day_str)
+                        - datetime.timedelta(days=7)
+                    ).isoformat()
+
             filt_low = brand_filter.strip().lower()
-            for r in raw_rows:
-                pct = float(r["discount_pct"] or 0.0)
-                if pct < min_discount_pct:
+            pref_low = [b.lower() for b in preferred_brands if b.strip()]
+
+            def _run_grouped_sql(
+                extra_where: str, params: list[Any], sql_limit: int
+            ) -> list[sqlite3.Row]:
+                where_parts = [
+                    "p.available = 1",
+                    "v.available = 1",
+                    "r.prev_price_cents > r.cur_price_cents",
+                ]
+                q_params: list[Any] = []
+                if cutoff_day:
+                    where_parts.append("substr(r.drop_date, 1, 10) >= ?")
+                    q_params.append(cutoff_day)
+                if extra_where:
+                    where_parts.append(extra_where)
+                    q_params.extend(params)
+                q_params.extend([float(min_discount_pct), int(sql_limit)])
+                sql = f"""
+                    SELECT
+                        p.id AS product_id,
+                        p.store AS store,
+                        COALESCE(p.vendor, p.store) AS vendor,
+                        p.title AS product_title,
+                        p.product_type AS product_type,
+                        p.url AS product_url,
+                        GROUP_CONCAT(DISTINCT COALESCE(v.size, v.title)) AS sizes_csv,
+                        MAX(r.drop_date) AS drop_date,
+                        MAX(r.prev_price_cents) AS prev_cents,
+                        MIN(r.cur_price_cents) AS cur_cents,
+                        ROUND(
+                            (1.0 - (CAST(MIN(r.cur_price_cents) AS REAL) / NULLIF(MAX(r.prev_price_cents), 0))) * 100.0,
+                            1
+                        ) AS discount_pct
+                    FROM recent_price_drops r
+                    JOIN variants v ON v.id = r.variant_id
+                    JOIN products p ON p.id = v.product_id
+                    WHERE {" AND ".join(where_parts)}
+                    GROUP BY p.id
+                    HAVING discount_pct >= ?
+                    ORDER BY substr(MAX(r.drop_date), 1, 10) DESC, discount_pct DESC
+                    LIMIT ?
+                """
+                return conn.execute(sql, q_params).fetchall()
+
+            raw_candidates: list[sqlite3.Row] = []
+            if filt_low:
+                pat = f"%{filt_low}%"
+                raw_candidates = _run_grouped_sql(
+                    "(LOWER(COALESCE(p.vendor, '')) LIKE ? OR LOWER(p.store) LIKE ? OR LOWER(p.title) LIKE ?)",
+                    [pat, pat, pat],
+                    limit * 3,
+                )
+            else:
+                if pref_low:
+                    clauses = []
+                    c_params: list[Any] = []
+                    for b in pref_low[:60]:
+                        clauses.append(
+                            "(LOWER(COALESCE(p.vendor, '')) = ? OR LOWER(p.store) = ? "
+                            "OR LOWER(COALESCE(p.vendor, '')) LIKE ?)"
+                        )
+                        c_params.extend([b, b, f"%{b}%"])
+                    raw_candidates.extend(
+                        _run_grouped_sql(
+                            "(" + " OR ".join(clauses) + ")", c_params, limit
+                        )
+                    )
+                if len(raw_candidates) < limit:
+                    raw_candidates.extend(_run_grouped_sql("", [], limit * 2))
+
+            pref_set = set(pref_low)
+            seen_ids: set[Any] = set()
+            for r in raw_candidates:
+                pid = r["product_id"]
+                if pid in seen_ids:
                     continue
+                seen_ids.add(pid)
+                pct = float(r["discount_pct"] or 0.0)
                 vendor = str(r["vendor"] or "")
                 store = str(r["store"] or "")
                 title = str(r["product_title"] or "")
-                hay = f"{vendor} {store} {title}".lower()
-                if filt_low and filt_low not in hay:
-                    continue
                 brand_match = any(
-                    b in vendor.lower() or b in store.lower() for b in pref_low
+                    b == vendor.lower() or b in vendor.lower() or b in store.lower()
+                    for b in pref_set
                 )
                 rows.append(
                     {
-                        "product_id": r["product_id"],
+                        "product_id": pid,
                         "store": store,
                         "vendor": vendor,
                         "title": title,
-                        "variant": r["size"] or r["variant_title"],
+                        "variant": r["sizes_csv"] or "",
                         "drop_date": r["drop_date"],
                         "prev_price": round(int(r["prev_cents"]) / 100.0, 2),
                         "cur_price": round(int(r["cur_cents"]) / 100.0, 2),
@@ -1373,11 +1605,38 @@ def query_chalk_db(
                     break
         return {
             "available": True,
+            "mode": "sqlite",
             "drops": rows,
             "preferred_matches": [r for r in rows if r["preferred_brand_match"]],
         }
     finally:
         conn.close()
+
+
+def query_chalk(
+    cfg: SourceConfig,
+    preferred_brands: list[str],
+    *,
+    brand_filter: str = "",
+    min_discount_pct: float = 15.0,
+    limit: int = 20,
+) -> dict[str, Any]:
+    if cfg.chalk_url:
+        return query_chalk_api(
+            cfg.chalk_url,
+            preferred_brands,
+            chalk_host=cfg.chalk_host,
+            brand_filter=brand_filter,
+            min_discount_pct=min_discount_pct,
+            limit=limit,
+        )
+    return query_chalk_db(
+        cfg.chalk_db,
+        preferred_brands,
+        brand_filter=brand_filter,
+        min_discount_pct=min_discount_pct,
+        limit=limit,
+    )
 
 
 def collect_weather(cfg: SourceConfig) -> dict[str, Any]:
@@ -2269,8 +2528,8 @@ def run_gemini_editor(
                 )
                 return {"bookmarks": hits}
             if name == "query_price_drops":
-                res = query_chalk_db(
-                    cfg.chalk_db,
+                res = query_chalk(
+                    cfg,
                     preferred_brands,
                     brand_filter=str(args.get("brand_or_query", "")),
                     min_discount_pct=float(args.get("min_discount_pct", 15.0)),
@@ -2720,7 +2979,7 @@ class Store:
                             keywords.append(tok)
 
         pinboard_info = collect_pinboard(cfg.pinboard_repo, keywords[:24])
-        chalk_info = query_chalk_db(cfg.chalk_db, brands)
+        chalk_info = query_chalk(cfg, brands)
         weather_info = collect_weather(cfg)
 
         sources_dict = {
@@ -3424,7 +3683,6 @@ class Store:
             ("Taskgo control repo", cfg.taskgo_root),
             ("Pinboard mirror", cfg.pinboard_repo),
             ("Private skills", cfg.private_skills),
-            ("Chalk SQLite DB", cfg.chalk_db),
         ):
             if p is None:
                 add("INFO", f"{label}: not configured")
@@ -3432,6 +3690,19 @@ class Store:
                 add("PASS", f"{label}: {p}")
             else:
                 add("WARN", f"{label} path missing: {p}")
+
+        if cfg.chalk_url:
+            host_note = f" (Host: {cfg.chalk_host})" if cfg.chalk_host else ""
+            add("PASS", f"Chalk HTTP API: {cfg.chalk_url}{host_note}")
+        elif cfg.chalk_db is None:
+            add(
+                "INFO",
+                "Chalk source: not configured (DAYBRIEF_CHALK_URL or DAYBRIEF_CHALK_DB)",
+            )
+        elif cfg.chalk_db.exists():
+            add("PASS", f"Chalk SQLite DB: {cfg.chalk_db}")
+        else:
+            add("WARN", f"Chalk SQLite DB path missing: {cfg.chalk_db}")
 
         if cfg.calendar_ics:
             add(
@@ -3689,7 +3960,9 @@ Environment:
   DAYBRIEF_TASKGO_ROOT       Taskgo control repository path
   DAYBRIEF_PINBOARD_REPO     Pinboard Git mirror path
   DAYBRIEF_PRIVATE_SKILLS    Private skills directory path
-  DAYBRIEF_CHALK_DB          Read-only Chalk SQLite database path
+  DAYBRIEF_CHALK_URL         Chalk read-only HTTP API origin
+  DAYBRIEF_CHALK_HOST        Optional Host header for Chalk HTTP API
+  DAYBRIEF_CHALK_DB          Read-only Chalk SQLite database fallback path
   DAYBRIEF_CALENDAR_ICS      Space- or comma-separated .ics paths or URLs
   DAYBRIEF_TRIPIT_ICS        Space- or comma-separated TripIt .ics paths/URLs
   DAYBRIEF_OWNER_EMAILS      Trusted calendar organizer emails (comma-separated)
