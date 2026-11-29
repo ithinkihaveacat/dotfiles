@@ -1587,6 +1587,86 @@ def cache_checks(tap: Tap, tg, seed: Path, tmp: Path) -> None:
         (unknown, again, titles),
     )
 
+    # A retry of an already-landed request when the remote becomes unreachable
+    # replays from the local tracking ref rather than claiming nothing was
+    # written; an ambiguous in-memory retry whose commit is not on the local
+    # tracking ref reports unknown rather than nothing was written.
+    args_r1 = {"project": "gamma", "title": "Landed then offline", "request_id": "k5a"}
+    ok_land, landed_r1 = call("create", args_r1)
+    srv.reader.fetch = unreadable
+    ok_rep, replayed_r1 = call("create", args_r1)
+    srv.reader.fetch = real_fetch
+    tap.check(
+        "a retry of an already-landed request replays from the tracking ref "
+        "when fetch fails",
+        ok_land
+        and ok_rep
+        and replayed_r1["replayed"]
+        and replayed_r1["commit"] == landed_r1["commit"],
+        (landed_r1, replayed_r1),
+    )
+
+    before_r2 = tracker.head()
+
+    def lost_and_stays_unreadable(sha):
+        real_push(sha)
+        git(tracker.server, "update-ref", srv.reader.tracking_ref(), before_r2)
+        srv.reader.fetch = unreadable
+        return False, "push timed out"
+
+    args_r2 = {"project": "gamma", "title": "Ambiguous offline", "request_id": "k5b"}
+    srv.reader.push = lost_and_stays_unreadable
+    ok_a, msg_a = call("create", args_r2)
+    srv.reader.push = real_push
+    ok_b, msg_b = call("create", args_r2)
+    srv.reader.fetch = real_fetch
+    ok_c, rep_c = call("create", args_r2)
+    tap.check(
+        "a retry of an ambiguous write whose fetch fails still reports "
+        "unknown rather than nothing was written, then replays once reachable",
+        not ok_a
+        and "whether it landed is unknown" in msg_a
+        and not ok_b
+        and "nothing was written" not in msg_b
+        and "retry with the same request_id" in msg_b
+        and ok_c
+        and rep_c["replayed"],
+        (msg_a, msg_b, rep_c),
+    )
+
+    # If another server instance lands the same request_id before this server's
+    # push lands, refetching after push refusal recognizes the commit from its
+    # trailers and replays it instead of committing a second time.
+    srv2 = server(tg, tracker, 0)
+    call2 = caller(tg, srv2)
+    args_r3 = {"project": "gamma", "title": "Two servers", "request_id": "k5c"}
+    before_r3 = tracker.head()
+    raced = False
+
+    def race_other_server(sha):
+        nonlocal raced
+        if not raced:
+            raced = True
+            ok_other, _ = call2("create", args_r3)
+            assert ok_other
+        return real_push(sha)
+
+    srv.reader.push = race_other_server
+    ok_r3, got_r3 = call("create", args_r3)
+    srv.reader.push = real_push
+    ok_r3_again, got_r3_again = call("create", args_r3)
+    tap.check(
+        "a concurrent server landing the same request_id before push refusal "
+        "is replayed from trailers without a duplicate commit",
+        ok_r3
+        and got_r3["replayed"]
+        and ok_r3_again
+        and got_r3_again["replayed"]
+        and got_r3_again["commit"] == got_r3["commit"]
+        and len(tracker.commits(before_r3)) == 1,
+        (got_r3, got_r3_again, tracker.commits(before_r3)),
+    )
+
     # A no-op over the cached head is checked against the fetched head:
     # TASK-AA005 is todo in the cache and in-progress at the remote.
     git(cli, "pull", "-q", "--rebase", "origin", "main")
