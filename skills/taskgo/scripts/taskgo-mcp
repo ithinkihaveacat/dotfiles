@@ -1860,6 +1860,34 @@ class McpServer:
         if request is not None and request.digest != digest:
             raise McpToolError(reused)
 
+        def replay(head: str, *, mine: set[str] | None = None) -> dict[str, Any] | None:
+            nonlocal request
+            if request is not None:
+                for sha, result in request.candidates.items():
+                    if reader.is_ancestor(sha, head):
+                        mcp_log(f"{label} already landed as {sha[:12]}")
+                        return {
+                            **self.landed(result),
+                            "replayed": True if mine is None else sha not in mine,
+                        }
+            # Forgotten (as after a restart) or landed by another writer: the
+            # branch's commit trailers may still remember.
+            found = reader.find_request(head, rid)
+            if found is not None:
+                sha, recorded = found
+                if recorded != digest[:MCP_REQUEST_DIGEST_LEN]:
+                    raise McpToolError(reused)
+                mcp_log(f"{label} already landed as {sha[:12]} (from its trailers)")
+                result = self.recorded(sha, rid)
+                if request is None:
+                    request = self.requests[rid] = McpRequest(
+                        digest, now, {sha: result}
+                    )
+                else:
+                    request.candidates[sha] = result
+                return {**self.landed(result), "replayed": True}
+            return None
+
         # A request seen before reads the remote as it is now, so a commit
         # built for it that landed unseen is found. Otherwise the set first
         # applies over the cached head, when there is one, and the push says
@@ -1870,23 +1898,20 @@ class McpServer:
         try:
             head = reader.resolve(None, fetch=fetched)
         except McpToolError:
+            local_head = resolve_commit(cfg.repo, reader.branch_ref())
+            if local_head is not None:
+                replayed = replay(local_head)
+                if replayed is not None:
+                    return replayed
+            if request is not None:
+                raise McpToolError(
+                    f"{cfg.unreadable()}, so whether {rid!r} landed is unknown; "
+                    "retry with the same request_id"
+                ) from None
             raise McpToolError(f"{cfg.unreadable()}; nothing was written") from None
-        if request is not None:
-            for sha, result in request.candidates.items():
-                if reader.is_ancestor(sha, head):
-                    mcp_log(f"{label} already landed as {sha[:12]}")
-                    return {**self.landed(result), "replayed": True}
-        else:
-            # Forgotten, as after a restart: the branch may still remember.
-            found = reader.find_request(head, rid)
-            if found is not None:
-                sha, recorded = found
-                if recorded != digest[:MCP_REQUEST_DIGEST_LEN]:
-                    raise McpToolError(reused)
-                mcp_log(f"{label} already landed as {sha[:12]} (from its trailers)")
-                result = self.recorded(sha, rid)
-                self.requests[rid] = McpRequest(digest, now, {sha: result})
-                return {**self.landed(result), "replayed": True}
+        replayed = replay(head)
+        if replayed is not None:
+            return replayed
 
         def refetch(why: str) -> str:
             mcp_log(f"{label} cached head {head[:12]} may be stale ({why}); fetching")
@@ -1976,10 +2001,9 @@ class McpServer:
                     "with the same request_id"
                 ) from None
             fetched = True
-            for cand, cand_result in request.candidates.items():
-                if reader.is_ancestor(cand, new_head):
-                    mcp_log(f"{label} attempt {pushes} landed {cand[:12]} after all")
-                    return {**self.landed(cand_result), "replayed": cand not in mine}
+            replayed = replay(new_head, mine=mine)
+            if replayed is not None:
+                return replayed
             if new_head == head:
                 raise McpToolError(
                     f"could not update {cfg.where()}: {why}; nothing was written"
