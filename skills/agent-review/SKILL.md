@@ -2,20 +2,23 @@
 name: agent-review
 description: >-
   Conducts independent, read-only code reviews of changes (branches, diffs,
-  commits, working trees, or pull requests) and multi-pass complexity audits of
-  working projects or subsystems using external CLI agents (Codex, Claude, agy)
-  or an in-session workflow. Focuses strictly on actionable defects and proved,
-  disproportionate accreted complexity. Use when reviewing code changes,
-  requesting a second opinion on diffs, checking PRs, auditing for bugs, or
+  commits, working trees, or pull requests), multi-pass complexity audits of
+  working projects or subsystems, and state-machine / formal-verification audits
+  (with optional everystate TLA+ model checking) using external CLI agents
+  (Codex, Claude, agy) or an in-session workflow. Focuses strictly on actionable
+  defects, proved state-machine bugs, and disproportionate accreted complexity.
+  Use when reviewing code changes, requesting a second opinion on diffs,
+  checking PRs, auditing for bugs, mapping implicit state machines or races, or
   checking a working codebase for overengineering and accidental complexity. Do
   not use for editing prose or reviewing design documents.
 compatibility: >-
-  Requires git. Optional external review agents: codex, claude, agy.
+  Requires git. Optional external review agents: codex, claude, agy. Optional
+  TLA+ model checker for formal audits: everystate (via npx everystate).
 ---
 
 # Agent Review
 
-This skill covers two kinds of independent review:
+This skill covers three kinds of independent review:
 
 - **Code review** of a change: a branch, diff, commit, working tree, or pull
   request. Return only defects that the author would likely fix. Treat findings
@@ -26,11 +29,18 @@ This skill covers two kinds of independent review:
   what the project is for, build and verify clean fixes in isolated copies, and
   report what was wrong and what fixing it brings. See
   [Perform a complexity audit](#perform-a-complexity-audit).
+- **State-machine and formal audit** of a working project or subsystem:
+  inventory implicit state machines, map their states, transitions, and derived
+  views, model-check high-risk concurrency interleavings with `everystate`
+  (TLA+), and open with a plain-English summary of confirmed risks. See
+  [Perform a state-machine audit](#perform-a-state-machine-audit).
 
-The two keep separate concerns. A code review takes the design as given and
-looks for correctness defects in a change. A complexity audit takes the starting
-code as working and questions whether it should have this shape—then uses a
-correctness-only review pass to verify its candidate fixes.
+Keep their concerns separate. A code review takes the design as given and looks
+for correctness defects in a change. A complexity audit takes the starting code
+as working and questions whether it should have this shape—then uses a
+correctness-only review pass to verify its candidate fixes. A state-machine
+audit hunts for invalid states, races, lost updates, and liveness gaps across
+the codebase without modifying it.
 
 ## Choose the execution role
 
@@ -47,9 +57,10 @@ Determine which role this invocation has before doing anything else:
   audit from a named CLI agent. For code reviews, run
   `scripts/review-with-agent` from this skill; the launcher uses native review
   commands where possible and invokes this skill for synthesized fallbacks. For
-  complexity audits, launch the target CLI agent non-interactively with an
-  external scratch directory and a prompt naming this skill and
-  [references/complexity-audit.md](references/complexity-audit.md).
+  complexity or state-machine audits, launch the target CLI agent
+  non-interactively with an external scratch directory and a prompt naming this
+  skill and [references/complexity-audit.md](references/complexity-audit.md) or
+  [references/formal-audit.md](references/formal-audit.md).
 
 Native review commands are process entry points, not tools a reviewer session
 must recursively call. Do not launch a second copy of the current agent merely
@@ -98,12 +109,13 @@ activation matters.
 **Subagent fallback:** When `review-with-agent` exits `127` (no supported
 `codex`, `claude`, or `agy` CLI on `PATH`), spawn an isolated read-only subagent
 to run the review following
-[references/review-rubric.md](references/review-rubric.md) or
-[references/complexity-audit.md](references/complexity-audit.md) directly.
+[references/review-rubric.md](references/review-rubric.md),
+[references/complexity-audit.md](references/complexity-audit.md), or
+[references/formal-audit.md](references/formal-audit.md) directly.
 
-The launcher routes code reviews only. To delegate an unattended complexity
-audit, pass an external scratch directory so all copies, builds, candidate
-fixes, and review passes stay outside the target project:
+The launcher routes code reviews only. To delegate an unattended complexity or
+state-machine audit, pass an external scratch directory so all copies, builds,
+candidate fixes, TLA+ models, and review passes stay outside the target project:
 
 ```bash
 codex exec 'Use $agent-review (references/complexity-audit.md) to run an unattended complexity audit on <target-path>. Use <scratch-dir> for isolated copies and trials; do not modify <target-path>.'
@@ -191,6 +203,44 @@ Audit Progress:
    or binary/dependency size saved, leaks or UI glitches fixed, build or test
    speedups, dead branches removed, and the honest diff footprint.
 
+## Perform a state-machine audit
+
+Read [references/formal-audit.md](references/formal-audit.md) completely before
+auditing a project or subsystem for state-machine defects.
+
+Top-down formal verification misses bugs when it inspects only one obvious
+module or checks only one headline promise. Work in four passes across a
+read-only target checkout, placing any temporary TLA+ models in an external
+scratch directory:
+
+```text
+Audit Progress:
+- [ ] Pass 1: Inventory implicit state machines
+- [ ] Pass 2: Map states, transitions, and failure modes
+- [ ] Pass 3: Model-check high-risk interleavings with everystate
+- [ ] Pass 4: Summarize in plain English and report scope
+```
+
+1. **Pass 1 — Inventory implicit state machines.** Scan the target codebase or
+   subsystem for every stateful lifecycle (flags, queues, caches, connections,
+   async flows, UI/screen/component lifecycles, background jobs, retries). Do
+   not stop at the first obvious one.
+1. **Pass 2 — Map states, transitions, and failure modes.** Map each machine's
+   states, transitions, and derived views or getters. Flag invalid states,
+   races, lost updates, stuck/unbounded states, and error paths that split
+   state.
+1. **Pass 3 — Model-check high-risk interleavings with `everystate`.** For
+   machines whose correctness depends on event ordering or concurrency,
+   translate the states, transitions, derived views, and Pass 2 invariants into
+   small bounded TLA+ models in scratch and run `npx everystate`. Verify every
+   counterexample against the real code and run a mutation check on passing
+   invariants. Keep non-interleaving defects as direct code-evidenced findings.
+1. **Pass 4 — Summarize in plain English and report scope.** Open with a
+   plain-English executive summary (Crystal Mark principles: short sentences,
+   active voice, everyday words, concrete user or operator impact) grouped by
+   risk, followed by state maps, verified counterexamples or code citations, and
+   an honest Coverage and Omissions note.
+
 ## Handle review results
 
 Treat every finding as unverified until checked against the code, and do not
@@ -206,6 +256,10 @@ to apply changes:
   current `HEAD`, and close with a plain-English summary of the mistakes
   removed, concrete benefits gained (runtime, power, size, reliability, and
   code/dependency changes), and full `git diff` breakdown.
+- **State-machine audits:** Keep temporary TLA+ specs in scratch unless asked to
+  commit them alongside fixes. When landing fixes for reported defects, pair
+  each fix with a regression test (and, where a TLA+ spec is committed, re-run
+  `everystate` to confirm the violated invariant now passes).
 
 ## Reference Material
 
@@ -218,3 +272,7 @@ to apply changes:
 - **Review Rubric**: Finding thresholds, severity definitions, comment formats,
   and verdict reporting for code reviews. See
   [references/review-rubric.md](references/review-rubric.md).
+- **State-Machine and Formal Audit**: Four-pass implicit state-machine
+  inventory, failure-mode mapping, `everystate` TLA+ model checking, and
+  plain-English summary guidance. See
+  [references/formal-audit.md](references/formal-audit.md).
