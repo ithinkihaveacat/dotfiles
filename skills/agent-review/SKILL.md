@@ -209,37 +209,20 @@ Read [references/formal-audit.md](references/formal-audit.md) completely before
 auditing a project or subsystem for state-machine defects.
 
 Top-down formal verification misses bugs when it inspects only one obvious
-module or checks only one headline promise. Work in four passes across a
-read-only target checkout, placing any temporary TLA+ models in an external
-scratch directory:
+module or checks only one headline promise. Work across a read-only target
+checkout, placing any temporary TLA+ models in an external scratch directory:
 
-```text
-Audit Progress:
-- [ ] Pass 1: Inventory implicit state machines
-- [ ] Pass 2: Map states, transitions, and failure modes
-- [ ] Pass 3: Model-check high-risk interleavings with everystate
-- [ ] Pass 4: Summarize in plain English and report scope
-```
-
-1. **Pass 1 — Inventory implicit state machines.** Scan the target codebase or
-   subsystem for every stateful lifecycle (flags, queues, caches, connections,
-   async flows, UI/screen/component lifecycles, background jobs, retries). Do
-   not stop at the first obvious one.
-1. **Pass 2 — Map states, transitions, and failure modes.** Map each machine's
-   states, transitions, and derived views or getters. Flag invalid states,
-   races, lost updates, stuck/unbounded states, and error paths that split
-   state.
-1. **Pass 3 — Model-check high-risk interleavings with `everystate`.** For
-   machines whose correctness depends on event ordering or concurrency,
-   translate the states, transitions, derived views, and Pass 2 invariants into
-   small bounded TLA+ models in scratch and run `npx everystate`. Verify every
-   counterexample against the real code and run a mutation check on passing
-   invariants. Keep non-interleaving defects as direct code-evidenced findings.
-1. **Pass 4 — Summarize in plain English and report scope.** Open with a
-   plain-English executive summary (Crystal Mark principles: short sentences,
-   active voice, everyday words, concrete user or operator impact) grouped by
-   risk, followed by state maps, verified counterexamples or code citations, and
-   an honest Coverage and Omissions note.
+1. **Discover implicit state machines** broadly across the target codebase or
+   subsystem—do not stop at the first obvious queue or lock.
+1. **Map states, transitions, derived views, and failure modes** (invalid
+   states, races, lost updates, liveness or error-handling gaps), separating
+   event-ordering defects from direct code defects.
+1. **Model-check high-risk interleavings with `npx everystate`** in scratch,
+   verifying every counterexample against the code and running a mutation check
+   on passing invariants.
+1. **Summarize in plain English (Crystal Mark principles)** grouped by risk,
+   followed by verified traces/citations and an honest Coverage and Omissions
+   note.
 
 ## Handle review results
 
