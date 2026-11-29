@@ -90,3 +90,8 @@ def register(api):
         "remote:socratic-tutor",
         "https://github.com/janestreet/agent_skills/tree/master/socratic-tutor",
     )
+
+    api.register_skill(
+        "remote:formal-verification",
+        "https://github.com/mattzcarey/everystate/tree/main/skills/formal-verification",
+    )
