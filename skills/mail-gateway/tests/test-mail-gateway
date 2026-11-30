@@ -470,10 +470,23 @@ class MockGeminiServer:
                         },
                         "action_needed": {
                             "type": "noul",
-                            "noul": 0.04,
-                            "confidence": 0.96,
+                            "noul": 0.88 if "event reminder" in text.lower() else 0.04,
+                            "confidence": 0.90,
                         },
                     }
+
+                for q_key, q_spec in questions.items():
+                    if q_key.startswith("tag_"):
+                        assert q_spec["type"] == "noul"
+                        tag_slug = q_key[len("tag_") :]
+                        hit = tag_slug == "kids" and (
+                            "climbing" in text.lower() or "school" in text.lower()
+                        )
+                        answers[q_key] = {
+                            "type": "noul",
+                            "noul": 0.94 if hit else 0.02,
+                            "confidence": 0.95,
+                        }
 
                 self._send_json(
                     200,
@@ -1704,6 +1717,70 @@ def main() -> int:
                 assert len(thread_rows) == 1
                 assert thread_rows[0]["action_needed"] is True
                 assert thread_rows[0]["topic"] == "Saturday hike"
+
+                # Optional TOML config: bulk_labels + custom [tags] + persisted
+                # action_needed on non-thread messages + <30m oracle protection.
+                cfg_dir = Path(tmp) / "with-cfg"
+                cfg_dir.mkdir()
+                (cfg_dir / "config.toml").write_text(
+                    'bulk_labels = ["Shopping"]\n\n'
+                    "[tags]\n"
+                    'kids = "School and club activities."\n',
+                    encoding="utf-8",
+                )
+                cfg_store = core.MailStore(cfg_dir)
+                cfg_store.init()
+                cfg_store.ingest_message(
+                    make_gmail_msg(
+                        mid="cfg-club",
+                        internal_date_ms=now_ms - 3600 * 1000,
+                        sender="Wife <wife@family.example>",
+                        subject="Fwd: Climbing club event reminder",
+                        body_plain="Event reminder for Saturday climbing club.",
+                        labels=["INBOX", "Kids"],
+                    )
+                )
+                cfg_store.ingest_message(
+                    make_gmail_msg(
+                        mid="cfg-promo",
+                        internal_date_ms=now_ms - 3600 * 1000,
+                        sender="Store <news@store.example>",
+                        subject="Weekend sale",
+                        body_plain="20% off everything.",
+                        labels=["Shopping"],
+                    )
+                )
+                cfg_store.ingest_message(
+                    make_gmail_msg(
+                        mid="cfg-fresh-club",
+                        internal_date_ms=now_ms - 60 * 1000,
+                        sender="Wife <wife@family.example>",
+                        subject="Fwd: School event reminder",
+                        body_plain="Event reminder for school assembly.",
+                        labels=["INBOX"],
+                    )
+                )
+                assert "Labels: INBOX, Kids" in gemini.decision_calls[-3]["input"]
+                assert "tag_kids" in gemini.decision_calls[-3]["questions"]
+
+                tagged = cfg_store.list_messages(tag="kids")["items"]
+                assert [m["message_id"] for m in tagged] == ["cfg-club"]
+                assert tagged[0]["tags"] == ["kids"]
+                assert tagged[0]["action_needed"] is True
+
+                actionable = cfg_store.list_messages(action_needed=True)["items"]
+                assert [m["message_id"] for m in actionable] == ["cfg-club"]
+
+                non_bulk = cfg_store.list_messages(exclude_bulk=True)["items"]
+                assert "cfg-promo" not in [m["message_id"] for m in non_bulk]
+
+                # <30m stub must never leak tags or action_needed.
+                stubs = cfg_store.list_messages(include_recent_stubs=True)["items"]
+                fresh_stub = next(
+                    m for m in stubs if m["message_id"] == "cfg-fresh-club"
+                )
+                assert fresh_stub["tags"] == []
+                assert fresh_stub["action_needed"] is False
 
                 # Blocked input (prompt_feedback.block_reason) raises ModelError.
                 gemini.block_next_decision = True

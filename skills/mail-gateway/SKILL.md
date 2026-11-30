@@ -35,9 +35,15 @@ interface (`mail-gateway-mcp`).
   the isolated zero-tool classifier) have their body and subject withheld; only
   `message_id`, sender metadata, a closed `secret_kind` label, and an owner
   step-up command are exposed.
-- **JSON category metadata:** Per-category structured fields (`orders`,
-  `invoices`, `shipping`, `travel`, `threads`, `auth_or_secret`) live in
-  `messages.structured_json` and are queried via SQLite JSON operators.
+- **JSON category metadata & optional tags:** Per-category structured fields
+  (`orders`, `invoices`, `shipping`, `travel`, `threads`, `auth_or_secret`) live
+  in `messages.structured_json` and are queried via SQLite JSON operators.
+  `action_needed` is persisted on all non-auth messages. Existing Gmail labels
+  are passed as an optional hint (maintaining Gmail filters is not required). An
+  optional host-local TOML config (`MAIL_GATEWAY_CONFIG` or
+  `<data_dir>/config.toml`) can declare extra `bulk_labels` and custom `[tags]`
+  (`tag = "description"`), which are evaluated as additional `noul` questions in
+  the same Decisions API forward pass and filterable via `list --tag`.
 - **Hard budgets:** Hourly and daily message-read caps and lookback caps are
   persisted in SQLite per caller.
 - **Owner step-up:** `mail-gateway step-up [--list | <message_id>]` reads the
