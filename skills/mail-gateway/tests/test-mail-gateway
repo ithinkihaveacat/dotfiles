@@ -2231,6 +2231,147 @@ def main() -> int:
         test_structured_attachments_pdf_and_fail_closed,
     )
 
+    def test_decision_scores_and_trace_eml() -> None:
+        gemini = MockGeminiServer().start()
+        old_env = {
+            k: os.environ.get(k)
+            for k in (
+                "GEMINI_API_KEY",
+                "MAIL_GATEWAY_GEMINI_URL",
+                "MAIL_GATEWAY_DECISION_URL",
+                "AGENT_OFFLINE",
+            )
+        }
+        try:
+            os.environ["GEMINI_API_KEY"] = "test-key"
+            os.environ["MAIL_GATEWAY_GEMINI_URL"] = gemini.url
+            os.environ["MAIL_GATEWAY_DECISION_URL"] = gemini.decision_url
+            os.environ.pop("AGENT_OFFLINE", None)
+
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                store_dir = base / "store"
+                store_dir.mkdir()
+                (store_dir / "config.toml").write_text(
+                    'bulk_labels = ["PromoLabel"]\n\n[tags]\nschool = "School updates"\n',
+                    encoding="utf-8",
+                )
+                now_ms = int(time.time() * 1000)
+                store = core.MailStore(store_dir)
+                store.init()
+
+                # 1. Readable message persists full decision_scores (including tag scores).
+                store.ingest_message(
+                    make_gmail_msg(
+                        mid="ds-order",
+                        internal_date_ms=now_ms - 3 * 3600 * 1000,
+                        sender="Shop <orders@bookshop.example>",
+                        subject="Order #ORD-999 confirmed",
+                        body_plain="Your order #ORD-999 is confirmed.",
+                    )
+                )
+                read_ord = store.read_message("ds-order", caller="cli")
+                ds = read_ord["decision_scores"]
+                assert ds["is_auth_or_secret"] < 0.30
+                assert ds["category"]["orders"] > 0.5
+                assert "action_needed" in ds
+                assert "school" in ds["tags"]
+
+                # 2. Withheld auth_or_secret exposes only auth/category scores (no tags/action_needed).
+                store.ingest_message(
+                    make_gmail_msg(
+                        mid="ds-auth",
+                        internal_date_ms=now_ms - 3 * 3600 * 1000,
+                        sender="Auth <sec@vault.example>",
+                        subject="Notice",
+                        body_plain="SECRET_VIA_MODEL payload.",
+                    )
+                )
+                auth_q = store.query_structured("auth_or_secret")
+                auth_row = next(
+                    r for r in auth_q["items"] if r["message_id"] == "ds-auth"
+                )
+                assert auth_row["decision_scores"]["is_auth_or_secret"] >= 0.30
+                assert "tags" not in auth_row["decision_scores"]
+                assert "action_needed" not in auth_row["decision_scores"]
+
+                # 3. CLI 'mail-gateway trace <file.eml>' traces an .eml with PDF attachment
+                # without creating or mutating a DB.
+                eml_path = base / "sample.eml"
+                pdf_b64 = base64.b64encode(
+                    _build_minimal_pdf("Order #ORD-999 Total 24.50 GBP")
+                ).decode("ascii")
+                eml_text = (
+                    "From: Shop <orders@bookshop.example>\r\n"
+                    "To: User <user@example.com>\r\n"
+                    "Subject: Order #ORD-999 confirmed\r\n"
+                    "Date: Mon, 30 Nov 2026 10:00:00 +0000\r\n"
+                    "Message-ID: <trace-ord-999@bookshop.example>\r\n"
+                    'Content-Type: multipart/mixed; boundary="BOUND"\r\n'
+                    "\r\n"
+                    "--BOUND\r\n"
+                    "Content-Type: text/plain; charset=utf-8\r\n"
+                    "\r\n"
+                    "Please see attached invoice for Order #ORD-999.\r\n"
+                    "--BOUND\r\n"
+                    'Content-Type: application/pdf; name="invoice.pdf"\r\n'
+                    'Content-Disposition: attachment; filename="invoice.pdf"\r\n'
+                    "Content-Transfer-Encoding: base64\r\n"
+                    "\r\n"
+                    f"{pdf_b64}\r\n"
+                    "--BOUND--\r\n"
+                )
+                eml_path.write_text(eml_text, encoding="utf-8")
+
+                env_cli = {
+                    **os.environ,
+                    "AGENT_OFFLINE": "0",
+                    "GEMINI_API_KEY": "test-key",
+                    "MAIL_GATEWAY_GEMINI_URL": gemini.url,
+                    "MAIL_GATEWAY_DECISION_URL": gemini.decision_url,
+                }
+                p_trace = subprocess.run(
+                    [
+                        CLI_PY,
+                        str(CLI),
+                        "trace",
+                        str(eml_path),
+                        "--dir",
+                        str(store_dir),
+                        "--labels",
+                        "PromoLabel",
+                    ],
+                    env=env_cli,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                tr = json.loads(p_trace.stdout)
+                assert tr["parsed"]["is_bulk"] is True
+                assert (
+                    tr["parsed"]["rfc822_message_id"]
+                    == "<trace-ord-999@bookshop.example>"
+                )
+                assert tr["classification"]["category"] == "orders"
+                assert tr["decision_scores"]["category"]["orders"] > 0.5
+                assert tr["attachments"][0]["filename"] == "invoice.pdf"
+                assert tr["attachments"][0]["extracted"] is True
+                assert "24.50 GBP" in tr["attachments"][0]["text_preview"]
+                assert tr["usage"]["decisions_calls"] == 1
+                assert tr["usage"]["extract_calls"] == 1
+        finally:
+            gemini.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    case(
+        "Stage 2a decision_scores persist cleanly and CLI trace replays .eml files without touching SQLite",
+        test_decision_scores_and_trace_eml,
+    )
+
     print(f"1..{NUMBER}", flush=True)
     return 1 if FAILED else 0
 
