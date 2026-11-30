@@ -1,11 +1,11 @@
 # MCP Request Logs
 
 The MCP servers in this repository (`taskgo mcp`, `skill mcp`, `pinboard mcp`,
-`andon mcp`, `picgo mcp`) each write a request log, and `mcp logs` reads any
-number of them. The servers only write; reading, statistics and the web page
-belong to the reader. This file is the format both sides follow. Each server's
-tests check its records against the tables below, so a field or outcome added
-here, or in a server, must be added in both.
+`andon mcp`, `picgo mcp`, `mail-gateway mcp`) each write a request log, and
+`mcp logs` reads any number of them. The servers only write; reading, statistics
+and the web page belong to the reader. This file is the format both sides
+follow. Each server's tests check its records against the tables below, so a
+field or outcome added here, or in a server, must be added in both.
 
 ## Files
 
@@ -17,9 +17,9 @@ does not parse as JSON, or has no `ts`, is not a record (a write cut short
 leaves a partial line); readers skip it.
 
 The server's name is the directory the file is in (`taskgo`, `skill`,
-`pinboard`, `andon`, `picgo`), not a field of the record; `mcp logs --json` adds
-it to each record it prints, as `server`. The parser is `parse_record()` in
-`scripts/mcp-logs`.
+`pinboard`, `andon`, `picgo`, `mail-gateway`), not a field of the record;
+`mcp logs --json` adds it to each record it prints, as `server`. The parser is
+`parse_record()` in `scripts/mcp-logs`.
 
 ## Records
 
@@ -48,8 +48,8 @@ starts on its own (a scheduled sync). A field with no value is left out.
 | `version`     | The server's version                                                                                                                                                    |
 | `scope`       | `skill mcp`: the scope the request was made to                                                                                                                          |
 | `push`        | `skill mcp`: `ok` or `failed`, for an edit pushed after its commit                                                                                                      |
-| `result`      | `pinboard mcp`: a sync's counts                                                                                                                                         |
-| `retry_after` | `pinboard mcp`: seconds until a rate-limited call may be retried                                                                                                        |
+| `result`      | `pinboard mcp`, `mail-gateway mcp`: a sync's counts                                                                                                                     |
+| `retry_after` | `pinboard mcp`, `mail-gateway mcp`: seconds until a rate-limited call may be retried                                                                                    |
 | `fetch`       | `taskgo mcp`: why a fetch of the remote during the request failed or timed out                                                                                          |
 | `stale`       | `taskgo mcp`: `true` when a read was served the last fetched head because the fetch failed                                                                              |
 
