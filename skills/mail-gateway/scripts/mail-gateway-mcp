@@ -65,6 +65,7 @@ CALLER_CLAIMS = ("email", "common_name", "sub")
 CERTS_TTL = 600
 
 DIR_ENV = "MAIL_GATEWAY_DIR"
+SKILL_DIR_ENV = "MAIL_GATEWAY_SKILL_DIR"
 LOG_ENV = "MAIL_GATEWAY_MCP_LOG"
 BEARER_ENV = "MAIL_BEARER_TOKEN"
 ACCESS_TEAM_ENV = "CF_ACCESS_TEAM"
@@ -89,8 +90,29 @@ LOG_HASHED = frozenset({"q", "sender", "task", "message_ids"})
 # --- Load sibling mail-gateway -----------------------------------------------
 
 
+def _skill_root() -> Path:
+    if override := os.environ.get(SKILL_DIR_ENV, "").strip():
+        root = Path(override).expanduser()
+        if (root / "SKILL.md").is_file():
+            return root
+        die(f"{SKILL_DIR_ENV}={override!r} does not contain SKILL.md")
+    here = Path(__file__).resolve().parent
+    for candidate in (here, *here.parents):
+        if (candidate / "SKILL.md").is_file():
+            return candidate
+    die(
+        f"cannot locate skill root (SKILL.md) from {__file__}; "
+        f"set {SKILL_DIR_ENV} if running from a copied file"
+    )
+
+
 def _load_core() -> Any:
-    sibling = Path(__file__).resolve().parent / "mail-gateway"
+    sibling = _skill_root() / "scripts" / "mail-gateway"
+    if not sibling.is_file():
+        die(
+            f"cannot find mail-gateway at {sibling}; "
+            f"set {SKILL_DIR_ENV} if running from a copied file"
+        )
     loader = SourceFileLoader("mail_gateway_core", str(sibling))
     spec = importlib.util.spec_from_loader("mail_gateway_core", loader)
     assert spec is not None
@@ -981,7 +1003,7 @@ def start_sync_loop(
                 ev.fail("error", log_reason(str(e)))
             log.emit(ev)
 
-    t = threading.Thread(target=_loop, name="mail-gateway-sync", daemon=True)
+    t = threading.Thread(target=_loop, name="mail-gateway-sync", daemon=False)
     t.start()
     return t
 
@@ -994,10 +1016,40 @@ def die(message: str, code: int = 1) -> NoReturn:
     sys.exit(code)
 
 
+EPILOG = f"""\
+Environment:
+  {DIR_ENV}                 Data directory (default: $XDG_DATA_HOME/mail-gateway)
+  {SKILL_DIR_ENV}           Override skill root when running from a copied file
+  {BEARER_ENV}              Bearer token or comma-separated label:token pairs
+  {LOG_ENV}                 Request log path (default: $XDG_STATE_HOME/mail-gateway/mcp.jsonl)
+
+Examples:
+  MAIL_BEARER_TOKEN=bil:secret {PROG} --host 127.0.0.1 --port 8794
+  {PROG} --stdio --dir /srv/apps/mail/data
+"""
+
+
+class _Parser(argparse.ArgumentParser):
+    def format_help(self) -> str:
+        return (
+            super()
+            .format_help()
+            .replace("usage:", "Usage:", 1)
+            .replace("options:", "Options:", 1)
+            .replace(
+                "show this help message and exit",
+                "Display this help message and exit",
+                1,
+            )
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = _Parser(
         prog=PROG,
         description="Category 5 Prepared Mail Gateway HTTP & MCP server.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument(
         "--dir", type=Path, default=None, help=f"Data directory (default: ${DIR_ENV})"
@@ -1046,7 +1098,6 @@ def build_parser() -> argparse.ArgumentParser:
         default="gemini",
         help="Classifier backend for background sync",
     )
-    p.add_argument("--version", action="version", version=f"{PROG} {VERSION}")
     return p
 
 
@@ -1094,8 +1145,9 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     stop_event = threading.Event()
+    sync_thread: threading.Thread | None = None
     if args.sync_interval > 0:
-        start_sync_loop(
+        sync_thread = start_sync_loop(
             store,
             req_log,
             interval_seconds=args.sync_interval,
@@ -1114,11 +1166,6 @@ def main(argv: list[str] | None = None) -> int:
 
     import uvicorn
 
-    def _handle_sig(_signum: int, _frame: Any) -> None:
-        stop_event.set()
-        raise SystemExit(0)
-
-    signal.signal(signal.SIGTERM, _handle_sig)
     try:
         uvicorn.run(
             app,
@@ -1126,11 +1173,25 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             log_level="warning",
             access_log=False,
+            server_header=False,
         )
     finally:
         stop_event.set()
+        if sync_thread is not None:
+            sync_thread.join(timeout=5.0)
     return 0
 
 
+def sigterm_handler(signum: int, frame: Any) -> NoReturn:
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    # A server stops on a signal as asked, so it exits 0, not 130 or 143.
+    signal.signal(signal.SIGTERM, sigterm_handler)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        sys.exit(0)

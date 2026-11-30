@@ -38,6 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from enum import StrEnum
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -51,6 +52,7 @@ VERSION = "0.1.0"
 SCHEMA_VERSION = 1
 
 DIR_ENV = "MAIL_GATEWAY_DIR"
+SKILL_DIR_ENV = "MAIL_GATEWAY_SKILL_DIR"
 MIN_AGE_ENV = "MAIL_GATEWAY_MIN_AGE_SECONDS"
 MAX_LOOKBACK_ENV = "MAIL_GATEWAY_MAX_LOOKBACK_DAYS"
 HOURLY_CAP_ENV = "MAIL_GATEWAY_HOURLY_READ_CAP"
@@ -80,15 +82,26 @@ MAX_NORMALIZED_CHARS = 32_000
 MAX_CLASSIFIER_CHARS = 12_000
 MAX_MAP_CHARS = 12_000
 
+
+class Category(StrEnum):
+    ORDERS = "orders"
+    INVOICES = "invoices"
+    SHIPPING = "shipping"
+    TRAVEL = "travel"
+    THREADS = "threads"
+    AUTH_OR_SECRET = "auth_or_secret"
+    OTHER = "other"
+
+
 STRUCTURED_TABLES = (
-    "orders",
-    "invoices",
-    "shipping",
-    "travel",
-    "threads",
-    "auth_or_secret",
+    Category.ORDERS,
+    Category.INVOICES,
+    Category.SHIPPING,
+    Category.TRAVEL,
+    Category.THREADS,
+    Category.AUTH_OR_SECRET,
 )
-VALID_CATEGORIES = (*STRUCTURED_TABLES, "other")
+VALID_CATEGORIES = (*STRUCTURED_TABLES, Category.OTHER)
 BULK_LABELS = frozenset({"CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"})
 
 # --- Errors ------------------------------------------------------------------
@@ -154,6 +167,31 @@ def env_int(name: str, default: int, *, minimum: int = 0) -> int:
     if value < minimum:
         raise UsageError(f"{name} must be >= {minimum}, got {value}")
     return value
+
+
+def env_bool(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def is_offline() -> bool:
+    return env_bool("AGENT_OFFLINE")
+
+
+def skill_root(script_file: str = __file__) -> Path:
+    """Resolve the skill root via MAIL_GATEWAY_SKILL_DIR or SKILL.md sentinel."""
+    if override := os.environ.get(SKILL_DIR_ENV, "").strip():
+        root = Path(override).expanduser()
+        if (root / "SKILL.md").is_file():
+            return root
+        raise GatewayError(f"{SKILL_DIR_ENV}={override!r} does not contain SKILL.md")
+    here = Path(script_file).resolve().parent
+    for candidate in (here, *here.parents):
+        if (candidate / "SKILL.md").is_file():
+            return candidate
+    raise GatewayError(
+        f"cannot locate skill root (SKILL.md) from {script_file}; "
+        f"set {SKILL_DIR_ENV} if running from a copied file"
+    )
 
 
 def default_data_dir() -> Path:
@@ -662,7 +700,7 @@ def detect_auth_or_secret(
     return False, None
 
 
-@dataclass
+@dataclass(slots=True, frozen=True)
 class SanitizedMessage:
     normalized_text: str
     raw_text: str
@@ -943,6 +981,8 @@ def call_gemini_zero_tool(
     timeout: int = 30,
 ) -> dict[str, Any]:
     """Call Gemini generateContent with zero tools and strict JSON schema."""
+    if is_offline():
+        raise ModelError("offline mode (AGENT_OFFLINE=1): refusing Gemini API call")
     key = api_key or os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
         raise ModelError("GEMINI_API_KEY is not set")
@@ -1119,6 +1159,8 @@ class GmailReadOnlyClient:
         return cls(client_id=cid, client_secret=csec, refresh_token=rtok)
 
     def _ensure_token(self) -> str:
+        if is_offline():
+            raise SyncError("offline mode (AGENT_OFFLINE=1): refusing Gmail OAuth call")
         if self._access_token and time.time() < self._token_expiry - 60:
             return self._access_token
         form = urllib.parse.urlencode(
@@ -1356,7 +1398,7 @@ CREATE TABLE IF NOT EXISTS map_cache (
 """
 
 
-@dataclass
+@dataclass(slots=True, frozen=True)
 class GatewayPolicy:
     min_age_seconds: int = DEFAULT_MIN_AGE_SECONDS
     max_lookback_days: int = DEFAULT_MAX_LOOKBACK_DAYS
@@ -2410,26 +2452,66 @@ def die(message: str, code: int = 1) -> NoReturn:
 
 
 def exec_mcp(argv: list[str]) -> NoReturn:
-    sibling = Path(__file__).resolve().parent / MCP_PROG
-    if not sibling.exists():
-        die(f"cannot find {MCP_PROG} beside {__file__}")
+    try:
+        sibling = skill_root() / "scripts" / MCP_PROG
+    except GatewayError as e:
+        die(str(e))
+    if not sibling.is_file():
+        die(
+            f"cannot find {MCP_PROG} at {sibling}; "
+            f"set {SKILL_DIR_ENV} if running from a copied file"
+        )
     os.execv(str(sibling), [str(sibling), *argv])
 
 
+EPILOG = f"""\
+Environment:
+  {DIR_ENV}                 Data directory (default: $XDG_DATA_HOME/{PROG})
+  {SKILL_DIR_ENV}           Override skill root when running from a copied file
+  AGENT_OFFLINE             Refuse network calls when set to 1/true/yes/on
+
+Examples:
+  {PROG} sync --fixture ./fixtures.json
+  {PROG} query orders --limit 10
+  {PROG} list --exclude-bulk --include-recent-stubs
+  {PROG} read msg-12345
+  {PROG} step-up --list
+  {PROG} mcp --host 127.0.0.1 --port 8794
+"""
+
+
+class _Parser(argparse.ArgumentParser):
+    def format_help(self) -> str:
+        return (
+            super()
+            .format_help()
+            .replace("usage:", "Usage:", 1)
+            .replace("options:", "Options:", 1)
+            .replace("positional arguments:", "Commands:", 1)
+            .replace(
+                "show this help message and exit",
+                "Display this help message and exit",
+                1,
+            )
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog=PROG,
         description="Category 5 Prepared Mail Gateway CLI.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--dir",
         type=Path,
         default=None,
+        metavar="DIR",
         help=f"Data directory (default: ${DIR_ENV} or $XDG_DATA_HOME/{PROG})",
     )
-    parser.add_argument("--version", action="version", version=f"{PROG} {VERSION}")
 
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("init", help="Initialize the prepared SQLite store")
 
@@ -2509,7 +2591,13 @@ def main(argv: list[str] | None = None) -> int:
             break
 
     parser = build_parser()
+    if not raw_argv:
+        parser.print_help()
+        return 0
     args = parser.parse_args(raw_argv)
+    if not args.command:
+        parser.print_help()
+        return 0
     data_dir = args.dir or default_data_dir()
     store = MailStore(data_dir)
 
@@ -2631,9 +2719,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 4
     except (GatewayError, json.JSONDecodeError) as e:
-        die(str(e), 2)
+        die(f"{args.command}: {e}", 1)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        try:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+        except OSError:
+            pass
+        sys.exit(130)
+    except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        sys.exit(141)
