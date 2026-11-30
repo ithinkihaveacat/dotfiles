@@ -64,7 +64,7 @@ if TYPE_CHECKING:
 PROG = "mail-gateway"
 MCP_PROG = "mail-gateway-mcp"
 VERSION = "0.1.0"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 DIR_ENV = "MAIL_GATEWAY_DIR"
 SKILL_DIR_ENV = "MAIL_GATEWAY_SKILL_DIR"
@@ -2147,6 +2147,7 @@ CREATE TABLE IF NOT EXISTS messages (
     normalized_text TEXT,
     attachments_json TEXT NOT NULL DEFAULT '[]',
     structured_json TEXT NOT NULL DEFAULT '{}',
+    decision_scores_json TEXT NOT NULL DEFAULT '{}',
     redacted_urls_count INTEGER NOT NULL DEFAULT 0,
     hidden_content_stripped INTEGER NOT NULL DEFAULT 0,
     classified_at INTEGER,
@@ -2361,6 +2362,10 @@ class MailStore:
             if "attachments_json" not in cols:
                 conn.execute(
                     "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "decision_scores_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN decision_scores_json TEXT NOT NULL DEFAULT '{}'"
                 )
             conn.execute("DROP TABLE IF EXISTS vault_messages")
             conn.execute(
@@ -2624,6 +2629,18 @@ class MailStore:
         safe_subject = "[withheld auth/secret]" if withheld else san.subject
         stored_normalized = None if withheld else san.normalized_text
         stored_attachments = [] if withheld else extracted_attachments
+        raw_scores = classification.get("_decision_scores")
+        if isinstance(raw_scores, dict) and raw_scores:
+            if withheld:
+                stored_scores: dict[str, Any] = {
+                    k: raw_scores[k]
+                    for k in ("is_auth_or_secret", "category")
+                    if k in raw_scores
+                }
+            else:
+                stored_scores = dict(raw_scores)
+        else:
+            stored_scores = {}
         action_needed = False if withheld else bool(classification.get("action_needed"))
         raw_tags = classification.get("tags") if not withheld else []
         stored_tags = (
@@ -2651,10 +2668,10 @@ class MailStore:
                     subject, list_unsubscribe, is_bulk, category,
                     action_needed, tags_json,
                     withheld, withheld_reason, normalized_text, attachments_json,
-                    structured_json,
+                    structured_json, decision_scores_json,
                     redacted_urls_count, hidden_content_stripped,
                     classified_at, ingested_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(message_id) DO UPDATE SET
                     thread_id = excluded.thread_id,
                     rfc822_message_id = excluded.rfc822_message_id,
@@ -2676,6 +2693,7 @@ class MailStore:
                     normalized_text = excluded.normalized_text,
                     attachments_json = excluded.attachments_json,
                     structured_json = excluded.structured_json,
+                    decision_scores_json = excluded.decision_scores_json,
                     redacted_urls_count = excluded.redacted_urls_count,
                     hidden_content_stripped = excluded.hidden_content_stripped,
                     classified_at = excluded.classified_at,
@@ -2703,6 +2721,7 @@ class MailStore:
                     stored_normalized,
                     json.dumps(stored_attachments, ensure_ascii=False),
                     structured_json,
+                    json.dumps(stored_scores, ensure_ascii=False),
                     redacted_urls_count,
                     hidden_content_stripped,
                     now,
@@ -2932,7 +2951,7 @@ class MailStore:
         sql = (
             "SELECT rowid AS id, message_id, thread_id, rfc822_message_id, "
             "internal_date_ms, from_email AS sender_email, structured_json, "
-            "attachments_json "
+            "attachments_json, decision_scores_json "
             f"FROM messages WHERE {' AND '.join(where)} "
             "ORDER BY internal_date_ms DESC LIMIT ?"
         )
@@ -2965,6 +2984,7 @@ class MailStore:
                 if atts:
                     base["attachments"] = atts
             if table == Category.AUTH_OR_SECRET:
+                auth_scores = json.loads(r["decision_scores_json"] or "{}")
                 base.update(
                     {
                         "service": str(
@@ -2977,6 +2997,8 @@ class MailStore:
                         "withheld": True,
                     }
                 )
+                if isinstance(auth_scores, dict) and auth_scores:
+                    base["decision_scores"] = auth_scores
             elif table == Category.ORDERS:
                 raw_items = payload.get("items")
                 base.update(
@@ -3188,6 +3210,7 @@ class MailStore:
                 "to_json, cc_json, labels_json, subject, is_bulk, category, "
                 "action_needed, tags_json, withheld, "
                 "withheld_reason, normalized_text, attachments_json, "
+                "decision_scores_json, "
                 "redacted_urls_count, hidden_content_stripped "
                 "FROM messages WHERE message_id = ?",
                 (mid,),
@@ -3249,6 +3272,9 @@ class MailStore:
         }
         if rfc_id:
             res["rfc822_message_id"] = rfc_id
+        scores = json.loads(row["decision_scores_json"] or "{}")
+        if isinstance(scores, dict) and scores:
+            res["decision_scores"] = scores
         return res
 
     def map_messages(
@@ -3644,6 +3670,17 @@ def _model_classifier(
     raw_secret_kind, _ = _parse_choice(answers, "secret_kind")
     action_prob = _parse_noul_prob(answers, "action_needed")
     action_needed = action_prob >= 0.5
+    tag_scores = {
+        tag_name: round(_parse_noul_prob(answers, f"tag_{tag_name}"), 4)
+        for tag_name, _ in cfg.tags
+    }
+    decision_scores: dict[str, Any] = {
+        "is_auth_or_secret": round(is_auth_prob, 4),
+        "category": {k: round(v, 4) for k, v in sorted(cat_probs.items())},
+        "action_needed": round(action_prob, 4),
+    }
+    if tag_scores:
+        decision_scores["tags"] = tag_scores
 
     cat_auth_prob = cat_probs.get(str(Category.AUTH_OR_SECRET), 0.0)
     if (
@@ -3658,12 +3695,11 @@ def _model_classifier(
             "action_needed": False,
             "tags": [],
             "detected_by": "decisions",
+            "_decision_scores": decision_scores,
         }
 
     matched_tags = sorted(
-        tag_name
-        for tag_name, _ in cfg.tags
-        if _parse_noul_prob(answers, f"tag_{tag_name}") >= 0.5
+        tag_name for tag_name, score in tag_scores.items() if score >= 0.5
     )
 
     try:
@@ -3702,6 +3738,7 @@ def _model_classifier(
                 "_attachments": [],
                 "_att_redacted_urls": att_redacted,
                 "_att_hidden_stripped": att_hidden,
+                "_decision_scores": decision_scores,
             }
 
     if category not in EXTRACTION_SCHEMAS:
@@ -3714,6 +3751,7 @@ def _model_classifier(
             "_attachments": stored_attachments,
             "_att_redacted_urls": att_redacted,
             "_att_hidden_stripped": att_hidden,
+            "_decision_scores": decision_scores,
         }
 
     combined_for_extract = render_message_with_attachments(
@@ -3736,6 +3774,195 @@ def _model_classifier(
         "_attachments": stored_attachments,
         "_att_redacted_urls": att_redacted,
         "_att_hidden_stripped": att_hidden,
+        "_decision_scores": decision_scores,
+    }
+
+
+def parse_eml_file(
+    eml_path: Path, *, labels: list[str] | None = None
+) -> dict[str, Any]:
+    """Parse a raw RFC 822 .eml file into a synthetic Gmail message dict."""
+    if not eml_path.is_file():
+        raise UsageError(f".eml file not found: {eml_path}")
+    raw_bytes = eml_path.read_bytes()
+    msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
+
+    date_hdr = str(msg.get("Date") or "")
+    try:
+        dt = email.utils.parsedate_to_datetime(date_hdr) if date_hdr else None
+        internal_ms = int(dt.timestamp() * 1000) if dt is not None else now_ms()
+    except (TypeError, ValueError, OverflowError):
+        internal_ms = now_ms()
+
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+    attachments: list[dict[str, Any]] = []
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        ctype = (part.get_content_type() or "application/octet-stream").lower()
+        disp = (part.get_content_disposition() or "").lower()
+        cid = str(part.get("Content-ID") or "").strip()
+        filename = str(part.get_filename() or "").strip()
+        payload_bytes = part.get_payload(decode=True)
+        if not isinstance(payload_bytes, bytes):
+            continue
+        if (
+            ctype.startswith("image/")
+            and disp != "attachment"
+            and (cid or disp == "inline")
+        ):
+            continue
+        is_att = disp == "attachment" or (
+            bool(filename) and ctype not in ("text/plain", "text/html")
+        )
+        if is_att:
+            attachments.append(
+                {
+                    "filename": filename or "attachment",
+                    "mime_type": ctype,
+                    "size_bytes": len(payload_bytes),
+                    "data_base64": base64.b64encode(payload_bytes).decode("ascii"),
+                }
+            )
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        try:
+            decoded = payload_bytes.decode(charset, errors="replace")
+        except LookupError:
+            decoded = payload_bytes.decode("utf-8", errors="replace")
+        if ctype == "text/plain":
+            plain_parts.append(decoded)
+        elif ctype == "text/html":
+            html_parts.append(decoded)
+
+    headers = [
+        {"name": name, "value": str(msg.get(name) or "")}
+        for name in (
+            "From",
+            "To",
+            "Cc",
+            "Subject",
+            "Date",
+            "Message-ID",
+            "List-Unsubscribe",
+        )
+        if msg.get(name)
+    ]
+    return {
+        "id": f"trace-{eml_path.stem[:32]}",
+        "threadId": f"trace-{eml_path.stem[:32]}",
+        "internalDate": str(internal_ms),
+        "labelIds": list(labels or ()),
+        "payload": {"headers": headers},
+        "body_plain": "\n\n".join(plain_parts) if plain_parts else None,
+        "body_html": "\n\n".join(html_parts) if html_parts else None,
+        "attachments": attachments,
+    }
+
+
+def trace_eml(
+    eml_path: Path,
+    *,
+    config: ClassifierConfig | None = None,
+    labels: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run Phase 1, Stage 2a Decisions, attachment extraction, and Stage 2b on a
+    local .eml file without writing to SQLite."""
+    require_online("trace")
+    cfg = config or ClassifierConfig()
+    raw = parse_eml_file(eml_path, labels=labels)
+    parsed = parse_raw_gmail_message(raw, extra_bulk_labels=cfg.bulk_labels)
+    san = sanitize_message(parsed["subject"], parsed["body_plain"], parsed["body_html"])
+    usage = new_usage()
+
+    withheld = False
+    withheld_reason: str | None = None
+    detected_by = "phase1"
+    classification: dict[str, Any] = {}
+    extracted_attachments: list[dict[str, Any]] = []
+    decision_scores: dict[str, Any] = {}
+    redacted_urls = san.redacted_urls_count
+    hidden_stripped = san.hidden_content_stripped
+
+    if san.deterministic_auth:
+        withheld = True
+        withheld_reason = normalize_secret_kind(san.auth_kind)
+        category = str(Category.AUTH_OR_SECRET)
+        classification = {
+            "category": category,
+            "is_auth_or_secret": True,
+            "secret_kind": withheld_reason,
+        }
+    else:
+        classification = _model_classifier(
+            {**parsed, "subject": san.subject},
+            san.normalized_text[:MAX_CLASSIFIER_CHARS],
+            config=cfg,
+            usage=usage,
+        )
+        detected_by = str(classification.get("detected_by") or "decisions")
+        category = str(classification.get("category") or Category.OTHER)
+        if category not in VALID_CATEGORIES:
+            category = str(Category.OTHER)
+        if category == Category.AUTH_OR_SECRET or bool(
+            classification.get("is_auth_or_secret")
+        ):
+            category = str(Category.AUTH_OR_SECRET)
+            withheld = True
+            withheld_reason = normalize_secret_kind(classification.get("secret_kind"))
+        extracted_attachments = list(classification.get("_attachments") or [])
+        redacted_urls += int(classification.get("_att_redacted_urls") or 0)
+        hidden_stripped += int(classification.get("_att_hidden_stripped") or 0)
+        if isinstance(classification.get("_decision_scores"), dict):
+            decision_scores = dict(classification["_decision_scores"])
+
+    action_needed = False if withheld else bool(classification.get("action_needed"))
+    tags = [] if withheld else list(classification.get("tags") or [])
+    structured = _build_structured_payload(
+        parsed, category, classification, detected_by, san.subject
+    )
+    att_trace = [
+        {
+            "filename": a["filename"],
+            "mime_type": a["mime_type"],
+            "size_bytes": a["size_bytes"],
+            "extracted": a["extracted"],
+            "text_len": len(a.get("text") or ""),
+            "text_preview": (a.get("text") or "")[:200],
+        }
+        for a in ([] if withheld else extracted_attachments)
+    ]
+    return {
+        "file": str(eml_path),
+        "parsed": {
+            "from_name": parsed["from_name"],
+            "from_email": parsed["from_email"],
+            "subject": "[withheld auth/secret]" if withheld else san.subject,
+            "rfc822_message_id": parsed.get("rfc822_message_id", ""),
+            "labels": parsed["labels"],
+            "list_unsubscribe": bool(parsed["list_unsubscribe"]),
+            "is_bulk": bool(parsed["is_bulk"]),
+            "attachment_count": len(parsed.get("attachments") or []),
+        },
+        "phase1": {
+            "deterministic_auth": san.deterministic_auth,
+            "auth_kind": san.auth_kind,
+            "redacted_urls_count": redacted_urls,
+            "hidden_content_stripped": hidden_stripped,
+        },
+        "decision_scores": decision_scores,
+        "classification": {
+            "category": category,
+            "action_needed": action_needed,
+            "tags": tags,
+            "withheld": withheld,
+            "withheld_reason": withheld_reason,
+            "detected_by": detected_by,
+        },
+        "structured": structured,
+        "attachments": att_trace,
+        "usage": format_usage_summary(usage, include_map=False),
     }
 
 
@@ -4028,6 +4255,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_map.add_argument("--until", default=None)
     p_map.add_argument("--limit", type=int, default=5)
 
+    p_trace = sub.add_parser(
+        "trace",
+        parents=[common],
+        help="Trace a local .eml file through Phase 1, Stage 2a scores, and Stage 2b",
+    )
+    p_trace.add_argument("eml_path", type=Path, help="Path to a raw .eml file")
+    p_trace.add_argument(
+        "--labels",
+        default="",
+        help="Optional comma-separated Gmail labels to simulate",
+    )
+
     sub.add_parser(
         "mcp",
         help="Run the Streamable HTTP / stdio MCP gateway server",
@@ -4120,6 +4359,11 @@ def main(argv: list[str] | None = None) -> int:
                 until=args.until,
                 limit=args.limit,
             )
+            print(json.dumps(out, indent=2))
+        elif args.command == "trace":
+            cfg = load_classifier_config(data_dir)
+            lbls = [x.strip() for x in (args.labels or "").split(",") if x.strip()]
+            out = trace_eml(args.eml_path, config=cfg, labels=lbls)
             print(json.dumps(out, indent=2))
     except AccessDeniedError as e:
         err_payload: dict[str, Any] = {

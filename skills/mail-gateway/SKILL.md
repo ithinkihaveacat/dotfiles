@@ -62,5 +62,12 @@ interface (`mail-gateway-mcp`).
   expose metadata only; `read` returns full structured records; Stage 2b
   extraction and `map` render body and extracted attachments together for LLM
   prompts.
+- **Diagnostics & decision scores:** Stage 2a numeric probabilities
+  (`decision_scores`, zero email content/secrets) are persisted in
+  `messages.decision_scores_json` and returned on `read` and
+  `query auth_or_secret` (never on `<30m` stubs). Run
+  `mail-gateway trace <file.eml> [--dir DIR]` to replay a downloaded `.eml`
+  through Phase 1, Stage 2a scores, attachment extraction, and Stage 2b without
+  modifying SQLite.
 - **Hard budgets:** Hourly and daily message-read caps and lookback caps are
   persisted in SQLite per caller.
