@@ -11,23 +11,29 @@ Runs Phases 1-2 ingestion into a local SQLite store:
   - Phase 1: enforces a >=30-minute age floor on provider internalDate (not
     the spoofable Date header), strips hidden HTML/CSS/Unicode and
     magic-login/password-reset URLs, and detects auth/secret messages.
-  - Phase 2: classifies eligible messages with an isolated zero-tool model
-    into structured tables (orders, invoices, shipping, travel, threads,
-    auth_or_secret), withholding auth_or_secret values while keeping
-    message_id and sender metadata.
+  - Phase 2: classifies eligible messages with an isolated zero-tool Gemini
+    model into structured category metadata stored in messages.structured_json
+    (orders, invoices, shipping, travel, threads, auth_or_secret), withholding
+    auth_or_secret values while keeping message_id and sender metadata.
 
-Never requests or implements send, compose, modify, or delete operations.
+Fails fast when AGENT_OFFLINE=1 is active. Never requests or implements send,
+compose, modify, or delete operations.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import datetime
+import email.header
+import email.message
+import email.policy
 import email.utils
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import sqlite3
@@ -44,12 +50,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    import threading
+    from collections.abc import Callable, Iterator
 
 PROG = "mail-gateway"
 MCP_PROG = "mail-gateway-mcp"
 VERSION = "0.1.0"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 DIR_ENV = "MAIL_GATEWAY_DIR"
 SKILL_DIR_ENV = "MAIL_GATEWAY_SKILL_DIR"
@@ -69,6 +76,7 @@ DEFAULT_DAILY_READ_CAP = 200
 DEFAULT_MAX_PAGE_SIZE = 50
 DEFAULT_MAX_MAP_BATCH = 10
 DEFAULT_VAULT_RETENTION_DAYS = 7
+BUDGET_RETENTION_DAYS = 7
 DEFAULT_MODEL = "gemini-flash-lite-latest"
 DEFAULT_GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -104,11 +112,32 @@ STRUCTURED_TABLES = (
 VALID_CATEGORIES = (*STRUCTURED_TABLES, Category.OTHER)
 BULK_LABELS = frozenset({"CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"})
 
+# Closed allowlist for withheld secret_kind so model output can never smuggle
+# secret codes into Read Level 3 metadata or 403 error responses.
+ALLOWED_SECRET_KINDS = frozenset(
+    {
+        "otp_code",
+        "password_reset",
+        "magic_login",
+        "recovery_secret",
+        "auth_link",
+        "api_key",
+        "pin",
+        "passcode",
+        "session_token",
+        "auth_or_secret",
+    }
+)
+
 # --- Errors ------------------------------------------------------------------
 
 
 class GatewayError(Exception):
     """Base error for mail-gateway operations."""
+
+
+class OfflineError(GatewayError):
+    """Operation refused because AGENT_OFFLINE=1 is active."""
 
 
 class UsageError(GatewayError):
@@ -169,12 +198,23 @@ def env_int(name: str, default: int, *, minimum: int = 0) -> int:
     return value
 
 
+def parse_bool(value: str | None) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def env_bool(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+    return parse_bool(os.environ.get(name))
 
 
 def is_offline() -> bool:
     return env_bool("AGENT_OFFLINE")
+
+
+def require_online(operation: str = PROG) -> None:
+    if is_offline():
+        raise OfflineError(
+            f"offline mode (AGENT_OFFLINE=1): {operation} requires online mode"
+        )
 
 
 def skill_root(script_file: str = __file__) -> Path:
@@ -210,6 +250,17 @@ def step_up_command(message_id: str) -> str:
     return f"{prefix} {message_id}"
 
 
+def sender_service(from_email: str) -> str:
+    clean = from_email.strip().lower()
+    domain = clean.rsplit("@", 1)[-1] if "@" in clean else clean
+    return domain[:120] or "unknown"
+
+
+def normalize_secret_kind(raw_kind: Any) -> str:
+    slug = re.sub(r"[^a-z0-9_]+", "_", str(raw_kind or "").strip().lower()).strip("_")
+    return slug if slug in ALLOWED_SECRET_KINDS else "auth_or_secret"
+
+
 def now_ms(clock: Callable[[], float] | None = None) -> int:
     return int((clock() if clock is not None else time.time()) * 1000)
 
@@ -221,6 +272,8 @@ def iso_utc(ms: int) -> str:
 
 def parse_timestamp_ms(value: str) -> int:
     """Parse ISO-8601 date/datetime, epoch seconds, or epoch milliseconds."""
+    if not isinstance(value, str):
+        raise UsageError(f"timestamp must be a string, got {type(value).__name__}")
     text = value.strip()
     if re.fullmatch(r"\d{13}", text):
         return int(text)
@@ -237,8 +290,30 @@ def parse_timestamp_ms(value: str) -> int:
     return int(dt.timestamp() * 1000)
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 # --- Phase 1: HTML, CSS, Unicode, URL, and Auth Sanitisation -----------------
 
+VOID_TAGS = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
 DROP_TAGS = frozenset(
     {
         "script",
@@ -256,6 +331,7 @@ DROP_TAGS = frozenset(
         "link",
     }
 )
+RAW_DROP_TAGS = frozenset({"script", "style", "head"})
 BLOCK_TAGS = frozenset(
     {
         "p",
@@ -282,7 +358,8 @@ BLOCK_TAGS = frozenset(
     }
 )
 
-# Zero-width, bidi override/isolate, soft hyphen, BOM, and Unicode Tag block.
+# Zero-width, bidi override/isolate, soft hyphen, BOM, Variation Selectors
+# (U+180B-U+180F, U+FE00-U+FE0F, U+E0100-U+E01EF), and Unicode Tag block.
 INVISIBLE_UNICODE_RE = re.compile(
     "["
     "\u00ad"
@@ -290,46 +367,51 @@ INVISIBLE_UNICODE_RE = re.compile(
     "\u061c"
     "\u115f\u1160"
     "\u17b4\u17b5"
-    "\u180e"
+    "\u180b-\u180f"
     "\u200b-\u200f"
     "\u202a-\u202e"
     "\u2060-\u206f"
     "\u3164"
+    "\ufe00-\ufe0f"
     "\ufeff"
     "\uffa0"
     "\U000e0000-\U000e007f"
+    "\U000e0100-\U000e01ef"
     "]"
 )
 
+CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+CSS_UNITS = r"(?:px|pt|em|rem|%|vw|vh|vmin|vmax|ch|ex)"
 HIDDEN_STYLE_PATTERNS = (
     re.compile(r"\bdisplay\s*:\s*none\b", re.IGNORECASE),
-    re.compile(r"\bvisibility\s*:\s*hidden\b", re.IGNORECASE),
+    re.compile(r"\bvisibility\s*:\s*(?:hidden|collapse)\b", re.IGNORECASE),
     re.compile(
-        r"\bopacity\s*:\s*0(?:\.0+)?(?:\s*!important)?(?:\s*;|\s*$)", re.IGNORECASE
+        r"\bopacity\s*:\s*(?:0(?:\.0+)?|0?\.0[0-2]?|\.0+)(?:%)?(?:\s*!important)?(?:\s*;|\s*$)",
+        re.IGNORECASE,
     ),
     re.compile(
-        r"\bfont-size\s*:\s*(?:0(?:\.0+)?|0?\.\d+|1)(?:px|pt|em|rem|%)?(?:\s*!important)?(?:\s*;|\s*$)",
+        rf"\bfont-size\s*:\s*(?:0(?:\.0+)?|0?\.\d+|\.\d+|1){CSS_UNITS}?(?:\s*!important)?(?:\s*;|\s*$)",
         re.IGNORECASE,
     ),
     re.compile(r"\bcolor\s*:\s*transparent\b", re.IGNORECASE),
     re.compile(
-        r"\bcolor\s*:\s*(?:rgba|hsla)\s*\([^)]*,\s*0(?:\.0+)?\s*\)",
+        r"\bcolor\s*:\s*(?:rgba|hsla)\s*\([^)]*,\s*0(?:\.0+)?%?\s*\)",
         re.IGNORECASE,
     ),
-    re.compile(r"\btext-indent\s*:\s*-\d{3,}(?:px|em|rem|%)", re.IGNORECASE),
-    re.compile(r"\b(?:left|top)\s*:\s*-\d{3,}(?:px|em|rem|%)", re.IGNORECASE),
     re.compile(
-        r"\bmax-height\s*:\s*0(?:px|pt|em|rem|%)?(?:\s*!important)?(?:\s*;|\s*$)",
+        r"\b(?:text-indent|left|top)\s*:\s*-(?:\d{3,}(?:px)?|\d{2,}(?:em|rem|vw|vh|%))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bmax-(?:height|width)\s*:\s*0{CSS_UNITS}?(?:\s*!important)?(?:\s*;|\s*$)",
         re.IGNORECASE,
     ),
     re.compile(r"\bclip\s*:\s*rect\s*\(\s*0", re.IGNORECASE),
+    re.compile(r"\bclip-path\s*:\s*inset\s*\(\s*(?:50|100)%", re.IGNORECASE),
+    re.compile(r"\btransform\s*:\s*scale\s*\(\s*0(?:\.0+)?\s*\)", re.IGNORECASE),
     re.compile(r"\bmso-hide\s*:\s*all\b", re.IGNORECASE),
 )
 
-WHITE_COLOR_RE = re.compile(
-    r"(?:^|;)\s*color\s*:\s*(?:#fff(?:fff)?|white|rgb\s*\(\s*255\s*,\s*255\s*,\s*255\s*\))\s*(?:!important)?\s*(?:;|$)",
-    re.IGNORECASE,
-)
 BG_COLOR_RE = re.compile(
     r"(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)",
     re.IGNORECASE,
@@ -341,39 +423,65 @@ FG_COLOR_RE = re.compile(
 
 
 def _norm_css_color(value: str) -> str:
-    c = value.lower().replace("!important", "").strip()
-    if c in ("#fff", "#ffffff", "white", "rgb(255,255,255)", "rgb(255, 255, 255)"):
+    c = re.sub(r"\s+", "", value.lower().replace("!important", ""))
+    if c in (
+        "#fff",
+        "#ffff",
+        "#ffffff",
+        "#ffffffff",
+        "white",
+        "rgb(255,255,255)",
+        "rgba(255,255,255,1)",
+        "rgba(255,255,255,1.0)",
+    ):
         return "#ffffff"
-    if c in ("#000", "#000000", "black", "rgb(0,0,0)", "rgb(0, 0, 0)"):
+    if c in (
+        "#000",
+        "#000f",
+        "#000000",
+        "#000000ff",
+        "black",
+        "rgb(0,0,0)",
+        "rgba(0,0,0,1)",
+    ):
         return "#000000"
-    return re.sub(r"\s+", "", c)
+    if re.fullmatch(r"#[0-9a-f]{3}", c):
+        return "#" + "".join(ch * 2 for ch in c[1:])
+    if re.fullmatch(r"#[0-9a-f]{4}", c) and c[4] == "f":
+        return "#" + "".join(ch * 2 for ch in c[1:4])
+    m = re.fullmatch(r"rgba?\((\d+),(\d+),(\d+)(?:,1(?:\.0+)?)?\)", c)
+    if m:
+        r, g, b = (min(255, int(x)) for x in m.groups())
+        return f"#{r:02x}{g:02x}{b:02x}"
+    return c
 
 
 def is_hidden_style(style: str) -> bool:
     if not style:
         return False
+    cleaned = CSS_COMMENT_RE.sub("", style)
     for pat in HIDDEN_STYLE_PATTERNS:
-        if pat.search(style):
+        if pat.search(cleaned):
             return True
-    # Zero width/height with overflow:hidden
-    if re.search(r"\boverflow\s*:\s*hidden\b", style, re.IGNORECASE) and re.search(
-        r"\b(?:width|height)\s*:\s*0(?:px|pt|em|rem|%)?(?:\s|;|$)", style, re.IGNORECASE
+    if re.search(r"\boverflow\s*:\s*hidden\b", cleaned, re.IGNORECASE) and re.search(
+        rf"\b(?:width|height)\s*:\s*(?:0|1px){CSS_UNITS}?(?:\s|;|$)",
+        cleaned,
+        re.IGNORECASE,
     ):
         return True
-    # Same foreground and background color (e.g. white-on-white hidden prompt text)
-    fg = FG_COLOR_RE.search(style)
-    bg = BG_COLOR_RE.search(style)
+    fg = FG_COLOR_RE.search(cleaned)
+    bg = BG_COLOR_RE.search(cleaned)
     if fg and bg and _norm_css_color(fg.group(1)) == _norm_css_color(bg.group(1)):
         return True
-    # Explicit white text with no background specified (classic hidden preheader/injection)
-    return bool(WHITE_COLOR_RE.search(style) and not bg)
+    return bool(fg and _norm_css_color(fg.group(1)) == "#ffffff" and not bg)
 
 
 AUTH_URL_PATH_RE = re.compile(
-    r"/(?:auth|login|log-in|signin|sign-in|magic[-_]?link|magic[-_]?login|"
-    r"password[-_]?reset|reset[-_]?password|forgot[-_]?password|recover|"
-    r"verify[-_]?email|verify[-_]?login|confirm[-_]?email|activate|"
-    r"one[-_]?time|otp|sso|oauth|authorize|session|token|redeem|claim-login)\b",
+    r"(?:^|/|_|-)(?:auth|login|log[-_]?in|signin|sign[-_]?in|magic[-_]?link|"
+    r"magic[-_]?login|password[-_]?reset|reset[-_]?password|forgot[-_]?password|"
+    r"recover|verify[-_]?email|verify[-_]?login|confirm[-_]?email|activate|"
+    r"one[-_]?time|otp|sso|oauth|authorize|sessions?|tokens?|redeem|claim[-_]?login|"
+    r"reset)(?=$|/|_|-)",
     re.IGNORECASE,
 )
 AUTH_URL_PARAM_NAMES = frozenset(
@@ -381,10 +489,12 @@ AUTH_URL_PARAM_NAMES = frozenset(
         "token",
         "code",
         "auth",
+        "auth_code",
         "auth_token",
         "login_token",
         "reset_token",
         "verify_token",
+        "verification_code",
         "verification_token",
         "access_token",
         "id_token",
@@ -410,65 +520,66 @@ AUTH_URL_PARAM_NAMES = frozenset(
         "reset",
     }
 )
-URL_RE = re.compile(r"https?://[^\s<>\"'()\[\]{}]+", re.IGNORECASE)
+ALWAYS_SENSITIVE_PARAMS = frozenset(
+    {
+        "reset_token",
+        "login_token",
+        "magic_token",
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "oobcode",
+        "jwt",
+        "otp",
+        "passcode",
+        "secret",
+        "api_key",
+        "apikey",
+        "auth_code",
+        "verification_code",
+    }
+)
+REDIRECT_WRAPPER_PARAMS = frozenset(
+    {
+        "url",
+        "q",
+        "u",
+        "redirect",
+        "redirect_uri",
+        "redirect_url",
+        "target",
+        "dest",
+        "destination",
+        "next",
+        "continue",
+        "return_to",
+        "returnurl",
+        "goto",
+    }
+)
+FRAGMENT_SECRET_RE = re.compile(
+    r"(?:^|[&#?])(?:access_token|id_token|refresh_token|token|code|jwt|secret|"
+    r"session|otp|passcode|reset|magic)=",
+    re.IGNORECASE,
+)
+URL_RE = re.compile(r"https?://[^\s<>\"'\[\]{}]+", re.IGNORECASE)
 
 
-def is_auth_url(url: str) -> bool:
-    """Return True if a URL looks like a magic-login, password-reset, or
-    secret-bearing verification link."""
-    try:
-        parsed = urllib.parse.urlsplit(url)
-    except ValueError:
-        return True
-    path = urllib.parse.unquote(parsed.path or "")
-    if AUTH_URL_PATH_RE.search(path):
-        return True
-    if parsed.query:
-        params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-        for key, values in params.items():
-            low = key.lower()
-            if low in AUTH_URL_PARAM_NAMES and (
-                any(len(v) >= 6 for v in values)
-                or low
-                in {
-                    "reset_token",
-                    "login_token",
-                    "magic_token",
-                    "access_token",
-                    "id_token",
-                    "refresh_token",
-                    "oobcode",
-                    "jwt",
-                    "otp",
-                    "passcode",
-                    "secret",
-                    "api_key",
-                    "apikey",
-                }
-            ):
-                return True
-            if "token" in low or "secret" in low or "password" in low or "magic" in low:
-                return True
-    return bool(
-        parsed.fragment
-        and re.search(
-            r"(?:access_token|id_token|token|code|reset|magic)=",
-            parsed.fragment,
-            re.IGNORECASE,
-        )
-    )
+def _scrub_surrogates(text: str) -> str:
+    return text.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def strip_invisible_unicode(text: str) -> tuple[str, int]:
-    """Strip hidden/invisible Unicode characters and control codes."""
+    """Strip hidden/invisible Unicode characters, variation selectors, and control codes."""
     removed = 0
+    safe_text = _scrub_surrogates(text)
 
     def _count_sub(match: re.Match[str]) -> str:
         nonlocal removed
         removed += len(match.group(0))
         return ""
 
-    cleaned = INVISIBLE_UNICODE_RE.sub(_count_sub, text)
+    cleaned = INVISIBLE_UNICODE_RE.sub(_count_sub, safe_text)
     out_chars: list[str] = []
     for ch in cleaned:
         cat = unicodedata.category(ch)
@@ -480,17 +591,68 @@ def strip_invisible_unicode(text: str) -> tuple[str, int]:
     return normalized, removed
 
 
+def is_auth_url(url: str, *, _depth: int = 0) -> bool:
+    """Return True if a URL looks like a magic-login, password-reset, redirect-wrapped
+    auth link, credential-bearing userinfo URL, or secret-bearing verification link."""
+    cleaned, _ = strip_invisible_unicode(url.strip())
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return True
+    if parsed.username or parsed.password:
+        return True
+    path = urllib.parse.unquote(parsed.path or "")
+    if AUTH_URL_PATH_RE.search(path):
+        return True
+    if parsed.query:
+        params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        for key, values in params.items():
+            low = key.lower()
+            if low in AUTH_URL_PARAM_NAMES and (
+                any(len(v) >= 6 for v in values) or low in ALWAYS_SENSITIVE_PARAMS
+            ):
+                return True
+            if (
+                "token" in low
+                or "secret" in low
+                or "password" in low
+                or "magic" in low
+                or "passcode" in low
+            ):
+                return True
+            if _depth < 3 and low in REDIRECT_WRAPPER_PARAMS:
+                for val in values:
+                    unwrapped = urllib.parse.unquote(val).strip()
+                    if unwrapped.lower().startswith(("http://", "https://")) and (
+                        is_auth_url(unwrapped, _depth=_depth + 1)
+                    ):
+                        return True
+    if parsed.fragment:
+        frag = urllib.parse.unquote(parsed.fragment)
+        if FRAGMENT_SECRET_RE.search(frag):
+            return True
+    return False
+
+
+def _split_url_trailing(raw: str) -> tuple[str, str]:
+    trailing = ""
+    while raw:
+        last = raw[-1]
+        if last in ".,;:!?" or (last == ")" and raw.count(")") > raw.count("(")):
+            trailing = last + trailing
+            raw = raw[:-1]
+        else:
+            break
+    return raw, trailing
+
+
 def redact_auth_urls(text: str) -> tuple[str, int]:
     """Replace magic-login, password-reset, and token-bearing URLs."""
     count = 0
 
     def _replace(match: re.Match[str]) -> str:
         nonlocal count
-        raw = match.group(0)
-        trailing = ""
-        while raw and raw[-1] in ".,;:!?":
-            trailing = raw[-1] + trailing
-            raw = raw[:-1]
+        raw, trailing = _split_url_trailing(match.group(0))
         if is_auth_url(raw):
             count += 1
             return "[REDACTED_AUTH_URL]" + trailing
@@ -499,50 +661,94 @@ def redact_auth_urls(text: str) -> tuple[str, int]:
     return URL_RE.sub(_replace, text), count
 
 
-class _SafeHTMLStripper(HTMLParser):
-    """Strip HTML to plain text while discarding scripts, styles, comments,
-    and CSS-hidden elements, and redacting auth/magic-login hrefs."""
+class _HTMLStripper(HTMLParser):
+    """HTML-to-text converter with HTML5 void-element awareness and tag-matched
+    stack unwinding.
 
-    def __init__(self) -> None:
+    When raw=False (Phase 1 sanitised mode), discards DROP_TAGS, comments, and
+    CSS/ARIA-hidden subtrees, and redacts auth/magic-login hrefs.
+    When raw=True (owner step-up mode), discards only script/style/head and
+    preserves visible hrefs for human inspection.
+    """
+
+    def __init__(self, *, raw: bool = False) -> None:
         super().__init__(convert_charrefs=True)
+        self.raw = raw
         self.parts: list[str] = []
         self.skip_depth = 0
         self.hidden_stripped = 0
         self.redacted_urls = 0
-        self._stack: list[bool] = []  # True if this element started a skip
+        self._stack: list[tuple[str, bool]] = []
+        self._open_counts: dict[str, int] = {}
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         low = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
-        hidden = (
-            low in DROP_TAGS
-            or "hidden" in attr_map
-            or attr_map.get("aria-hidden", "").lower() == "true"
-            or is_hidden_style(attr_map.get("style", ""))
-        )
+        if self.raw:
+            hidden = low in RAW_DROP_TAGS
+        else:
+            hidden = (
+                low in DROP_TAGS
+                or "hidden" in attr_map
+                or attr_map.get("aria-hidden", "").strip().lower() == "true"
+                or is_hidden_style(attr_map.get("style", ""))
+            )
+
+        if low in VOID_TAGS:
+            if (
+                hidden
+                and not self.raw
+                and low not in ("head", "style", "script", "meta", "link", "title")
+            ):
+                self.hidden_stripped += 1
+            elif self.skip_depth == 0 and low in BLOCK_TAGS:
+                self.parts.append("\n")
+            return
+
         if hidden:
             self.skip_depth += 1
-            if low not in ("head", "style", "script", "meta", "link", "title"):
+            if not self.raw and low not in (
+                "head",
+                "style",
+                "script",
+                "meta",
+                "link",
+                "title",
+            ):
                 self.hidden_stripped += 1
-            self._stack.append(True)
+            self._stack.append((low, True))
+            self._open_counts[low] = self._open_counts.get(low, 0) + 1
             return
-        self._stack.append(False)
+
+        self._stack.append((low, False))
+        self._open_counts[low] = self._open_counts.get(low, 0) + 1
         if self.skip_depth > 0:
             return
         if low in BLOCK_TAGS:
             self.parts.append("\n")
         if low == "a":
-            href = attr_map.get("href", "").strip()
-            if href and is_auth_url(href):
+            href_raw = attr_map.get("href", "").strip()
+            href_clean, _ = strip_invisible_unicode(href_raw)
+            if self.raw:
+                if href_clean.startswith(("http://", "https://")):
+                    self.parts.append(f" ({href_clean}) ")
+            elif href_clean and is_auth_url(href_clean):
                 self.redacted_urls += 1
                 self.parts.append(" [REDACTED_AUTH_URL] ")
 
     def handle_endtag(self, tag: str) -> None:
-        if self._stack:
-            was_skip = self._stack.pop()
-            if was_skip and self.skip_depth > 0:
-                self.skip_depth -= 1
-        if self.skip_depth == 0 and tag.lower() in BLOCK_TAGS:
+        low = tag.lower()
+        if low in VOID_TAGS:
+            return
+        if self._open_counts.get(low, 0) > 0:
+            while self._stack:
+                popped_tag, was_skip = self._stack.pop()
+                self._open_counts[popped_tag] -= 1
+                if was_skip and self.skip_depth > 0:
+                    self.skip_depth -= 1
+                if popped_tag == low:
+                    break
+        if self.skip_depth == 0 and low in BLOCK_TAGS:
             self.parts.append("\n")
 
     def handle_data(self, data: str) -> None:
@@ -550,41 +756,8 @@ class _SafeHTMLStripper(HTMLParser):
             self.parts.append(data)
 
     def handle_comment(self, data: str) -> None:
-        if data.strip():
+        if not self.raw and data.strip():
             self.hidden_stripped += 1
-
-
-class _RawHTMLStripper(HTMLParser):
-    """Plain HTML-to-text for owner step-up viewing (keeps auth links/codes)."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
-        self.skip_depth = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        low = tag.lower()
-        if low in ("script", "style", "head"):
-            self.skip_depth += 1
-            return
-        if self.skip_depth == 0 and low in BLOCK_TAGS:
-            self.parts.append("\n")
-        if self.skip_depth == 0 and low == "a":
-            attr_map = {k.lower(): (v or "") for k, v in attrs}
-            href = attr_map.get("href", "").strip()
-            if href.startswith(("http://", "https://")):
-                self.parts.append(f" ({href}) ")
-
-    def handle_endtag(self, tag: str) -> None:
-        low = tag.lower()
-        if low in ("script", "style", "head") and self.skip_depth > 0:
-            self.skip_depth -= 1
-        elif self.skip_depth == 0 and low in BLOCK_TAGS:
-            self.parts.append("\n")
-
-    def handle_data(self, data: str) -> None:
-        if self.skip_depth == 0:
-            self.parts.append(data)
 
 
 def collapse_whitespace(text: str) -> str:
@@ -692,7 +865,7 @@ def detect_auth_or_secret(
         if pat.search(body_text):
             return True, kind
     if redacted_urls > 0 and re.search(
-        r"\b(?:verify|sign\s*in|log\s*in|reset|confirm|password|magic|one[- ]?time|code|pin)\b",
+        r"\b(?:verify|sign\s*in|log\s*in|reset|confirm|password|magic|one[- ]?time|code|pin|account|login)\b",
         f"{subject}\n{body_text[:1000]}",
         re.IGNORECASE,
     ):
@@ -702,6 +875,7 @@ def detect_auth_or_secret(
 
 @dataclass(slots=True, frozen=True)
 class SanitizedMessage:
+    subject: str
     normalized_text: str
     raw_text: str
     redacted_urls_count: int
@@ -715,31 +889,30 @@ def sanitize_message(
     body_plain: str | None,
     body_html: str | None,
 ) -> SanitizedMessage:
-    """Run Phase 1 sanitisation on a message's text/HTML payload."""
+    """Run Phase 1 sanitisation on a message's subject, plain text, and HTML."""
     hidden_count = 0
     redacted_count = 0
+    plain = body_plain if (body_plain and body_plain.strip()) else None
 
     if body_html:
-        raw_stripper = _RawHTMLStripper()
-        raw_stripper.feed(body_html)
-        raw_stripper.close()
-        raw_text = collapse_whitespace(body_plain or "".join(raw_stripper.parts))
-
-        safe_stripper = _SafeHTMLStripper()
+        safe_stripper = _HTMLStripper(raw=False)
         safe_stripper.feed(body_html)
         safe_stripper.close()
         hidden_count += safe_stripper.hidden_stripped
         redacted_count += safe_stripper.redacted_urls
-        # Prefer text/plain when present, but still count hidden HTML tricks if
-        # HTML was sent alongside plain text.
-        base_text = (
-            body_plain
-            if (body_plain and body_plain.strip())
-            else "".join(safe_stripper.parts)
-        )
+
+        if plain is not None:
+            raw_text = collapse_whitespace(plain)
+            base_text = plain
+        else:
+            raw_stripper = _HTMLStripper(raw=True)
+            raw_stripper.feed(body_html)
+            raw_stripper.close()
+            raw_text = collapse_whitespace("".join(raw_stripper.parts))
+            base_text = "".join(safe_stripper.parts)
     else:
-        raw_text = collapse_whitespace(body_plain or "")
-        base_text = body_plain or ""
+        raw_text = collapse_whitespace(plain or "")
+        base_text = plain or ""
 
     base_text = html.unescape(base_text)
     cleaned_unicode, uni_removed = strip_invisible_unicode(base_text)
@@ -752,13 +925,19 @@ def sanitize_message(
     if len(normalized) > MAX_NORMALIZED_CHARS:
         normalized = normalized[:MAX_NORMALIZED_CHARS] + "\n[TRUNCATED]"
 
-    subj_clean, subj_uni = strip_invisible_unicode(subject or "")
+    subj_uni_clean, subj_uni = strip_invisible_unicode(subject or "")
     hidden_count += subj_uni
+    subj_redacted, subj_urls = redact_auth_urls(subj_uni_clean)
+    redacted_count += subj_urls
+    clean_subject = re.sub(r"\s+", " ", subj_redacted).strip()
 
-    is_auth, auth_kind = detect_auth_or_secret(subj_clean, normalized, redacted_count)
+    is_auth, auth_kind = detect_auth_or_secret(
+        subj_uni_clean, normalized, redacted_count
+    )
     return SanitizedMessage(
+        subject=clean_subject,
         normalized_text=normalized,
-        raw_text=raw_text,
+        raw_text=_scrub_surrogates(raw_text),
         redacted_urls_count=redacted_count,
         hidden_content_stripped=hidden_count,
         deterministic_auth=is_auth,
@@ -769,11 +948,56 @@ def sanitize_message(
 # --- Gmail Payload Parsing ---------------------------------------------------
 
 
-def _decode_b64url(data: str) -> str:
+def _decode_mime_header(value: str) -> str:
+    if not value:
+        return ""
+    if "=?" not in value:
+        return _scrub_surrogates(value)
+    parts: list[str] = []
+    try:
+        decoded = email.header.decode_header(value)
+    except Exception:
+        return _scrub_surrogates(value)
+    for chunk, charset in decoded:
+        if isinstance(chunk, bytes):
+            enc = charset or "utf-8"
+            try:
+                parts.append(chunk.decode(enc, errors="replace"))
+            except LookupError:
+                parts.append(chunk.decode("utf-8", errors="replace"))
+        else:
+            parts.append(chunk)
+    return _scrub_surrogates("".join(parts))
+
+
+def _part_charset(part: dict[str, Any]) -> str:
+    for hdr in part.get("headers") or ():
+        if str(hdr.get("name") or "").lower() == "content-type":
+            msg = email.message.Message()
+            msg["Content-Type"] = str(hdr.get("value") or "")
+            charset = msg.get_content_charset()
+            if charset:
+                return charset
+    return "utf-8"
+
+
+def _is_attachment_part(part: dict[str, Any]) -> bool:
+    if part.get("filename"):
+        for hdr in part.get("headers") or ():
+            if str(hdr.get("name") or "").lower() == "content-disposition":
+                disp = str(hdr.get("value") or "").lower()
+                if disp.startswith("attachment"):
+                    return True
+    return False
+
+
+def _decode_b64url(data: str, charset: str = "utf-8") -> str:
     padded = data + "=" * ((4 - len(data) % 4) % 4)
-    return base64.urlsafe_b64decode(padded.encode("ascii")).decode(
-        "utf-8", errors="replace"
-    )
+    raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+    try:
+        return raw_bytes.decode(charset, errors="replace")
+    except LookupError:
+        return raw_bytes.decode("utf-8", errors="replace")
 
 
 def _extract_parts(payload: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -781,13 +1005,15 @@ def _extract_parts(payload: dict[str, Any]) -> tuple[list[str], list[str]]:
     html_parts: list[str] = []
 
     def _walk(part: dict[str, Any]) -> None:
+        if _is_attachment_part(part):
+            return
         mime = (part.get("mimeType") or "").lower()
         body = part.get("body") or {}
         data = body.get("data")
         if data and mime == "text/plain":
-            plain_parts.append(_decode_b64url(data))
+            plain_parts.append(_decode_b64url(data, _part_charset(part)))
         elif data and mime == "text/html":
-            html_parts.append(_decode_b64url(data))
+            html_parts.append(_decode_b64url(data, _part_charset(part)))
         for child in part.get("parts") or []:
             _walk(child)
 
@@ -798,11 +1024,27 @@ def _extract_parts(payload: dict[str, Any]) -> tuple[list[str], list[str]]:
 def parse_address_list(raw: str) -> list[dict[str, str]]:
     if not raw:
         return []
+    unfolded = re.sub(r"[\r\n]+", " ", raw).strip()
+    if not unfolded:
+        return []
     out: list[dict[str, str]] = []
-    for name, addr in email.utils.getaddresses([raw]):
-        addr = addr.strip().lower()
+    try:
+        _, hdr = email.policy.default.header_store_parse("To", unfolded)
+        addresses = getattr(hdr, "addresses", ())
+        for addr_obj in addresses:
+            addr = _scrub_surrogates(addr_obj.addr_spec or "").strip().lower()
+            if addr and "@" in addr:
+                clean_name, _ = strip_invisible_unicode(addr_obj.display_name or "")
+                out.append({"name": clean_name.strip(), "email": addr})
+        if out:
+            return out
+    except Exception:
+        pass
+    for name, addr in email.utils.getaddresses([unfolded], strict=False):
+        addr = _scrub_surrogates(addr).strip().lower()
         if addr:
-            out.append({"name": name.strip(), "email": addr})
+            decoded_name, _ = strip_invisible_unicode(_decode_mime_header(name))
+            out.append({"name": decoded_name.strip(), "email": addr})
     return out
 
 
@@ -812,9 +1054,15 @@ def parse_raw_gmail_message(
     """Normalize a Gmail API message resource (or synthetic fixture dict)."""
     message_id = str(raw["id"])
     thread_id = str(raw.get("threadId") or message_id)
-    if "internalDate" not in raw:
+    raw_idate = raw.get("internalDate")
+    if raw_idate is None or str(raw_idate).strip() == "":
         raise SyncError(f"message {message_id} missing provider internalDate")
-    internal_date_ms = int(raw["internalDate"])
+    try:
+        internal_date_ms = int(raw_idate)
+    except (TypeError, ValueError) as e:
+        raise SyncError(
+            f"message {message_id} has invalid internalDate {raw_idate!r}"
+        ) from e
 
     payload = raw.get("payload") or {}
     headers: dict[str, str] = {}
@@ -823,8 +1071,7 @@ def parse_raw_gmail_message(
         if name and name not in headers:
             headers[name] = str(hdr.get("value") or "")
 
-    # Also allow flat fixture fields if payload.headers isn't used.
-    subject = headers.get("subject", str(raw.get("subject") or ""))
+    subject = _decode_mime_header(headers.get("subject", str(raw.get("subject") or "")))
     from_raw = headers.get("from", str(raw.get("from") or ""))
     to_raw = headers.get("to", str(raw.get("to") or ""))
     cc_raw = headers.get("cc", str(raw.get("cc") or ""))
@@ -838,7 +1085,7 @@ def parse_raw_gmail_message(
         from_name = from_parsed[0]["name"]
         from_email = from_parsed[0]["email"]
     else:
-        from_name, from_email = "", from_raw.strip().lower()
+        from_name, from_email = "", _scrub_surrogates(from_raw).strip().lower()
 
     to_list = parse_address_list(to_raw)
     cc_list = parse_address_list(cc_raw)
@@ -881,7 +1128,10 @@ CLASSIFIER_SCHEMA: dict[str, Any] = {
         },
         "is_auth_or_secret": {"type": "BOOLEAN"},
         "service": {"type": "STRING"},
-        "secret_kind": {"type": "STRING"},
+        "secret_kind": {
+            "type": "STRING",
+            "enum": sorted(ALLOWED_SECRET_KINDS),
+        },
         "vendor": {"type": "STRING"},
         "order_number": {"type": "STRING"},
         "invoice_number": {"type": "STRING"},
@@ -981,8 +1231,7 @@ def call_gemini_zero_tool(
     timeout: int = 30,
 ) -> dict[str, Any]:
     """Call Gemini generateContent with zero tools and strict JSON schema."""
-    if is_offline():
-        raise ModelError("offline mode (AGENT_OFFLINE=1): refusing Gemini API call")
+    require_online("Gemini API call")
     key = api_key or os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
         raise ModelError("GEMINI_API_KEY is not set")
@@ -1032,98 +1281,6 @@ def call_gemini_zero_tool(
     return parsed
 
 
-def heuristic_classify(
-    subject: str,
-    from_email: str,
-    normalized_text: str,
-    *,
-    is_bulk: bool = False,
-) -> dict[str, Any]:
-    """Deterministic offline classifier for tests or when model is disabled."""
-    blob = f"{subject}\n{normalized_text[:2000]}"
-    low = blob.lower()
-    vendor = (
-        from_email.rsplit("@", maxsplit=1)[-1].split(".", maxsplit=1)[0]
-        if "@" in from_email
-        else from_email
-    )
-
-    if re.search(
-        r"\b(?:shipped|out for delivery|tracking number|delivered|courier|parcel)\b",
-        low,
-    ):
-        track = re.search(
-            r"\b(?:1Z[0-9A-Z]{16}|[A-Z]{2}\d{9}[A-Z]{2}|TRK\d{6,12})\b", blob
-        )
-        return {
-            "category": "shipping",
-            "is_auth_or_secret": False,
-            "vendor": vendor,
-            "carrier": "unknown",
-            "tracking_number": track.group(0) if track else "",
-            "status": "in_transit",
-            "summary": subject[:160],
-        }
-    if re.search(
-        r"\b(?:flight|boarding pass|hotel|booking reference|itinerary|train ticket|pnr)\b",
-        low,
-    ):
-        ref = re.search(
-            r"\b(?:ref|pnr|booking)[:#\s]+([A-Z0-9]{5,8})\b", blob, re.IGNORECASE
-        )
-        return {
-            "category": "travel",
-            "is_auth_or_secret": False,
-            "provider": vendor,
-            "booking_ref": ref.group(1) if ref else "",
-            "travel_type": "flight" if "flight" in low else "trip",
-            "summary": subject[:160],
-        }
-    if re.search(r"\b(?:invoice|statement|amount due|payment due|bill)\b", low):
-        inv = re.search(r"\binvoice\s*#?\s*([A-Z0-9-]{3,20})\b", blob, re.IGNORECASE)
-        amt = re.search(r"([£$€]\s?\d+(?:,\d{3})*(?:\.\d{2})?)", blob)
-        return {
-            "category": "invoices",
-            "is_auth_or_secret": False,
-            "vendor": vendor,
-            "invoice_number": inv.group(1) if inv else "",
-            "amount": amt.group(1) if amt else "",
-            "status": "due",
-            "summary": subject[:160],
-        }
-    if re.search(
-        r"\b(?:order confirmation|order #|receipt|thanks for your order|purchased)\b",
-        low,
-    ):
-        ord_no = re.search(r"\border\s*#?\s*([A-Z0-9-]{3,20})\b", blob, re.IGNORECASE)
-        amt = re.search(r"([£$€]\s?\d+(?:,\d{3})*(?:\.\d{2})?)", blob)
-        return {
-            "category": "orders",
-            "is_auth_or_secret": False,
-            "vendor": vendor,
-            "order_number": ord_no.group(1) if ord_no else "",
-            "amount": amt.group(1) if amt else "",
-            "status": "confirmed",
-            "summary": subject[:160],
-        }
-    if not is_bulk and (
-        re.match(r"^(?:re|fwd?):", subject.strip(), re.IGNORECASE)
-        or not re.search(r"noreply|no-reply|notifications@", from_email, re.IGNORECASE)
-    ):
-        return {
-            "category": "threads",
-            "is_auth_or_secret": False,
-            "topic": subject[:120],
-            "action_needed": "?" in subject or "please" in low,
-            "summary": subject[:160],
-        }
-    return {
-        "category": "other",
-        "is_auth_or_secret": False,
-        "summary": subject[:160],
-    }
-
-
 # --- Gmail Read-Only Client (stdlib urllib) ----------------------------------
 
 
@@ -1149,6 +1306,7 @@ class GmailReadOnlyClient:
 
     @classmethod
     def from_env(cls) -> GmailReadOnlyClient:
+        require_online("Gmail API sync")
         cid = os.environ.get("GMAIL_CLIENT_ID", "").strip()
         csec = os.environ.get("GMAIL_CLIENT_SECRET", "").strip()
         rtok = os.environ.get("GMAIL_REFRESH_TOKEN", "").strip()
@@ -1159,8 +1317,7 @@ class GmailReadOnlyClient:
         return cls(client_id=cid, client_secret=csec, refresh_token=rtok)
 
     def _ensure_token(self) -> str:
-        if is_offline():
-            raise SyncError("offline mode (AGENT_OFFLINE=1): refusing Gmail OAuth call")
+        require_online("Gmail OAuth refresh")
         if self._access_token and time.time() < self._token_expiry - 60:
             return self._access_token
         form = urllib.parse.urlencode(
@@ -1185,13 +1342,18 @@ class GmailReadOnlyClient:
         token = data.get("access_token")
         if not token:
             raise SyncError("OAuth token refresh returned no access_token")
+        try:
+            expires_in = int(data.get("expires_in", 3600))
+        except (TypeError, ValueError):
+            expires_in = 3600
         self._access_token = str(token)
-        self._token_expiry = time.time() + int(data.get("expires_in", 3600))
+        self._token_expiry = time.time() + max(60, expires_in)
         return self._access_token
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         qs = urllib.parse.urlencode(params or {}, doseq=True)
         url = f"{self.api_base}/{path.lstrip('/')}" + (f"?{qs}" if qs else "")
+        refreshed_on_401 = False
         for attempt in range(4):
             token = self._ensure_token()
             req = urllib.request.Request(
@@ -1206,6 +1368,10 @@ class GmailReadOnlyClient:
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
+                if e.code == 401 and not refreshed_on_401:
+                    self._access_token = None
+                    refreshed_on_401 = True
+                    continue
                 if e.code in (429, 500, 502, 503, 504) and attempt < 3:
                     time.sleep(2**attempt)
                     continue
@@ -1227,6 +1393,10 @@ class GmailReadOnlyClient:
     def list_message_ids(
         self, *, lookback_days: int, max_messages: int = 500
     ) -> list[str]:
+        if lookback_days < 1:
+            raise UsageError("lookback_days must be >= 1")
+        if max_messages < 1:
+            raise UsageError("max_messages must be >= 1")
         ids: list[str] = []
         page_token: str | None = None
         query = f"newer_than:{lookback_days}d"
@@ -1279,6 +1449,7 @@ CREATE TABLE IF NOT EXISTS messages (
     withheld INTEGER NOT NULL DEFAULT 0,
     withheld_reason TEXT,
     normalized_text TEXT,
+    structured_json TEXT NOT NULL DEFAULT '{}',
     redacted_urls_count INTEGER NOT NULL DEFAULT 0,
     hidden_content_stripped INTEGER NOT NULL DEFAULT 0,
     classified_at INTEGER,
@@ -1289,93 +1460,13 @@ CREATE INDEX IF NOT EXISTS idx_messages_internal_date ON messages(internal_date_
 CREATE INDEX IF NOT EXISTS idx_messages_category ON messages(category, internal_date_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(from_email, internal_date_ms DESC);
 
--- Owner-only vault for step-up viewing (<30m or withheld items).
--- NEVER queried by HTTP/MCP API endpoints.
+-- Owner-only vault for step-up viewing (<30m or withheld items within retention).
+-- NEVER queried by HTTP/MCP endpoints.
 CREATE TABLE IF NOT EXISTS vault_messages (
     message_id TEXT PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
     raw_subject TEXT NOT NULL DEFAULT '',
     raw_text TEXT NOT NULL DEFAULT '',
     stored_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS orders (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    message_id TEXT UNIQUE NOT NULL REFERENCES messages(message_id) ON DELETE CASCADE,
-    internal_date_ms INTEGER NOT NULL,
-    sender_email TEXT NOT NULL,
-    vendor TEXT NOT NULL DEFAULT '',
-    order_number TEXT NOT NULL DEFAULT '',
-    order_date TEXT NOT NULL DEFAULT '',
-    amount TEXT NOT NULL DEFAULT '',
-    currency TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT '',
-    items_json TEXT NOT NULL DEFAULT '[]',
-    summary TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS invoices (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    message_id TEXT UNIQUE NOT NULL REFERENCES messages(message_id) ON DELETE CASCADE,
-    internal_date_ms INTEGER NOT NULL,
-    sender_email TEXT NOT NULL,
-    vendor TEXT NOT NULL DEFAULT '',
-    invoice_number TEXT NOT NULL DEFAULT '',
-    due_date TEXT NOT NULL DEFAULT '',
-    amount TEXT NOT NULL DEFAULT '',
-    currency TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT '',
-    summary TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS shipping (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    message_id TEXT UNIQUE NOT NULL REFERENCES messages(message_id) ON DELETE CASCADE,
-    internal_date_ms INTEGER NOT NULL,
-    sender_email TEXT NOT NULL,
-    vendor TEXT NOT NULL DEFAULT '',
-    carrier TEXT NOT NULL DEFAULT '',
-    tracking_number TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT '',
-    expected_delivery TEXT NOT NULL DEFAULT '',
-    summary TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS travel (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    message_id TEXT UNIQUE NOT NULL REFERENCES messages(message_id) ON DELETE CASCADE,
-    internal_date_ms INTEGER NOT NULL,
-    sender_email TEXT NOT NULL,
-    provider TEXT NOT NULL DEFAULT '',
-    booking_ref TEXT NOT NULL DEFAULT '',
-    travel_type TEXT NOT NULL DEFAULT '',
-    start_date TEXT NOT NULL DEFAULT '',
-    end_date TEXT NOT NULL DEFAULT '',
-    origin TEXT NOT NULL DEFAULT '',
-    destination TEXT NOT NULL DEFAULT '',
-    summary TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS threads (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    message_id TEXT UNIQUE NOT NULL REFERENCES messages(message_id) ON DELETE CASCADE,
-    thread_id TEXT NOT NULL,
-    internal_date_ms INTEGER NOT NULL,
-    sender_email TEXT NOT NULL,
-    participants_json TEXT NOT NULL DEFAULT '[]',
-    topic TEXT NOT NULL DEFAULT '',
-    action_needed INTEGER NOT NULL DEFAULT 0,
-    summary TEXT NOT NULL DEFAULT ''
-);
-
--- Stores ONLY metadata for withheld auth/secret items; NEVER stores secret values.
-CREATE TABLE IF NOT EXISTS auth_or_secret (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    message_id TEXT UNIQUE NOT NULL REFERENCES messages(message_id) ON DELETE CASCADE,
-    internal_date_ms INTEGER NOT NULL,
-    sender_email TEXT NOT NULL,
-    service TEXT NOT NULL DEFAULT '',
-    secret_kind TEXT NOT NULL DEFAULT '',
-    detected_by TEXT NOT NULL DEFAULT 'heuristic'
 );
 
 CREATE TABLE IF NOT EXISTS budget_events (
@@ -1398,6 +1489,80 @@ CREATE TABLE IF NOT EXISTS map_cache (
 """
 
 
+def _build_structured_payload(
+    parsed: dict[str, Any],
+    category: str,
+    cls: dict[str, Any],
+    detected_by: str,
+    clean_subject: str,
+) -> dict[str, Any]:
+    """Build the per-category structured metadata dict stored in messages.structured_json.
+    Never stores secret values for auth_or_secret items."""
+    if category == Category.AUTH_OR_SECRET:
+        return {
+            "service": sender_service(parsed["from_email"]),
+            "secret_kind": normalize_secret_kind(cls.get("secret_kind")),
+            "detected_by": detected_by,
+        }
+    if category == Category.ORDERS:
+        items = cls.get("items") if isinstance(cls.get("items"), list) else []
+        return {
+            "vendor": str(cls.get("vendor") or ""),
+            "order_number": str(cls.get("order_number") or ""),
+            "order_date": str(cls.get("date") or ""),
+            "amount": str(cls.get("amount") or ""),
+            "currency": str(cls.get("currency") or ""),
+            "status": str(cls.get("status") or ""),
+            "items": [str(x) for x in items],
+            "summary": str(cls.get("summary") or ""),
+        }
+    if category == Category.INVOICES:
+        return {
+            "vendor": str(cls.get("vendor") or ""),
+            "invoice_number": str(cls.get("invoice_number") or ""),
+            "due_date": str(cls.get("due_date") or cls.get("date") or ""),
+            "amount": str(cls.get("amount") or ""),
+            "currency": str(cls.get("currency") or ""),
+            "status": str(cls.get("status") or ""),
+            "summary": str(cls.get("summary") or ""),
+        }
+    if category == Category.SHIPPING:
+        return {
+            "vendor": str(cls.get("vendor") or ""),
+            "carrier": str(cls.get("carrier") or ""),
+            "tracking_number": str(cls.get("tracking_number") or ""),
+            "status": str(cls.get("status") or ""),
+            "expected_delivery": str(cls.get("expected_delivery") or ""),
+            "summary": str(cls.get("summary") or ""),
+        }
+    if category == Category.TRAVEL:
+        return {
+            "provider": str(cls.get("provider") or ""),
+            "booking_ref": str(cls.get("booking_ref") or ""),
+            "travel_type": str(cls.get("travel_type") or ""),
+            "start_date": str(cls.get("start_date") or ""),
+            "end_date": str(cls.get("end_date") or ""),
+            "origin": str(cls.get("origin") or ""),
+            "destination": str(cls.get("destination") or ""),
+            "summary": str(cls.get("summary") or ""),
+        }
+    if category == Category.THREADS:
+        participants = [parsed["from_email"]] + [r["email"] for r in parsed["to_list"]]
+        raw_topic = str(cls.get("topic") or "").strip()
+        if raw_topic:
+            t_uni, _ = strip_invisible_unicode(raw_topic)
+            topic, _ = redact_auth_urls(t_uni)
+        else:
+            topic = clean_subject
+        return {
+            "participants": sorted({p for p in participants if p}),
+            "topic": topic,
+            "action_needed": bool(cls.get("action_needed")),
+            "summary": str(cls.get("summary") or ""),
+        }
+    return {}
+
+
 @dataclass(slots=True, frozen=True)
 class GatewayPolicy:
     min_age_seconds: int = DEFAULT_MIN_AGE_SECONDS
@@ -1410,13 +1575,19 @@ class GatewayPolicy:
 
     @classmethod
     def from_env(cls) -> GatewayPolicy:
+        hourly = env_int(HOURLY_CAP_ENV, DEFAULT_HOURLY_READ_CAP, minimum=1)
+        daily = env_int(DAILY_CAP_ENV, DEFAULT_DAILY_READ_CAP, minimum=1)
+        if daily < hourly:
+            raise UsageError(
+                f"{DAILY_CAP_ENV} ({daily}) must be >= {HOURLY_CAP_ENV} ({hourly})"
+            )
         return cls(
             min_age_seconds=env_int(MIN_AGE_ENV, DEFAULT_MIN_AGE_SECONDS, minimum=0),
             max_lookback_days=env_int(
                 MAX_LOOKBACK_ENV, DEFAULT_MAX_LOOKBACK_DAYS, minimum=1
             ),
-            hourly_read_cap=env_int(HOURLY_CAP_ENV, DEFAULT_HOURLY_READ_CAP, minimum=1),
-            daily_read_cap=env_int(DAILY_CAP_ENV, DEFAULT_DAILY_READ_CAP, minimum=1),
+            hourly_read_cap=hourly,
+            daily_read_cap=daily,
             vault_retention_days=env_int(
                 VAULT_RETENTION_ENV, DEFAULT_VAULT_RETENTION_DAYS, minimum=1
             ),
@@ -1445,9 +1616,33 @@ class MailStore:
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
+    @contextlib.contextmanager
+    def _db(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = self.connect()
+        try:
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            if conn.in_transaction:
+                conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def init(self) -> None:
-        with self.connect() as conn:
+        with self._db() as conn:
             conn.executescript(SCHEMA_SQL)
+            cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if "structured_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN structured_json TEXT NOT NULL DEFAULT '{}'"
+                )
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -1463,10 +1658,14 @@ class MailStore:
         return self._now_ms() - self.policy.max_lookback_days * 86_400 * 1000
 
     def _resolve_time_window(
-        self, since: str | None, until: str | None
+        self,
+        since: str | None,
+        until: str | None,
+        *,
+        allow_recent: bool = False,
     ) -> tuple[int, int]:
         floor_ms = self._lookback_floor_ms()
-        cutoff_ms = self._age_cutoff_ms()
+        upper_cap_ms = self._now_ms() if allow_recent else self._age_cutoff_ms()
         if since:
             since_ms = parse_timestamp_ms(since)
             if since_ms < floor_ms:
@@ -1475,111 +1674,132 @@ class MailStore:
                 )
         else:
             since_ms = floor_ms
-        until_ms = parse_timestamp_ms(until) if until else cutoff_ms
-        # Always enforce the >=30-minute age floor on provider internalDate.
-        effective_until = min(until_ms, cutoff_ms)
-        return since_ms, effective_until
+        until_ms = parse_timestamp_ms(until) if until else upper_cap_ms
+        return since_ms, min(until_ms, upper_cap_ms)
 
     # --- Budget enforcement --------------------------------------------------
 
-    def get_budget_status(self, caller: str) -> dict[str, Any]:
-        now = self._now_ms()
-        hour_ago = now - 3_600 * 1000
-        day_ago = now - 86_400 * 1000
-        with self.connect() as conn:
-            h_used = conn.execute(
-                "SELECT COALESCE(SUM(message_count), 0) FROM budget_events "
-                "WHERE caller = ? AND created_at_ms >= ?",
-                (caller, hour_ago),
-            ).fetchone()[0]
-            d_used = conn.execute(
-                "SELECT COALESCE(SUM(message_count), 0) FROM budget_events "
-                "WHERE caller = ? AND created_at_ms >= ?",
-                (caller, day_ago),
-            ).fetchone()[0]
+    def _budget_dict(self, caller: str, h_used: int, d_used: int) -> dict[str, Any]:
         return {
             "caller": caller,
-            "hourly_used": int(h_used),
+            "hourly_used": h_used,
             "hourly_cap": self.policy.hourly_read_cap,
-            "hourly_remaining": max(0, self.policy.hourly_read_cap - int(h_used)),
-            "daily_used": int(d_used),
+            "hourly_remaining": max(0, self.policy.hourly_read_cap - h_used),
+            "daily_used": d_used,
             "daily_cap": self.policy.daily_read_cap,
-            "daily_remaining": max(0, self.policy.daily_read_cap - int(d_used)),
+            "daily_remaining": max(0, self.policy.daily_read_cap - d_used),
         }
+
+    def _query_budget_usage(
+        self, conn: sqlite3.Connection, caller: str, now: int
+    ) -> tuple[int, int]:
+        hour_ago = now - 3_600 * 1000
+        day_ago = now - 86_400 * 1000
+        row = conn.execute(
+            "SELECT "
+            "COALESCE(SUM(CASE WHEN created_at_ms > ? THEN message_count ELSE 0 END), 0) AS h_used, "
+            "COALESCE(SUM(CASE WHEN created_at_ms > ? THEN message_count ELSE 0 END), 0) AS d_used "
+            "FROM budget_events WHERE caller = ? AND created_at_ms > ?",
+            (hour_ago, day_ago, caller, day_ago),
+        ).fetchone()
+        return int(row["h_used"]), int(row["d_used"])
+
+    @staticmethod
+    def _compute_retry_after(
+        events: list[sqlite3.Row],
+        *,
+        window_ms: int,
+        cap: int,
+        needed: int,
+        now: int,
+    ) -> int:
+        if needed > cap:
+            return max(1, math.ceil(window_ms / 1000))
+        active = sum(int(ev["message_count"]) for ev in events)
+        for ev in events:
+            active -= int(ev["message_count"])
+            if active + needed <= cap:
+                unlock_at_ms = int(ev["created_at_ms"]) + window_ms
+                return max(1, math.ceil((unlock_at_ms - now) / 1000))
+        return max(1, math.ceil(window_ms / 1000))
+
+    def _check_or_charge_budget(
+        self,
+        conn: sqlite3.Connection,
+        caller: str,
+        endpoint: str,
+        count: int,
+        *,
+        now: int,
+        record: bool,
+    ) -> dict[str, Any]:
+        h_used, d_used = self._query_budget_usage(conn, caller, now)
+        budget = self._budget_dict(caller, h_used, d_used)
+        if count <= 0:
+            return budget
+        if h_used + count > self.policy.hourly_read_cap:
+            hour_events = conn.execute(
+                "SELECT message_count, created_at_ms FROM budget_events "
+                "WHERE caller = ? AND created_at_ms > ? ORDER BY created_at_ms ASC",
+                (caller, now - 3_600 * 1000),
+            ).fetchall()
+            retry_after = self._compute_retry_after(
+                hour_events,
+                window_ms=3_600 * 1000,
+                cap=self.policy.hourly_read_cap,
+                needed=count,
+                now=now,
+            )
+            raise BudgetExceededError(
+                f"hourly message-read cap exceeded ({h_used}+{count} > {self.policy.hourly_read_cap})",
+                retry_after=retry_after,
+                budget=budget,
+            )
+        if d_used + count > self.policy.daily_read_cap:
+            day_events = conn.execute(
+                "SELECT message_count, created_at_ms FROM budget_events "
+                "WHERE caller = ? AND created_at_ms > ? ORDER BY created_at_ms ASC",
+                (caller, now - 86_400 * 1000),
+            ).fetchall()
+            retry_after = self._compute_retry_after(
+                day_events,
+                window_ms=86_400 * 1000,
+                cap=self.policy.daily_read_cap,
+                needed=count,
+                now=now,
+            )
+            raise BudgetExceededError(
+                f"daily message-read cap exceeded ({d_used}+{count} > {self.policy.daily_read_cap})",
+                retry_after=retry_after,
+                budget=budget,
+            )
+        if not record:
+            return budget
+        conn.execute(
+            "INSERT INTO budget_events (caller, endpoint, message_count, created_at_ms) "
+            "VALUES (?, ?, ?, ?)",
+            (caller, endpoint, count, now),
+        )
+        conn.execute(
+            "DELETE FROM budget_events WHERE created_at_ms < ?",
+            (now - BUDGET_RETENTION_DAYS * 86_400 * 1000,),
+        )
+        return self._budget_dict(caller, h_used + count, d_used + count)
+
+    def get_budget_status(self, caller: str) -> dict[str, Any]:
+        now = self._now_ms()
+        with self._db() as conn:
+            h_used, d_used = self._query_budget_usage(conn, caller, now)
+        return self._budget_dict(caller, h_used, d_used)
 
     def consume_budget(self, caller: str, endpoint: str, count: int) -> dict[str, Any]:
         if count <= 0:
             return self.get_budget_status(caller)
         now = self._now_ms()
-        hour_ago = now - 3_600 * 1000
-        day_ago = now - 86_400 * 1000
-        conn = self.connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            h_row = conn.execute(
-                "SELECT COALESCE(SUM(message_count), 0) AS total, MIN(created_at_ms) AS oldest "
-                "FROM budget_events WHERE caller = ? AND created_at_ms >= ?",
-                (caller, hour_ago),
-            ).fetchone()
-            d_row = conn.execute(
-                "SELECT COALESCE(SUM(message_count), 0) AS total, MIN(created_at_ms) AS oldest "
-                "FROM budget_events WHERE caller = ? AND created_at_ms >= ?",
-                (caller, day_ago),
-            ).fetchone()
-            h_used = int(h_row["total"])
-            d_used = int(d_row["total"])
-            budget = {
-                "caller": caller,
-                "hourly_used": h_used,
-                "hourly_cap": self.policy.hourly_read_cap,
-                "hourly_remaining": max(0, self.policy.hourly_read_cap - h_used),
-                "daily_used": d_used,
-                "daily_cap": self.policy.daily_read_cap,
-                "daily_remaining": max(0, self.policy.daily_read_cap - d_used),
-            }
-            exceeded: BudgetExceededError | None = None
-            if h_used + count > self.policy.hourly_read_cap:
-                oldest = int(h_row["oldest"] or now)
-                retry_after = max(1, int((oldest + 3_600 * 1000 - now) / 1000))
-                conn.rollback()
-                exceeded = BudgetExceededError(
-                    f"hourly message-read cap exceeded ({h_used}+{count} > {self.policy.hourly_read_cap})",
-                    retry_after=retry_after,
-                    budget=budget,
-                )
-            elif d_used + count > self.policy.daily_read_cap:
-                oldest = int(d_row["oldest"] or now)
-                retry_after = max(1, int((oldest + 86_400 * 1000 - now) / 1000))
-                conn.rollback()
-                exceeded = BudgetExceededError(
-                    f"daily message-read cap exceeded ({d_used}+{count} > {self.policy.daily_read_cap})",
-                    retry_after=retry_after,
-                    budget=budget,
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO budget_events (caller, endpoint, message_count, created_at_ms) "
-                    "VALUES (?, ?, ?, ?)",
-                    (caller, endpoint, count, now),
-                )
-                conn.commit()
-                budget["hourly_used"] = h_used + count
-                budget["hourly_remaining"] = max(
-                    0, self.policy.hourly_read_cap - (h_used + count)
-                )
-                budget["daily_used"] = d_used + count
-                budget["daily_remaining"] = max(
-                    0, self.policy.daily_read_cap - (d_used + count)
-                )
-        except BaseException:
-            if conn.in_transaction:
-                conn.rollback()
-            raise
-        finally:
-            conn.close()
-        if exceeded is not None:
-            raise exceeded
-        return budget
+        with self._db(immediate=True) as conn:
+            return self._check_or_charge_budget(
+                conn, caller, endpoint, count, now=now, record=True
+            )
 
     # --- Phase 1 & 2 Ingestion -----------------------------------------------
 
@@ -1591,7 +1811,7 @@ class MailStore:
         classifier: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Ingest one raw Gmail message through Phase 1 sanitisation and
-        Phase 2 zero-tool classification."""
+        Phase 2 isolated zero-tool classification."""
         parsed = parse_raw_gmail_message(raw, label_map)
         san = sanitize_message(
             parsed["subject"], parsed["body_plain"], parsed["body_html"]
@@ -1600,62 +1820,58 @@ class MailStore:
 
         withheld = False
         withheld_reason: str | None = None
-        detected_by = "heuristic"
+        detected_by = "phase1"
         classification: dict[str, Any] = {}
 
         if san.deterministic_auth:
             withheld = True
-            withheld_reason = san.auth_kind or "auth_or_secret"
-            category = "auth_or_secret"
+            withheld_reason = normalize_secret_kind(san.auth_kind)
+            category = str(Category.AUTH_OR_SECRET)
             classification = {
-                "category": "auth_or_secret",
+                "category": Category.AUTH_OR_SECRET,
                 "is_auth_or_secret": True,
-                "service": parsed["from_email"].split("@")[-1]
-                if "@" in parsed["from_email"]
-                else parsed["from_email"],
                 "secret_kind": withheld_reason,
             }
         else:
-            if classifier is not None:
-                classification = classifier(
-                    parsed, san.normalized_text[:MAX_CLASSIFIER_CHARS]
-                )
-                detected_by = "model"
-            else:
-                classification = heuristic_classify(
-                    parsed["subject"],
-                    parsed["from_email"],
-                    san.normalized_text,
-                    is_bulk=bool(parsed["is_bulk"]),
-                )
-            category = str(classification.get("category") or "other")
+            active_clf = classifier if classifier is not None else _model_classifier
+            classification = active_clf(
+                {**parsed, "subject": san.subject},
+                san.normalized_text[:MAX_CLASSIFIER_CHARS],
+            )
+            detected_by = "model"
+            category = str(classification.get("category") or Category.OTHER)
             if category not in VALID_CATEGORIES:
-                category = "other"
-            if category == "auth_or_secret" or bool(
+                category = str(Category.OTHER)
+            if category == Category.AUTH_OR_SECRET or bool(
                 classification.get("is_auth_or_secret")
             ):
-                category = "auth_or_secret"
+                category = str(Category.AUTH_OR_SECRET)
                 withheld = True
-                withheld_reason = str(
-                    classification.get("secret_kind") or "auth_or_secret"
+                withheld_reason = normalize_secret_kind(
+                    classification.get("secret_kind")
                 )
 
-        # Never store raw subject or normalized text for withheld auth_or_secret messages
-        # in the prepared messages table.
-        safe_subject = "[withheld auth/secret]" if withheld else parsed["subject"]
+        # Never store raw/sanitized subject or text for withheld auth_or_secret
+        # messages in the prepared messages table.
+        safe_subject = "[withheld auth/secret]" if withheld else san.subject
         stored_normalized = None if withheld else san.normalized_text
+        structured = _build_structured_payload(
+            parsed, category, classification, detected_by, san.subject
+        )
+        structured_json = json.dumps(structured, ensure_ascii=False)
+        vault_cutoff = now - self.policy.vault_retention_days * 86_400 * 1000
 
-        with self.connect() as conn:
+        with self._db(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO messages (
                     message_id, thread_id, internal_date_ms, header_date,
                     from_name, from_email, to_json, cc_json, labels_json,
                     subject, list_unsubscribe, is_bulk, category,
-                    withheld, withheld_reason, normalized_text,
+                    withheld, withheld_reason, normalized_text, structured_json,
                     redacted_urls_count, hidden_content_stripped,
                     classified_at, ingested_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(message_id) DO UPDATE SET
                     thread_id = excluded.thread_id,
                     internal_date_ms = excluded.internal_date_ms,
@@ -1672,6 +1888,7 @@ class MailStore:
                     withheld = excluded.withheld,
                     withheld_reason = excluded.withheld_reason,
                     normalized_text = excluded.normalized_text,
+                    structured_json = excluded.structured_json,
                     redacted_urls_count = excluded.redacted_urls_count,
                     hidden_content_stripped = excluded.hidden_content_stripped,
                     classified_at = excluded.classified_at,
@@ -1684,9 +1901,9 @@ class MailStore:
                     parsed["header_date"],
                     parsed["from_name"],
                     parsed["from_email"],
-                    json.dumps(parsed["to_list"]),
-                    json.dumps(parsed["cc_list"]),
-                    json.dumps(parsed["labels"]),
+                    json.dumps(parsed["to_list"], ensure_ascii=False),
+                    json.dumps(parsed["cc_list"], ensure_ascii=False),
+                    json.dumps(parsed["labels"], ensure_ascii=False),
                     safe_subject,
                     parsed["list_unsubscribe"],
                     parsed["is_bulk"],
@@ -1694,6 +1911,7 @@ class MailStore:
                     1 if withheld else 0,
                     withheld_reason,
                     stored_normalized,
+                    structured_json,
                     san.redacted_urls_count,
                     san.hidden_content_stripped,
                     now,
@@ -1701,28 +1919,31 @@ class MailStore:
                 ),
             )
 
-            # Store unredacted copy in owner-only vault_messages (for step-up).
+            # Invalidate any cached map extractions for this message on re-ingest.
             conn.execute(
-                """
-                INSERT INTO vault_messages (message_id, raw_subject, raw_text, stored_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(message_id) DO UPDATE SET
-                    raw_subject = excluded.raw_subject,
-                    raw_text = excluded.raw_text,
-                    stored_at = excluded.stored_at
-                """,
-                (parsed["message_id"], parsed["subject"], san.raw_text, now),
+                "DELETE FROM map_cache WHERE message_id = ?",
+                (parsed["message_id"],),
             )
 
-            # Clear any stale structured rows for this message before inserting fresh one.
-            for tbl in STRUCTURED_TABLES:
+            # Store unredacted copy in owner-only vault_messages only while within
+            # vault_retention_days, preserving original stored_at across re-syncs so
+            # periodic 90-day syncs neither reset stored_at nor re-insert pruned rows.
+            if parsed["internal_date_ms"] >= vault_cutoff:
                 conn.execute(
-                    f"DELETE FROM {tbl} WHERE message_id = ?", (parsed["message_id"],)
+                    """
+                    INSERT INTO vault_messages (message_id, raw_subject, raw_text, stored_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(message_id) DO UPDATE SET
+                        raw_subject = excluded.raw_subject,
+                        raw_text = excluded.raw_text
+                    """,
+                    (parsed["message_id"], parsed["subject"], san.raw_text, now),
                 )
-
-            self._insert_structured_row(
-                conn, parsed, category, classification, detected_by
-            )
+            else:
+                conn.execute(
+                    "DELETE FROM vault_messages WHERE message_id = ?",
+                    (parsed["message_id"],),
+                )
 
         return {
             "message_id": parsed["message_id"],
@@ -1733,154 +1954,20 @@ class MailStore:
             "hidden_content_stripped": san.hidden_content_stripped,
         }
 
-    def _insert_structured_row(
-        self,
-        conn: sqlite3.Connection,
-        parsed: dict[str, Any],
-        category: str,
-        cls: dict[str, Any],
-        detected_by: str,
-    ) -> None:
-        mid = parsed["message_id"]
-        ts = parsed["internal_date_ms"]
-        sender = parsed["from_email"]
-        if category == "auth_or_secret":
-            conn.execute(
-                """
-                INSERT INTO auth_or_secret (
-                    message_id, internal_date_ms, sender_email, service, secret_kind, detected_by
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    mid,
-                    ts,
-                    sender,
-                    str(
-                        cls.get("service")
-                        or (sender.split("@")[-1] if "@" in sender else sender)
-                    ),
-                    str(cls.get("secret_kind") or "auth_or_secret"),
-                    detected_by,
-                ),
-            )
-        elif category == "orders":
-            items = cls.get("items") if isinstance(cls.get("items"), list) else []
-            conn.execute(
-                """
-                INSERT INTO orders (
-                    message_id, internal_date_ms, sender_email, vendor, order_number,
-                    order_date, amount, currency, status, items_json, summary
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    mid,
-                    ts,
-                    sender,
-                    str(cls.get("vendor") or ""),
-                    str(cls.get("order_number") or ""),
-                    str(cls.get("date") or ""),
-                    str(cls.get("amount") or ""),
-                    str(cls.get("currency") or ""),
-                    str(cls.get("status") or ""),
-                    json.dumps(items),
-                    str(cls.get("summary") or ""),
-                ),
-            )
-        elif category == "invoices":
-            conn.execute(
-                """
-                INSERT INTO invoices (
-                    message_id, internal_date_ms, sender_email, vendor, invoice_number,
-                    due_date, amount, currency, status, summary
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    mid,
-                    ts,
-                    sender,
-                    str(cls.get("vendor") or ""),
-                    str(cls.get("invoice_number") or ""),
-                    str(cls.get("due_date") or cls.get("date") or ""),
-                    str(cls.get("amount") or ""),
-                    str(cls.get("currency") or ""),
-                    str(cls.get("status") or ""),
-                    str(cls.get("summary") or ""),
-                ),
-            )
-        elif category == "shipping":
-            conn.execute(
-                """
-                INSERT INTO shipping (
-                    message_id, internal_date_ms, sender_email, vendor, carrier,
-                    tracking_number, status, expected_delivery, summary
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    mid,
-                    ts,
-                    sender,
-                    str(cls.get("vendor") or ""),
-                    str(cls.get("carrier") or ""),
-                    str(cls.get("tracking_number") or ""),
-                    str(cls.get("status") or ""),
-                    str(cls.get("expected_delivery") or ""),
-                    str(cls.get("summary") or ""),
-                ),
-            )
-        elif category == "travel":
-            conn.execute(
-                """
-                INSERT INTO travel (
-                    message_id, internal_date_ms, sender_email, provider, booking_ref,
-                    travel_type, start_date, end_date, origin, destination, summary
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    mid,
-                    ts,
-                    sender,
-                    str(cls.get("provider") or ""),
-                    str(cls.get("booking_ref") or ""),
-                    str(cls.get("travel_type") or ""),
-                    str(cls.get("start_date") or ""),
-                    str(cls.get("end_date") or ""),
-                    str(cls.get("origin") or ""),
-                    str(cls.get("destination") or ""),
-                    str(cls.get("summary") or ""),
-                ),
-            )
-        elif category == "threads":
-            participants = [sender] + [r["email"] for r in parsed["to_list"]]
-            conn.execute(
-                """
-                INSERT INTO threads (
-                    message_id, thread_id, internal_date_ms, sender_email,
-                    participants_json, topic, action_needed, summary
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    mid,
-                    parsed["thread_id"],
-                    ts,
-                    sender,
-                    json.dumps(sorted({p for p in participants if p})),
-                    str(cls.get("topic") or parsed["subject"]),
-                    1 if cls.get("action_needed") else 0,
-                    str(cls.get("summary") or ""),
-                ),
-            )
-
     def prune_vault(self) -> int:
         cutoff = self._now_ms() - self.policy.vault_retention_days * 86_400 * 1000
-        with self.connect() as conn:
+        with self._db() as conn:
             cur = conn.execute(
-                "DELETE FROM vault_messages WHERE stored_at < ?", (cutoff,)
+                "DELETE FROM vault_messages WHERE stored_at < ? OR message_id IN ("
+                "SELECT message_id FROM messages WHERE internal_date_ms < ?"
+                ")",
+                (cutoff, cutoff),
             )
             return cur.rowcount
 
     def record_sync_meta(self, synced_count: int) -> None:
         now = self._now_ms()
-        with self.connect() as conn:
+        with self._db() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_sync_ms', ?)",
                 (str(now),),
@@ -1893,27 +1980,35 @@ class MailStore:
     # --- Read-Level-3 Queries (Enforcing Age Floor, Withholding, Budgets) ----
 
     def status(self, caller: str | None = None) -> dict[str, Any]:
+        now = self._now_ms()
         cutoff = self._age_cutoff_ms()
-        with self.connect() as conn:
+        floor = self._lookback_floor_ms()
+        with self._db() as conn:
             meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-            total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-            eligible = conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE internal_date_ms <= ? AND withheld = 0",
-                (cutoff,),
-            ).fetchone()[0]
-            withheld_cnt = conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE withheld = 1"
-            ).fetchone()[0]
-            recent_cnt = conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE internal_date_ms > ?",
-                (cutoff,),
-            ).fetchone()[0]
-            counts = {}
-            for tbl in STRUCTURED_TABLES:
-                counts[tbl] = conn.execute(
-                    f"SELECT COUNT(*) FROM {tbl} WHERE internal_date_ms <= ?",
-                    (cutoff,),
-                ).fetchone()[0]
+            agg = conn.execute(
+                "SELECT "
+                "COUNT(*) AS total, "
+                "COALESCE(SUM(CASE WHEN internal_date_ms >= ? AND internal_date_ms <= ? AND withheld = 0 THEN 1 ELSE 0 END), 0) AS eligible, "
+                "COALESCE(SUM(CASE WHEN withheld = 1 AND internal_date_ms <= ? THEN 1 ELSE 0 END), 0) AS withheld_cnt, "
+                "COALESCE(SUM(CASE WHEN internal_date_ms > ? THEN 1 ELSE 0 END), 0) AS recent_cnt "
+                "FROM messages",
+                (floor, cutoff, cutoff, cutoff),
+            ).fetchone()
+            cat_rows = conn.execute(
+                "SELECT category, COUNT(*) AS cnt FROM messages "
+                "WHERE internal_date_ms >= ? AND internal_date_ms <= ? "
+                "AND (withheld = 0 OR category = 'auth_or_secret') "
+                "GROUP BY category",
+                (floor, cutoff),
+            ).fetchall()
+            by_cat = {r["category"]: int(r["cnt"]) for r in cat_rows}
+            counts = {str(tbl): by_cat.get(str(tbl), 0) for tbl in STRUCTURED_TABLES}
+            budget = (
+                self._budget_dict(caller, *self._query_budget_usage(conn, caller, now))
+                if caller is not None
+                else None
+            )
+
         res: dict[str, Any] = {
             "version": VERSION,
             "schema_version": int(meta.get("schema_version", SCHEMA_VERSION)),
@@ -1924,10 +2019,10 @@ class MailStore:
             if "last_sync_count" in meta
             else 0,
             "counts": {
-                "total": int(total),
-                "eligible_readable": int(eligible),
-                "withheld_auth": int(withheld_cnt),
-                "held_age_floor": int(recent_cnt),
+                "total": int(agg["total"]),
+                "eligible_readable": int(agg["eligible"]),
+                "withheld_auth": int(agg["withheld_cnt"]),
+                "held_age_floor": int(agg["recent_cnt"]),
                 "tables": counts,
             },
             "policy": {
@@ -1939,8 +2034,8 @@ class MailStore:
                 "max_map_batch": self.policy.max_map_batch,
             },
         }
-        if caller is not None:
-            res["budget"] = self.get_budget_status(caller)
+        if budget is not None:
+            res["budget"] = budget
         return res
 
     def query_structured(
@@ -1957,48 +2052,156 @@ class MailStore:
             raise UsageError(
                 f"unknown structured table {table!r}; choose from {', '.join(STRUCTURED_TABLES)}"
             )
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise UsageError("limit must be an integer")
         if limit < 1 or limit > self.policy.max_page_size:
             raise UsageError(f"limit must be between 1 and {self.policy.max_page_size}")
 
         since_ms, until_ms = self._resolve_time_window(since, until)
-        where = ["internal_date_ms >= ?", "internal_date_ms <= ?"]
-        params: list[Any] = [since_ms, until_ms]
+        where = [
+            "category = ?",
+            "internal_date_ms >= ?",
+            "internal_date_ms <= ?",
+        ]
+        if table != Category.AUTH_OR_SECRET:
+            where.append("withheld = 0")
+        params: list[Any] = [table, since_ms, until_ms]
 
         if sender:
-            where.append("LOWER(sender_email) LIKE ?")
-            params.append(f"%{sender.strip().lower()}%")
+            if not isinstance(sender, str):
+                raise UsageError("sender must be a string")
+            where.append("LOWER(from_email) LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(sender.strip().lower())}%")
         if q:
-            q_like = f"%{q.strip().lower()}%"
-            if table == "auth_or_secret":
-                where.append("(LOWER(service) LIKE ? OR LOWER(secret_kind) LIKE ?)")
+            if not isinstance(q, str):
+                raise UsageError("q must be a string")
+            q_like = f"%{_escape_like(q.strip().lower())}%"
+
+            def _jfield(key: str) -> str:
+                return (
+                    f"LOWER(CASE WHEN json_valid(structured_json) "
+                    f"THEN COALESCE(structured_json ->> '$.{key}', '') ELSE '' END) "
+                    "LIKE ? ESCAPE '\\'"
+                )
+
+            if table == Category.AUTH_OR_SECRET:
+                where.append(f"({_jfield('service')} OR {_jfield('secret_kind')})")
                 params.extend([q_like, q_like])
-            elif table == "threads":
-                where.append("(LOWER(topic) LIKE ? OR LOWER(summary) LIKE ?)")
+            elif table == Category.THREADS:
+                where.append(f"({_jfield('topic')} OR {_jfield('summary')})")
                 params.extend([q_like, q_like])
             else:
-                where.append("LOWER(summary) LIKE ?")
+                where.append(_jfield("summary"))
                 params.append(q_like)
 
         sql = (
-            f"SELECT * FROM {table} WHERE {' AND '.join(where)} "
+            "SELECT rowid AS id, message_id, thread_id, internal_date_ms, "
+            "from_email AS sender_email, structured_json "
+            f"FROM messages WHERE {' AND '.join(where)} "
             "ORDER BY internal_date_ms DESC LIMIT ?"
         )
         params.append(limit)
-        with self.connect() as conn:
-            rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        with self._db() as conn:
+            raw_rows = conn.execute(sql, params).fetchall()
 
-        for row in rows:
-            row["internal_date"] = iso_utc(row["internal_date_ms"])
-            if table == "auth_or_secret":
-                row["withheld"] = True
-                row["step_up_command"] = step_up_command(row["message_id"])
-            if "items_json" in row:
-                row["items"] = json.loads(row.pop("items_json"))
-            if "participants_json" in row:
-                row["participants"] = json.loads(row.pop("participants_json"))
-            if "action_needed" in row:
-                row["action_needed"] = bool(row["action_needed"])
-        return {"table": table, "count": len(rows), "items": rows}
+        items: list[dict[str, Any]] = []
+        for r in raw_rows:
+            try:
+                parsed_json = json.loads(r["structured_json"] or "{}")
+            except json.JSONDecodeError:
+                parsed_json = {}
+            payload = parsed_json if isinstance(parsed_json, dict) else {}
+            ts = int(r["internal_date_ms"])
+            base: dict[str, Any] = {
+                "id": int(r["id"]),
+                "message_id": r["message_id"],
+                "internal_date_ms": ts,
+                "internal_date": iso_utc(ts),
+                "sender_email": r["sender_email"],
+            }
+            if table == Category.AUTH_OR_SECRET:
+                base.update(
+                    {
+                        "service": str(
+                            payload.get("service") or sender_service(r["sender_email"])
+                        ),
+                        "secret_kind": normalize_secret_kind(
+                            payload.get("secret_kind")
+                        ),
+                        "detected_by": str(payload.get("detected_by") or "phase1"),
+                        "withheld": True,
+                        "step_up_command": step_up_command(r["message_id"]),
+                    }
+                )
+            elif table == Category.ORDERS:
+                raw_items = payload.get("items")
+                base.update(
+                    {
+                        "vendor": str(payload.get("vendor") or ""),
+                        "order_number": str(payload.get("order_number") or ""),
+                        "order_date": str(payload.get("order_date") or ""),
+                        "amount": str(payload.get("amount") or ""),
+                        "currency": str(payload.get("currency") or ""),
+                        "status": str(payload.get("status") or ""),
+                        "items": [str(x) for x in raw_items]
+                        if isinstance(raw_items, list)
+                        else [],
+                        "summary": str(payload.get("summary") or ""),
+                    }
+                )
+            elif table == Category.INVOICES:
+                base.update(
+                    {
+                        "vendor": str(payload.get("vendor") or ""),
+                        "invoice_number": str(payload.get("invoice_number") or ""),
+                        "due_date": str(payload.get("due_date") or ""),
+                        "amount": str(payload.get("amount") or ""),
+                        "currency": str(payload.get("currency") or ""),
+                        "status": str(payload.get("status") or ""),
+                        "summary": str(payload.get("summary") or ""),
+                    }
+                )
+            elif table == Category.SHIPPING:
+                base.update(
+                    {
+                        "vendor": str(payload.get("vendor") or ""),
+                        "carrier": str(payload.get("carrier") or ""),
+                        "tracking_number": str(payload.get("tracking_number") or ""),
+                        "status": str(payload.get("status") or ""),
+                        "expected_delivery": str(
+                            payload.get("expected_delivery") or ""
+                        ),
+                        "summary": str(payload.get("summary") or ""),
+                    }
+                )
+            elif table == Category.TRAVEL:
+                base.update(
+                    {
+                        "provider": str(payload.get("provider") or ""),
+                        "booking_ref": str(payload.get("booking_ref") or ""),
+                        "travel_type": str(payload.get("travel_type") or ""),
+                        "start_date": str(payload.get("start_date") or ""),
+                        "end_date": str(payload.get("end_date") or ""),
+                        "origin": str(payload.get("origin") or ""),
+                        "destination": str(payload.get("destination") or ""),
+                        "summary": str(payload.get("summary") or ""),
+                    }
+                )
+            elif table == Category.THREADS:
+                raw_parts = payload.get("participants")
+                base.update(
+                    {
+                        "thread_id": r["thread_id"],
+                        "participants": [str(x) for x in raw_parts]
+                        if isinstance(raw_parts, list)
+                        else [],
+                        "topic": str(payload.get("topic") or ""),
+                        "action_needed": bool(payload.get("action_needed")),
+                        "summary": str(payload.get("summary") or ""),
+                    }
+                )
+            items.append(base)
+        return {"table": str(table), "count": len(items), "items": items}
 
     def list_messages(
         self,
@@ -2016,34 +2219,42 @@ class MailStore:
 
         When include_recent_stubs=True, messages younger than the age floor are
         returned ONLY as redacted metadata stubs (message_id, sender, timestamp,
-        withheld=True, step_up_command) with zero subject or body, so an agent
-        can locate a fresh verification email's ID for human step-up.
+        withheld=True, step_up_command) with zero subject or category oracle, so
+        an agent can locate a fresh verification email's ID for human step-up.
         """
         if category and category not in VALID_CATEGORIES:
             raise UsageError(f"unknown category {category!r}")
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise UsageError("limit must be an integer")
         if limit < 1 or limit > self.policy.max_page_size:
             raise UsageError(f"limit must be between 1 and {self.policy.max_page_size}")
 
         cutoff_ms = self._age_cutoff_ms()
-        since_ms, until_ms = self._resolve_time_window(since, until)
-        query_until = self._now_ms() if include_recent_stubs and not until else until_ms
+        since_ms, query_until = self._resolve_time_window(
+            since, until, allow_recent=include_recent_stubs
+        )
 
         where = ["internal_date_ms >= ?", "internal_date_ms <= ?"]
         params: list[Any] = [since_ms, query_until]
         if sender:
-            where.append("LOWER(from_email) LIKE ?")
-            params.append(f"%{sender.strip().lower()}%")
+            if not isinstance(sender, str):
+                raise UsageError("sender must be a string")
+            where.append("LOWER(from_email) LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(sender.strip().lower())}%")
         if category:
-            where.append("category = ?")
-            params.append(category)
+            # Never match <30m items by category so callers cannot probe recent
+            # stub classifications before the age floor expires.
+            where.append("(internal_date_ms <= ? AND category = ?)")
+            params.extend([cutoff_ms, category])
         if exclude_bulk:
             where.append("is_bulk = 0")
         if q:
-            # Never search raw/recent subjects to avoid leaking OTPs via query oracle.
+            if not isinstance(q, str):
+                raise UsageError("q must be a string")
             where.append(
-                "(withheld = 0 AND internal_date_ms <= ? AND LOWER(subject) LIKE ?)"
+                "(withheld = 0 AND internal_date_ms <= ? AND LOWER(subject) LIKE ? ESCAPE '\\')"
             )
-            params.extend([cutoff_ms, f"%{q.strip().lower()}%"])
+            params.extend([cutoff_ms, f"%{_escape_like(q.strip().lower())}%"])
 
         sql = (
             "SELECT message_id, thread_id, internal_date_ms, from_name, from_email, "
@@ -2052,7 +2263,7 @@ class MailStore:
             "ORDER BY internal_date_ms DESC LIMIT ?"
         )
         params.append(limit)
-        with self.connect() as conn:
+        with self._db() as conn:
             rows = conn.execute(sql, params).fetchall()
 
         items: list[dict[str, Any]] = []
@@ -2087,13 +2298,16 @@ class MailStore:
         return {"count": len(items), "items": items}
 
     def read_message(self, message_id: str, *, caller: str) -> dict[str, Any]:
-        """Read normalized non-auth text of a single >=30m message (budget-gated)."""
-        mid = message_id.strip()
-        if not mid:
+        """Read normalized non-auth text of a single >=30m message (budget-gated).
+        Checks eligibility and records the budget event in one atomic transaction."""
+        if not isinstance(message_id, str) or not message_id.strip():
             raise UsageError("message_id is required")
-        cutoff_ms = self._age_cutoff_ms()
-        floor_ms = self._lookback_floor_ms()
-        with self.connect() as conn:
+        mid = message_id.strip()
+        now = self._now_ms()
+        cutoff_ms = now - self.policy.min_age_seconds * 1000
+        floor_ms = now - self.policy.max_lookback_days * 86_400 * 1000
+
+        with self._db(immediate=True) as conn:
             row = conn.execute(
                 "SELECT message_id, thread_id, internal_date_ms, from_name, from_email, "
                 "to_json, cc_json, labels_json, subject, is_bulk, category, withheld, "
@@ -2101,32 +2315,34 @@ class MailStore:
                 "FROM messages WHERE message_id = ?",
                 (mid,),
             ).fetchone()
-        if row is None:
-            raise NotFoundError(f"message {mid} not found")
-        ts = int(row["internal_date_ms"])
-        if ts > cutoff_ms:
-            raise AccessDeniedError(
-                "message is younger than the 30-minute age floor",
-                message_id=mid,
-                reason="age_floor",
-                step_up_command=step_up_command(mid),
-            )
-        if ts < floor_ms:
-            raise AccessDeniedError(
-                f"message is older than the {self.policy.max_lookback_days}-day lookback cap",
-                message_id=mid,
-                reason="lookback_cap",
-                step_up_command=step_up_command(mid),
-            )
-        if row["withheld"]:
-            raise AccessDeniedError(
-                "message is withheld as auth_or_secret",
-                message_id=mid,
-                reason=str(row["withheld_reason"] or "auth_or_secret"),
-                step_up_command=step_up_command(mid),
+            if row is None:
+                raise NotFoundError(f"message {mid} not found")
+            ts = int(row["internal_date_ms"])
+            if ts > cutoff_ms:
+                raise AccessDeniedError(
+                    "message is younger than the 30-minute age floor",
+                    message_id=mid,
+                    reason="age_floor",
+                    step_up_command=step_up_command(mid),
+                )
+            if ts < floor_ms:
+                raise AccessDeniedError(
+                    f"message is older than the {self.policy.max_lookback_days}-day lookback cap",
+                    message_id=mid,
+                    reason="lookback_cap",
+                    step_up_command=step_up_command(mid),
+                )
+            if row["withheld"]:
+                raise AccessDeniedError(
+                    "message is withheld as auth_or_secret",
+                    message_id=mid,
+                    reason=normalize_secret_kind(row["withheld_reason"]),
+                    step_up_command=step_up_command(mid),
+                )
+            budget = self._check_or_charge_budget(
+                conn, caller, "read_message", 1, now=now, record=True
             )
 
-        budget = self.consume_budget(caller, "read_message", 1)
         return {
             "message_id": row["message_id"],
             "thread_id": row["thread_id"],
@@ -2162,39 +2378,74 @@ class MailStore:
         runner: Callable[[dict[str, Any], str, dict[str, Any]], dict[str, Any]]
         | None = None,
     ) -> dict[str, Any]:
-        """Run an isolated zero-tool schema-constrained map over eligible messages."""
-        if not task or not task.strip():
+        """Run an isolated zero-tool schema-constrained map over eligible messages.
+
+        Never holds a SQLite connection open during model HTTP calls, never charges
+        budget on failed model calls, and re-verifies withholding before committing
+        cache entries and budget events.
+        """
+        if not isinstance(task, str) or not task.strip():
             raise UsageError("task instruction is required")
         clean_task = task.strip()[:2000]
         validated_schema = validate_map_schema(schema)
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise UsageError("map limit must be an integer")
         if limit < 1 or limit > self.policy.max_map_batch:
             raise UsageError(
                 f"map limit must be between 1 and {self.policy.max_map_batch}"
             )
 
-        cutoff_ms = self._age_cutoff_ms()
-        floor_ms = self._lookback_floor_ms()
+        unique_ids: list[str] | None = None
+        if message_ids is not None:
+            if not isinstance(message_ids, list) or not all(
+                isinstance(m, str) and m.strip() for m in message_ids
+            ):
+                raise UsageError("message_ids must be a list of non-empty strings")
+            unique_ids = list(dict.fromkeys(m.strip() for m in message_ids))
+            if len(unique_ids) > self.policy.max_map_batch:
+                raise UsageError(
+                    f"at most {self.policy.max_map_batch} message_ids per map call"
+                )
+            if not unique_ids:
+                return {
+                    "count": 0,
+                    "results": [],
+                    "skipped": [],
+                    "budget": self.get_budget_status(caller),
+                }
 
-        rows: list[sqlite3.Row]
+        chosen_model = os.environ.get(MODEL_ENV, DEFAULT_MODEL)
+        prompt_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "model": chosen_model,
+                    "task": clean_task,
+                    "schema": validated_schema,
+                },
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()[:24]
+
+        now = self._now_ms()
+        cutoff_ms = now - self.policy.min_age_seconds * 1000
+        floor_ms = now - self.policy.max_lookback_days * 86_400 * 1000
         skipped: list[dict[str, Any]] = []
-        with self.connect() as conn:
-            if message_ids:
-                if len(message_ids) > self.policy.max_map_batch:
-                    raise UsageError(
-                        f"at most {self.policy.max_map_batch} message_ids per map call"
-                    )
-                placeholders = ",".join("?" for _ in message_ids)
+
+        # Phase A: select eligible rows, pre-check budget headroom, and read map_cache.
+        with self._db() as conn:
+            if unique_ids is not None:
+                placeholders = ",".join("?" for _ in unique_ids)
                 fetched = {
                     r["message_id"]: r
                     for r in conn.execute(
                         "SELECT message_id, internal_date_ms, from_email, subject, "
                         "category, withheld, withheld_reason, normalized_text "
                         f"FROM messages WHERE message_id IN ({placeholders})",
-                        message_ids,
+                        unique_ids,
                     ).fetchall()
                 }
-                rows = []
-                for mid in message_ids:
+                rows: list[sqlite3.Row] = []
+                for mid in unique_ids:
                     r = fetched.get(mid)
                     if r is None:
                         skipped.append({"message_id": mid, "reason": "not_found"})
@@ -2207,12 +2458,18 @@ class MailStore:
                             }
                         )
                     elif int(r["internal_date_ms"]) < floor_ms:
-                        skipped.append({"message_id": mid, "reason": "lookback_cap"})
+                        skipped.append(
+                            {
+                                "message_id": mid,
+                                "reason": "lookback_cap",
+                                "step_up_command": step_up_command(mid),
+                            }
+                        )
                     elif r["withheld"]:
                         skipped.append(
                             {
                                 "message_id": mid,
-                                "reason": str(r["withheld_reason"] or "auth_or_secret"),
+                                "reason": normalize_secret_kind(r["withheld_reason"]),
                                 "step_up_command": step_up_command(mid),
                             }
                         )
@@ -2227,8 +2484,10 @@ class MailStore:
                 ]
                 params: list[Any] = [since_ms, until_ms]
                 if sender:
-                    where.append("LOWER(from_email) LIKE ?")
-                    params.append(f"%{sender.strip().lower()}%")
+                    if not isinstance(sender, str):
+                        raise UsageError("sender must be a string")
+                    where.append("LOWER(from_email) LIKE ? ESCAPE '\\'")
+                    params.append(f"%{_escape_like(sender.strip().lower())}%")
                 if category:
                     if category not in VALID_CATEGORIES:
                         raise UsageError(f"unknown category {category!r}")
@@ -2243,56 +2502,134 @@ class MailStore:
                     params,
                 ).fetchall()
 
-        budget = self.consume_budget(caller, "map_messages", len(rows))
-        prompt_hash = hashlib.sha256(
-            json.dumps(
-                {"task": clean_task, "schema": validated_schema}, sort_keys=True
-            ).encode()
-        ).hexdigest()[:24]
+            if not rows:
+                budget = self._budget_dict(
+                    caller, *self._query_budget_usage(conn, caller, now)
+                )
+                return {
+                    "count": 0,
+                    "results": [],
+                    "skipped": skipped,
+                    "budget": budget,
+                }
 
+            self._check_or_charge_budget(
+                conn, caller, "map_messages", len(rows), now=now, record=False
+            )
+            row_ids = [r["message_id"] for r in rows]
+            cache_ph = ",".join("?" for _ in row_ids)
+            cached_map = {
+                c["message_id"]: json.loads(c["result_json"])
+                for c in conn.execute(
+                    f"SELECT message_id, result_json FROM map_cache "
+                    f"WHERE prompt_hash = ? AND message_id IN ({cache_ph})",
+                    [prompt_hash, *row_ids],
+                ).fetchall()
+            }
+
+        # Phase B: run zero-tool model calls outside SQLite so no DB lock is held.
+        computed: list[tuple[sqlite3.Row, dict[str, Any], bool]] = []
+        for r in rows:
+            mid = r["message_id"]
+            if mid in cached_map:
+                computed.append((r, cached_map[mid], True))
+                continue
+            msg_dict = {
+                "message_id": mid,
+                "internal_date": iso_utc(int(r["internal_date_ms"])),
+                "from_email": r["from_email"],
+                "subject": r["subject"],
+                "category": r["category"],
+                "normalized_text": (r["normalized_text"] or "")[:MAX_MAP_CHARS],
+            }
+            if runner is not None:
+                data = runner(msg_dict, clean_task, validated_schema)
+            else:
+                user_payload = (
+                    f"Task: {clean_task}\n\n"
+                    f"From: {msg_dict['from_email']}\n"
+                    f"Date: {msg_dict['internal_date']}\n"
+                    f"Subject: {msg_dict['subject']}\n\n"
+                    f"{msg_dict['normalized_text']}"
+                )
+                data = call_gemini_zero_tool(
+                    system_prompt=MAP_SYSTEM_PROMPT,
+                    user_text=user_payload,
+                    response_schema=validated_schema,
+                    model=chosen_model,
+                )
+            computed.append((r, data, False))
+
+        # Phase C: re-verify withholding/eligibility, charge budget, and write cache atomically.
+        commit_now = self._now_ms()
+        commit_cutoff = commit_now - self.policy.min_age_seconds * 1000
+        commit_floor = commit_now - self.policy.max_lookback_days * 86_400 * 1000
         results: list[dict[str, Any]] = []
-        now = self._now_ms()
-        with self.connect() as conn:
-            for r in rows:
+        cache_writes: list[tuple[str, str, str, int]] = []
+
+        with self._db(immediate=True) as conn:
+            check_ids = [r["message_id"] for r, _, _ in computed]
+            check_ph = ",".join("?" for _ in check_ids)
+            live_state = {
+                row["message_id"]: row
+                for row in conn.execute(
+                    f"SELECT message_id, internal_date_ms, withheld, withheld_reason "
+                    f"FROM messages WHERE message_id IN ({check_ph})",
+                    check_ids,
+                ).fetchall()
+            }
+            deliverable: list[tuple[sqlite3.Row, dict[str, Any], bool]] = []
+            for r, data, from_cache in computed:
                 mid = r["message_id"]
-                cached = conn.execute(
-                    "SELECT result_json FROM map_cache WHERE message_id = ? AND prompt_hash = ?",
-                    (mid, prompt_hash),
-                ).fetchone()
-                if cached is not None:
-                    data = json.loads(cached["result_json"])
-                    from_cache = True
-                else:
-                    msg_dict = {
-                        "message_id": mid,
-                        "internal_date": iso_utc(int(r["internal_date_ms"])),
-                        "from_email": r["from_email"],
-                        "subject": r["subject"],
-                        "category": r["category"],
-                        "normalized_text": (r["normalized_text"] or "")[:MAX_MAP_CHARS],
-                    }
-                    if runner is not None:
-                        data = runner(msg_dict, clean_task, validated_schema)
-                    else:
-                        user_payload = (
-                            f"Task: {clean_task}\n\n"
-                            f"From: {msg_dict['from_email']}\n"
-                            f"Date: {msg_dict['internal_date']}\n"
-                            f"Subject: {msg_dict['subject']}\n\n"
-                            f"{msg_dict['normalized_text']}"
-                        )
-                        data = call_gemini_zero_tool(
-                            system_prompt=MAP_SYSTEM_PROMPT,
-                            user_text=user_payload,
-                            response_schema=validated_schema,
-                        )
-                    conn.execute(
-                        "INSERT OR REPLACE INTO map_cache "
-                        "(message_id, prompt_hash, result_json, created_at_ms) "
-                        "VALUES (?, ?, ?, ?)",
-                        (mid, prompt_hash, json.dumps(data, ensure_ascii=False), now),
+                live = live_state.get(mid)
+                if live is None:
+                    skipped.append({"message_id": mid, "reason": "not_found"})
+                elif live["withheld"]:
+                    skipped.append(
+                        {
+                            "message_id": mid,
+                            "reason": normalize_secret_kind(live["withheld_reason"]),
+                            "step_up_command": step_up_command(mid),
+                        }
                     )
-                    from_cache = False
+                elif int(live["internal_date_ms"]) > commit_cutoff:
+                    skipped.append(
+                        {
+                            "message_id": mid,
+                            "reason": "age_floor",
+                            "step_up_command": step_up_command(mid),
+                        }
+                    )
+                elif int(live["internal_date_ms"]) < commit_floor:
+                    skipped.append(
+                        {
+                            "message_id": mid,
+                            "reason": "lookback_cap",
+                            "step_up_command": step_up_command(mid),
+                        }
+                    )
+                else:
+                    deliverable.append((r, data, from_cache))
+
+            budget = self._check_or_charge_budget(
+                conn,
+                caller,
+                "map_messages",
+                len(deliverable),
+                now=commit_now,
+                record=bool(deliverable),
+            )
+            for r, data, from_cache in deliverable:
+                mid = r["message_id"]
+                if not from_cache:
+                    cache_writes.append(
+                        (
+                            mid,
+                            prompt_hash,
+                            json.dumps(data, ensure_ascii=False),
+                            commit_now,
+                        )
+                    )
                 results.append(
                     {
                         "message_id": mid,
@@ -2301,6 +2638,13 @@ class MailStore:
                         "cached": from_cache,
                         "result": data,
                     }
+                )
+            if cache_writes:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO map_cache "
+                    "(message_id, prompt_hash, result_json, created_at_ms) "
+                    "VALUES (?, ?, ?, ?)",
+                    cache_writes,
                 )
 
         return {
@@ -2314,7 +2658,7 @@ class MailStore:
 
     def step_up_list(self, *, limit: int = 20) -> list[dict[str, Any]]:
         cutoff = self._age_cutoff_ms()
-        with self.connect() as conn:
+        with self._db() as conn:
             rows = conn.execute(
                 "SELECT m.message_id, m.internal_date_ms, m.from_email, m.from_name, "
                 "m.withheld, m.withheld_reason, v.raw_subject "
@@ -2333,14 +2677,15 @@ class MailStore:
                 "from_name": r["from_name"],
                 "reason": "age_floor"
                 if int(r["internal_date_ms"]) > cutoff
-                else str(r["withheld_reason"] or "auth_or_secret"),
+                else normalize_secret_kind(r["withheld_reason"]),
+                "vault_expired": r["raw_subject"] is None,
                 "raw_subject": r["raw_subject"] or "",
             }
             for r in rows
         ]
 
     def step_up_read(self, message_id: str) -> dict[str, Any]:
-        with self.connect() as conn:
+        with self._db() as conn:
             row = conn.execute(
                 "SELECT m.message_id, m.thread_id, m.internal_date_ms, m.from_name, "
                 "m.from_email, m.withheld, m.withheld_reason, v.raw_subject, v.raw_text "
@@ -2358,6 +2703,7 @@ class MailStore:
             "from_email": row["from_email"],
             "withheld": bool(row["withheld"]),
             "withheld_reason": row["withheld_reason"],
+            "vault_expired": row["raw_subject"] is None,
             "raw_subject": row["raw_subject"] or "",
             "raw_text": row["raw_text"] or "",
         }
@@ -2384,9 +2730,10 @@ def sync_from_fixture(
     store: MailStore,
     fixture_path: Path,
     *,
-    classifier_mode: str = "heuristic",
+    classifier: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Ingest synthetic Gmail JSON fixture(s) offline."""
+    """Ingest synthetic Gmail JSON fixture(s) using the Phase 2 Gemini classifier."""
+    require_online("sync --fixture")
     store.init()
     raw_items: list[dict[str, Any]] = []
     if fixture_path.is_dir():
@@ -2400,11 +2747,10 @@ def sync_from_fixture(
         data = json.loads(fixture_path.read_text(encoding="utf-8"))
         raw_items = data if isinstance(data, list) else [data]
 
-    clf = _model_classifier if classifier_mode == "gemini" else None
     ingested = 0
     withheld = 0
     for item in raw_items:
-        res = store.ingest_message(item, classifier=clf)
+        res = store.ingest_message(item, classifier=classifier)
         ingested += 1
         if res["withheld"]:
             withheld += 1
@@ -2418,9 +2764,15 @@ def sync_from_gmail(
     *,
     lookback_days: int | None = None,
     max_messages: int = 500,
-    classifier_mode: str = "gemini",
+    stop_event: threading.Event | None = None,
+    write_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
     """Sync bounded recent history from Gmail API (read-only)."""
+    require_online("Gmail sync")
+    if lookback_days is not None and lookback_days < 1:
+        raise UsageError("--lookback-days must be >= 1")
+    if max_messages < 1:
+        raise UsageError("--max-messages must be >= 1")
     store.init()
     client = GmailReadOnlyClient.from_env()
     labels = client.list_labels()
@@ -2429,17 +2781,29 @@ def sync_from_gmail(
     )
     ids = client.list_message_ids(lookback_days=days, max_messages=max_messages)
 
-    clf = _model_classifier if classifier_mode == "gemini" else None
     ingested = 0
     withheld = 0
-    for mid in ids:
-        raw = client.get_message(mid)
-        res = store.ingest_message(raw, label_map=labels, classifier=clf)
-        ingested += 1
-        if res["withheld"]:
-            withheld += 1
-    pruned = store.prune_vault()
-    store.record_sync_meta(ingested)
+    try:
+        for mid in ids:
+            if stop_event is not None and stop_event.is_set():
+                break
+            raw = client.get_message(mid)
+            if stop_event is not None and stop_event.is_set():
+                break
+            cm = write_lock if write_lock is not None else contextlib.nullcontext()
+            with cm:
+                res = store.ingest_message(raw, label_map=labels)
+            ingested += 1
+            if res["withheld"]:
+                withheld += 1
+    finally:
+        if ingested > 0:
+            cm = write_lock if write_lock is not None else contextlib.nullcontext()
+            with cm:
+                pruned = store.prune_vault()
+                store.record_sync_meta(ingested)
+        else:
+            pruned = store.prune_vault()
     return {"ingested": ingested, "withheld": withheld, "vault_pruned": pruned}
 
 
@@ -2452,6 +2816,8 @@ def die(message: str, code: int = 1) -> NoReturn:
 
 
 def exec_mcp(argv: list[str]) -> NoReturn:
+    if is_offline() and not any(a in ("-h", "--help") for a in argv):
+        die("mcp: offline mode (AGENT_OFFLINE=1): mcp requires online mode", 1)
     try:
         sibling = skill_root() / "scripts" / MCP_PROG
     except GatewayError as e:
@@ -2468,7 +2834,7 @@ EPILOG = f"""\
 Environment:
   {DIR_ENV}                 Data directory (default: $XDG_DATA_HOME/{PROG})
   {SKILL_DIR_ENV}           Override skill root when running from a copied file
-  AGENT_OFFLINE             Refuse network calls when set to 1/true/yes/on
+  AGENT_OFFLINE             Fail immediately when set to 1/true/yes/on
 
 Examples:
   {PROG} sync --fixture ./fixtures.json
@@ -2481,6 +2847,14 @@ Examples:
 
 
 class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        print(
+            f"{self.prog}: {message}\nTry '{self.prog} --help' for more information.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     def format_help(self) -> str:
         return (
             super()
@@ -2497,13 +2871,11 @@ class _Parser(argparse.ArgumentParser):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = _Parser(
-        prog=PROG,
-        description="Category 5 Prepared Mail Gateway CLI.",
-        epilog=EPILOG,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument(
+    # Keep root options empty (except -h/--help) so the first non-help token is
+    # always the subcommand, preventing pre-subcommand flags from bypassing
+    # 'permissions/unsafe' prefix rules ('mail-gateway step-up', 'sync', 'mcp').
+    common = _Parser(add_help=False)
+    common.add_argument(
         "--dir",
         type=Path,
         default=None,
@@ -2511,32 +2883,46 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Data directory (default: ${DIR_ENV} or $XDG_DATA_HOME/{PROG})",
     )
 
-    sub = parser.add_subparsers(dest="command")
+    parser = _Parser(
+        prog=PROG,
+        description="Category 5 Prepared Mail Gateway CLI.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="command", parser_class=_Parser)
 
-    sub.add_parser("init", help="Initialize the prepared SQLite store")
+    sub.add_parser(
+        "init",
+        parents=[common],
+        help="Initialize the prepared SQLite store",
+    )
 
     p_sync = sub.add_parser(
-        "sync", help="Sync and prepare messages (Gmail API or fixture)"
+        "sync",
+        parents=[common],
+        help="Sync and prepare messages via Gmail API or JSON fixture",
     )
     p_sync.add_argument(
         "--fixture",
         type=Path,
         default=None,
-        help="Offline JSON file or directory of synthetic Gmail messages",
-    )
-    p_sync.add_argument(
-        "--classifier",
-        choices=("heuristic", "gemini"),
-        default="heuristic",
-        help="Phase 2 classifier backend (default: heuristic for offline, use gemini for live)",
+        help="JSON file or directory of synthetic Gmail messages",
     )
     p_sync.add_argument("--lookback-days", type=int, default=None)
     p_sync.add_argument("--max-messages", type=int, default=500)
 
-    p_status = sub.add_parser("status", help="Show store status, counts, and policy")
+    p_status = sub.add_parser(
+        "status",
+        parents=[common],
+        help="Show store status, counts, and policy",
+    )
     p_status.add_argument("--caller", default=None)
 
-    p_query = sub.add_parser("query", help="Query a structured table")
+    p_query = sub.add_parser(
+        "query",
+        parents=[common],
+        help="Query structured category records",
+    )
     p_query.add_argument("table", choices=STRUCTURED_TABLES)
     p_query.add_argument("--since", default=None)
     p_query.add_argument("--until", default=None)
@@ -2544,7 +2930,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_query.add_argument("--q", default=None)
     p_query.add_argument("--limit", type=int, default=20)
 
-    p_list = sub.add_parser("list", help="List message metadata")
+    p_list = sub.add_parser(
+        "list",
+        parents=[common],
+        help="List message metadata",
+    )
     p_list.add_argument("--since", default=None)
     p_list.add_argument("--until", default=None)
     p_list.add_argument("--sender", default=None)
@@ -2554,22 +2944,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--include-recent-stubs", action="store_true")
     p_list.add_argument("--limit", type=int, default=20)
 
-    p_read = sub.add_parser("read", help="Read normalized non-auth message (>30m)")
+    p_read = sub.add_parser(
+        "read",
+        parents=[common],
+        help="Read normalized non-auth message (>30m)",
+    )
     p_read.add_argument("message_id")
-    p_read.add_argument("--caller", default="cli")
 
-    p_map = sub.add_parser("map", help="Run isolated zero-tool schema-constrained map")
+    p_map = sub.add_parser(
+        "map",
+        parents=[common],
+        help="Run isolated zero-tool schema-constrained map",
+    )
     p_map.add_argument("--task", required=True)
     p_map.add_argument("--schema", required=True, help="JSON schema string or @path")
     p_map.add_argument("--message-id", action="append", dest="message_ids")
     p_map.add_argument("--category", choices=VALID_CATEGORIES, default=None)
     p_map.add_argument("--sender", default=None)
     p_map.add_argument("--since", default=None)
+    p_map.add_argument("--until", default=None)
     p_map.add_argument("--limit", type=int, default=5)
-    p_map.add_argument("--caller", default="cli")
 
     p_step = sub.add_parser(
         "step-up",
+        parents=[common],
         help="Owner-only view of withheld or <30m messages (for ssh -t app1 ...)",
     )
     p_step.add_argument("message_id", nargs="?", default=None)
@@ -2577,18 +2975,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_step.add_argument("--limit", type=int, default=20)
     p_step.add_argument("--json", action="store_true", dest="as_json")
 
-    sub.add_parser("mcp", help="Run the HTTP/MCP gateway server")
+    sub.add_parser(
+        "mcp",
+        help="Run the Streamable HTTP / stdio MCP gateway server",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    # Pass through `mail-gateway mcp ...` directly to sibling mail-gateway-mcp.
-    for i, arg in enumerate(raw_argv):
-        if arg == "mcp":
-            exec_mcp(raw_argv[:i] + raw_argv[i + 1 :])
-        if not arg.startswith("-"):
-            break
+    if raw_argv and raw_argv[0] == "mcp":
+        exec_mcp(raw_argv[1:])
 
     parser = build_parser()
     if not raw_argv:
@@ -2598,24 +2995,23 @@ def main(argv: list[str] | None = None) -> int:
     if not args.command:
         parser.print_help()
         return 0
-    data_dir = args.dir or default_data_dir()
-    store = MailStore(data_dir)
 
     try:
+        require_online(args.command)
+        data_dir = args.dir or default_data_dir()
+        store = MailStore(data_dir)
+
         if args.command == "init":
             store.init()
             print(json.dumps({"status": "ok", "db": str(store.path)}, indent=2))
         elif args.command == "sync":
             if args.fixture is not None:
-                out = sync_from_fixture(
-                    store, args.fixture, classifier_mode=args.classifier
-                )
+                out = sync_from_fixture(store, args.fixture)
             else:
                 out = sync_from_gmail(
                     store,
                     lookback_days=args.lookback_days,
                     max_messages=args.max_messages,
-                    classifier_mode=args.classifier,
                 )
             print(json.dumps(out, indent=2))
         elif args.command == "status":
@@ -2647,7 +3043,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(out, indent=2))
         elif args.command == "read":
             store.init()
-            out = store.read_message(args.message_id, caller=args.caller)
+            out = store.read_message(args.message_id, caller="cli")
             print(json.dumps(out, indent=2))
         elif args.command == "map":
             store.init()
@@ -2658,13 +3054,14 @@ def main(argv: list[str] | None = None) -> int:
             )
             schema = json.loads(schema_text)
             out = store.map_messages(
-                caller=args.caller,
+                caller="cli",
                 task=args.task,
                 schema=schema,
                 message_ids=args.message_ids,
                 category=args.category,
                 sender=args.sender,
                 since=args.since,
+                until=args.until,
                 limit=args.limit,
             )
             print(json.dumps(out, indent=2))
@@ -2693,6 +3090,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"Subject:    {item['raw_subject']}")
                     if item["withheld"]:
                         print(f"Withheld:   {item['withheld_reason']}")
+                    if item["vault_expired"]:
+                        print("Vault:      expired (raw content pruned)")
                     print("-" * 60)
                     print(item["raw_text"])
     except AccessDeniedError as e:
@@ -2718,7 +3117,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 4
-    except (GatewayError, json.JSONDecodeError) as e:
+    except (GatewayError, json.JSONDecodeError, OSError) as e:
         die(f"{args.command}: {e}", 1)
     return 0
 
