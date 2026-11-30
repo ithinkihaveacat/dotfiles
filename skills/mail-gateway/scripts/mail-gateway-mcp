@@ -1,0 +1,1136 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11,<3.15"
+# dependencies = [
+#     "anyio==4.15.1",
+#     "cffi==2.1.1",
+#     "cryptography==50.0.2",
+#     "mcp==2.3.0",
+#     "mcp-types==2.3.0",
+#     "pycparser==3.12",
+#     "PyJWT==2.15.1",
+#     "pydantic==2.14.1",
+#     "pydantic-core==2.50.1",
+#     "starlette==1.10.0",
+#     "uvicorn==0.54.0",
+# ]
+# ///
+# Tests: skills/mail-gateway/tests/test-mail-gateway
+"""The 'mail-gateway mcp' server: Read Level 3 REST API and Streamable HTTP MCP.
+
+Imports 'mail-gateway' for the prepared SQLite store, age-floor enforcement,
+withholding checks, budget ledger, and isolated zero-tool map calls.
+
+Over HTTP it serves:
+  GET  /up                         health, unauthenticated, unlogged
+  GET  /api/status                 store counts, policy, caller budget
+  GET  /api/structured/{table}     query orders|invoices|shipping|travel|threads|auth_or_secret
+  GET  /api/messages               list message metadata (optional redacted recent stubs)
+  GET  /api/messages/{message_id}  read normalised non-auth message (>30m, budget-gated)
+  POST /api/map                    isolated zero-tool schema-constrained map (budget-gated)
+  POST /mcp                        Streamable HTTP MCP
+
+Every path except GET /up requires either a valid Authorization: Bearer token
+(MAIL_BEARER_TOKEN) or a valid Cloudflare Access JWT (Cf-Access-Jwt-Assertion).
+Owner step-up (vault_messages) is NEVER exposed over HTTP or MCP.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import contextvars
+import datetime
+import hashlib
+import hmac
+import importlib.util
+import json
+import os
+import re
+import signal
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from typing import Any, NoReturn
+
+PROG = "mail-gateway-mcp"
+VERSION = "0.1.0"
+MCP_PATH = "/mcp"
+ACCESS_HEADER = "cf-access-jwt-assertion"
+AUTH_HEADER = "authorization"
+CALLER_CLAIMS = ("email", "common_name", "sub")
+CERTS_TTL = 600
+
+DIR_ENV = "MAIL_GATEWAY_DIR"
+LOG_ENV = "MAIL_GATEWAY_MCP_LOG"
+BEARER_ENV = "MAIL_BEARER_TOKEN"
+ACCESS_TEAM_ENV = "CF_ACCESS_TEAM"
+ACCESS_AUD_ENV = "CF_ACCESS_AUD"
+ACCESS_CERTS_ENV = "CF_ACCESS_CERTS_URL"
+
+# Request-log argument allowlist (never log subjects, bodies, senders, or raw queries).
+LOG_ARGS = frozenset(
+    {
+        "table",
+        "category",
+        "message_id",
+        "limit",
+        "exclude_bulk",
+        "include_recent_stubs",
+        "since",
+        "until",
+    }
+)
+LOG_HASHED = frozenset({"q", "sender", "task", "message_ids"})
+
+# --- Load sibling mail-gateway -----------------------------------------------
+
+
+def _load_core() -> Any:
+    sibling = Path(__file__).resolve().parent / "mail-gateway"
+    loader = SourceFileLoader("mail_gateway_core", str(sibling))
+    spec = importlib.util.spec_from_loader("mail_gateway_core", loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["mail_gateway_core"] = module
+    loader.exec_module(module)
+    return module
+
+
+core = _load_core()
+
+# --- Request Log (shared family format: skills/agent-config/references/mcp-logs.md)
+
+LOG_ROTATE_BYTES = 8 * 1024 * 1024
+LOG_ROTATED = 4  # FILE.1 (newest) to FILE.4
+LOG_QUOTED = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
+RPC_ERRORS = {
+    -32700: "parse error",
+    -32600: "invalid request",
+    -32601: "method not found",
+    -32602: "invalid params",
+    -32603: "internal error",
+}
+
+
+def log_text(value: Any, limit: int = 80) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def log_value(value: Any) -> str:
+    text = str(value)
+    plain = re.fullmatch(r"[\w./:@+-]+", text, re.ASCII)
+    return text if plain else json.dumps(text, ensure_ascii=False)
+
+
+def log_reason(message: str) -> str:
+    return LOG_QUOTED.sub("'…'", str(message).split("\n", 1)[0])
+
+
+def caller_key(*parts: Any) -> str:
+    joined = "\0".join("" if p is None else str(p) for p in parts)
+    return hashlib.sha256(joined.encode()).hexdigest()[:10]
+
+
+def log_args(args: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, v in args.items():
+        if k in LOG_ARGS and isinstance(v, (str, int, float, bool, list)):
+            v = " ".join(str(x) for x in v) if isinstance(v, list) else v
+            out[k] = log_text(" ".join(str(v).split()), 60) or ""
+        elif k in LOG_HASHED and v not in (None, "", []):
+            text = json.dumps(v, ensure_ascii=False, sort_keys=True)
+            out[k] = "#" + hashlib.sha256(text.encode()).hexdigest()[:12]
+    return out
+
+
+@dataclass
+class Event:
+    transport: str
+    started: float = field(default_factory=time.monotonic)
+    at: float = field(default_factory=time.time)
+    event: str | None = None
+    http: str | None = None
+    method: Any = None
+    tool: Any = None
+    args: dict[str, str] | None = None
+    outcome: str = "ok"
+    status: int | None = None
+    size: int | None = None
+    reason: str | None = None
+    agent: str | None = None
+    caller: str | None = None
+    commit: str | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def fail(self, outcome: str, reason: str) -> None:
+        self.outcome, self.reason = outcome, reason
+
+    def record(self) -> dict[str, Any]:
+        stamp = datetime.datetime.fromtimestamp(self.at, datetime.UTC)
+        rec = {
+            "ts": stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "transport": self.transport,
+            "event": self.event,
+            "http": self.http,
+            "method": log_text(self.method),
+            "tool": log_text(self.tool),
+            "args": self.args or None,
+            "outcome": self.outcome,
+            "status": self.status,
+            "ms": int((time.monotonic() - self.started) * 1000),
+            "bytes": self.size,
+            "reason": log_text(self.reason, 200),
+            "agent": log_text(self.agent),
+            "caller": self.caller,
+            "commit": self.commit,
+            **self.extra,
+            "version": VERSION,
+        }
+        return {k: v for k, v in rec.items() if v is not None}
+
+
+EVENT: contextvars.ContextVar[Event | None] = contextvars.ContextVar(
+    "EVENT", default=None
+)
+
+
+class RequestLog:
+    """Append content-free JSONL records; logging never fails a request."""
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        self.warned = False
+        self.lock = threading.Lock()
+
+    def emit(self, event: Event) -> None:
+        rec = event.record()
+        line = " ".join(
+            f"{k}={log_value(v)}"
+            for k, v in rec.items()
+            if k not in ("ts", "args", "version")
+        )
+        print(f"{PROG}: request {line}", file=sys.stderr, flush=True)
+        if self.path is None:
+            return
+        with self.lock:
+            try:
+                self.append(json.dumps(rec, ensure_ascii=False) + "\n")
+            except OSError as e:
+                if not self.warned:
+                    self.warned = True
+                    print(
+                        f"{PROG}: cannot use the request log {self.path}: {e}",
+                        file=sys.stderr,
+                    )
+
+    def append(self, line: str) -> None:
+        import fcntl
+
+        assert self.path is not None
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(3):
+            with open(self.path, "a", encoding="utf-8") as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                st = os.fstat(fh.fileno())
+                try:
+                    current = os.stat(self.path).st_ino == st.st_ino
+                except FileNotFoundError:
+                    current = False
+                if not current:
+                    continue
+                if st.st_size and st.st_size + len(line) > LOG_ROTATE_BYTES:
+                    for i in range(LOG_ROTATED - 1, 0, -1):
+                        if Path(f"{self.path}.{i}").exists():
+                            os.replace(f"{self.path}.{i}", f"{self.path}.{i + 1}")
+                    os.replace(self.path, f"{self.path}.1")
+                    with open(self.path, "a", encoding="utf-8") as fresh:
+                        fcntl.flock(fresh, fcntl.LOCK_EX)
+                        fresh.write(line)
+                else:
+                    fh.write(line)
+                return
+        raise OSError(f"{self.path} kept being rotated")
+
+
+def default_log() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
+    return Path(base) / "mail-gateway" / "mcp.jsonl"
+
+
+def source_commit() -> str | None:
+    import subprocess
+
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        proc = subprocess.run(
+            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.stdout.strip()[:12] if proc.returncode == 0 else None
+    return None
+
+
+# --- Authentication (Bearer token and/or Cloudflare Access JWT) --------------
+
+
+class AccessError(Exception):
+    """A request without a usable Bearer or Cloudflare Access credential."""
+
+
+class AccessVerifier:
+    """Checks Cloudflare Access JWTs (Cf-Access-Jwt-Assertion)."""
+
+    def __init__(self, team: str, audience: str, certs_url: str | None = None):
+        import jwt
+
+        self.jwt = jwt
+        self.team, self.audience = team, audience
+        self.jwks = jwt.PyJWKClient(
+            certs_url or f"https://{team}/cdn-cgi/access/certs",
+            cache_keys=True,
+            lifespan=CERTS_TTL,
+            headers={"User-Agent": f"{PROG}/{VERSION}"},
+            timeout=10,
+        )
+
+    def verify(self, token: str) -> dict[str, Any]:
+        jwt = self.jwt
+        try:
+            key = self.jwks.get_signing_key_from_jwt(token)
+            return jwt.decode(
+                token,
+                key.key,
+                algorithms=["RS256"],
+                audience=self.audience,
+                issuer=f"https://{self.team}",
+                leeway=60,
+                options={"require": ["exp", "iss", "aud"]},
+            )
+        except jwt.ExpiredSignatureError:
+            raise AccessError("Access token expired") from None
+        except jwt.InvalidAudienceError:
+            raise AccessError("Access token for another application") from None
+        except jwt.InvalidIssuerError:
+            raise AccessError("Access token from another team") from None
+        except jwt.PyJWKClientError as e:
+            raise AccessError(f"Access token key not usable: {e}") from None
+        except jwt.PyJWTError as e:
+            raise AccessError(f"Access token refused: {e}") from None
+
+
+class BearerVerifier:
+    """Checks Authorization: Bearer tokens using constant-time comparison.
+
+    Supports either a single token string or comma-separated 'label:token' pairs
+    so bil and daybrief can hold independent revocable tokens with separate
+    caller keys and independent read budgets.
+    """
+
+    def __init__(self, raw_spec: str):
+        self.tokens: list[tuple[str, str]] = []
+        for idx, part in enumerate(raw_spec.split(",")):
+            item = part.strip()
+            if not item:
+                continue
+            if ":" in item:
+                label, secret = item.split(":", 1)
+                label, secret = label.strip(), secret.strip()
+            else:
+                label, secret = f"bearer-{idx}", item
+            if secret:
+                self.tokens.append((label, secret))
+
+    def verify(self, presented: str) -> str | None:
+        for label, secret in self.tokens:
+            if hmac.compare_digest(presented, secret):
+                return caller_key("bearer", label, secret)
+        return None
+
+
+# --- HTTP Gate & Routing -----------------------------------------------------
+
+
+async def reply(
+    send: Any,
+    status: int,
+    body: bytes,
+    ctype: str,
+    extra: Any = (),
+    head: bool = False,
+) -> None:
+    headers = [(b"content-type", ctype.encode())]
+    headers += [(b"content-length", str(len(body)).encode())]
+    headers += [(k.encode(), v.encode()) for k, v in extra]
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": b"" if head else body})
+
+
+def host_allowed(host: str, allowed: list[str]) -> bool:
+    if not allowed:
+        return True
+    value = host.strip().lower()
+    for pattern in allowed:
+        p = pattern.strip().lower()
+        if p.endswith(":*"):
+            base = p[:-2]
+            if value == base or value.startswith(base + ":"):
+                return True
+        elif value == p:
+            return True
+    return False
+
+
+def method_allowed(path: str, method: str) -> tuple[bool, str]:
+    if path == MCP_PATH:
+        return method in ("POST", "GET", "DELETE"), "POST, GET, DELETE"
+    if path == "/api/map":
+        return method == "POST", "POST"
+    if path in ("/api/status", "/api/messages") or path.startswith(
+        ("/api/structured/", "/api/messages/")
+    ):
+        return method in ("GET", "HEAD"), "GET, HEAD"
+    return True, ""
+
+
+class Gate:
+    """ASGI middleware: /up health check, Host check, Bearer/Access auth,
+    method check, and one content-free JSONL record per request."""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        bearer: BearerVerifier | None,
+        access: AccessVerifier | None,
+        no_auth: bool,
+        log: RequestLog,
+        allowed_hosts: list[str],
+    ):
+        self.app = app
+        self.bearer = bearer
+        self.access = access
+        self.no_auth = no_auth
+        self.log = log
+        self.allowed_hosts = allowed_hosts
+        health = {"status": "ok", "version": VERSION, "commit": source_commit()}
+        self.health = json.dumps(health).encode()
+
+    def _authenticate(
+        self, headers: dict[str, str]
+    ) -> tuple[str | None, tuple[int, str, Any] | None]:
+        if self.no_auth:
+            return caller_key("local", "no-auth"), None
+        if self.bearer is None and self.access is None:
+            return None, (500, "server auth misconfigured", ())
+
+        auth_hdr = headers.get(AUTH_HEADER, "").strip()
+        if auth_hdr.lower().startswith("bearer ") and self.bearer is not None:
+            presented = auth_hdr[7:].strip()
+            caller = self.bearer.verify(presented)
+            if caller is not None:
+                return caller, None
+            return None, (
+                401,
+                "invalid bearer token",
+                (("www-authenticate", "Bearer"),),
+            )
+
+        access_hdr = headers.get(ACCESS_HEADER, "").strip()
+        if access_hdr and self.access is not None:
+            try:
+                claims = self.access.verify(access_hdr)
+            except AccessError:
+                return None, (
+                    401,
+                    "invalid access token",
+                    (("www-authenticate", "Bearer"),),
+                )
+            return caller_key(*(claims.get(c) for c in CALLER_CLAIMS)), None
+
+        return None, (401, "authentication required", (("www-authenticate", "Bearer"),))
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in scope["headers"]
+        }
+        path, method = scope["path"], scope["method"]
+        if path == "/up" and method in ("GET", "HEAD"):
+            await reply(
+                send,
+                200,
+                self.health,
+                "application/json",
+                head=method == "HEAD",
+            )
+            return
+
+        event = Event("http", http=method, agent=headers.get("user-agent"))
+        token = EVENT.set(event)
+        try:
+            if not host_allowed(headers.get("host", ""), self.allowed_hosts):
+                event.fail("refused", "untrusted host")
+                event.status = 421
+                await reply(
+                    send, 421, b"misdirected request\n", "text/plain; charset=utf-8"
+                )
+                return
+
+            caller, refusal = self._authenticate(headers)
+            if caller is not None:
+                event.caller = caller
+
+            allowed, allow = method_allowed(path, method)
+            if refusal is None and not allowed:
+                refusal = 405, "method not allowed", (("allow", allow),)
+
+            async def sending(message: dict[str, Any]) -> None:
+                if message["type"] == "http.response.start":
+                    event.status = message["status"]
+                    if event.status == 429 and event.outcome == "ok":
+                        event.fail("refused", "rate limit exceeded")
+                    elif event.status in (401, 403) and event.outcome == "ok":
+                        event.fail("refused", f"HTTP {event.status}")
+                    elif event.status >= 400 and event.outcome == "ok":
+                        event.fail(
+                            "rpc-error" if event.status == 400 else "tool-error",
+                            f"HTTP {event.status}",
+                        )
+                await send(message)
+
+            if refusal is not None:
+                event.fail("refused", refusal[1])
+                body = json.dumps({"error": refusal[1]}).encode()
+                await reply(sending, refusal[0], body, "application/json", refusal[2])
+            else:
+                await self.app(scope, receive, sending)
+        except BaseException as e:
+            event.fail("error", type(e).__name__)
+            raise
+        finally:
+            EVENT.reset(token)
+            self.log.emit(event)
+
+
+# --- MCP Server Definition ---------------------------------------------------
+
+
+def _current_caller() -> str:
+    ev = EVENT.get()
+    if ev and ev.caller:
+        return ev.caller
+    return caller_key("stdio", os.getpid())
+
+
+def _record_tool(name: str, args: dict[str, Any], payload: dict[str, Any]) -> str:
+    text = json.dumps(payload, ensure_ascii=False)
+    ev = EVENT.get()
+    if ev is not None:
+        ev.tool = name
+        ev.args = log_args(args)
+        ev.size = len(text.encode("utf-8"))
+    return text
+
+
+def build_mcp(store: Any) -> Any:
+    from mcp.server.mcpserver import MCPServer
+    from mcp.types import ToolAnnotations
+
+    ro_annotations = ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+    mcp = MCPServer(name="mail-gateway")
+
+    @mcp.tool(
+        name="mail_status",
+        description="Return Prepared Mail Gateway sync status, table counts, policy, and remaining read budget.",
+        annotations=ro_annotations,
+    )
+    def mail_status() -> str:
+        caller = _current_caller()
+        data = store.status(caller=caller)
+        return _record_tool("mail_status", {}, data)
+
+    @mcp.tool(
+        name="query_structured",
+        description=(
+            "Query a structured table (orders, invoices, shipping, travel, threads, "
+            "auth_or_secret) enforcing the >=30m age floor and lookback cap. "
+            "auth_or_secret returns metadata and step-up commands only (never secret values)."
+        ),
+        annotations=ro_annotations,
+    )
+    def query_structured(
+        table: str,
+        since: str | None = None,
+        until: str | None = None,
+        sender: str | None = None,
+        q: str | None = None,
+        limit: int = 20,
+    ) -> str:
+        args = {
+            "table": table,
+            "since": since,
+            "until": until,
+            "sender": sender,
+            "q": q,
+            "limit": limit,
+        }
+        data = store.query_structured(
+            table, since=since, until=until, sender=sender, q=q, limit=limit
+        )
+        return _record_tool("query_structured", args, data)
+
+    @mcp.tool(
+        name="list_messages",
+        description=(
+            "List message metadata (never bodies). Set include_recent_stubs=true to "
+            "see redacted message_id/sender stubs for <30m or withheld items along "
+            "with the exact owner step-up SSH command."
+        ),
+        annotations=ro_annotations,
+    )
+    def list_messages(
+        since: str | None = None,
+        until: str | None = None,
+        sender: str | None = None,
+        category: str | None = None,
+        q: str | None = None,
+        exclude_bulk: bool = False,
+        include_recent_stubs: bool = False,
+        limit: int = 20,
+    ) -> str:
+        args = {
+            "since": since,
+            "until": until,
+            "sender": sender,
+            "category": category,
+            "q": q,
+            "exclude_bulk": exclude_bulk,
+            "include_recent_stubs": include_recent_stubs,
+            "limit": limit,
+        }
+        data = store.list_messages(
+            since=since,
+            until=until,
+            sender=sender,
+            category=category,
+            q=q,
+            exclude_bulk=exclude_bulk,
+            include_recent_stubs=include_recent_stubs,
+            limit=limit,
+        )
+        return _record_tool("list_messages", args, data)
+
+    @mcp.tool(
+        name="read_message",
+        description=(
+            "Read the normalised, sanitised text of a single non-auth message older "
+            "than 30 minutes. Counts 1 against hourly/daily read caps."
+        ),
+        annotations=ro_annotations,
+    )
+    def read_message(message_id: str) -> str:
+        caller = _current_caller()
+        try:
+            data = store.read_message(message_id, caller=caller)
+            return _record_tool("read_message", {"message_id": message_id}, data)
+        except core.AccessDeniedError as e:
+            ev = EVENT.get()
+            if ev is not None:
+                ev.tool = "read_message"
+                ev.args = log_args({"message_id": message_id})
+                ev.fail("refused", e.reason)
+            raise ValueError(
+                json.dumps(
+                    {
+                        "error": str(e),
+                        "message_id": e.message_id,
+                        "reason": e.reason,
+                        "step_up_command": e.step_up_command,
+                    }
+                )
+            ) from None
+        except core.BudgetExceededError as e:
+            ev = EVENT.get()
+            if ev is not None:
+                ev.tool = "read_message"
+                ev.args = log_args({"message_id": message_id})
+                ev.fail("refused", "rate limit exceeded")
+            raise ValueError(
+                json.dumps(
+                    {"error": str(e), "retry_after": e.retry_after, "budget": e.budget}
+                )
+            ) from None
+
+    @mcp.tool(
+        name="map_messages",
+        description=(
+            "Run an isolated zero-tool schema-constrained extraction over eligible "
+            "(>=30m, non-auth) messages. Counts each mapped message against hourly/daily caps."
+        ),
+        annotations=ro_annotations,
+    )
+    def map_messages(
+        task: str,
+        schema: dict[str, Any],
+        message_ids: list[str] | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        sender: str | None = None,
+        category: str | None = None,
+        limit: int = 5,
+    ) -> str:
+        caller = _current_caller()
+        args = {
+            "task": task,
+            "message_ids": message_ids,
+            "since": since,
+            "until": until,
+            "sender": sender,
+            "category": category,
+            "limit": limit,
+        }
+        try:
+            data = store.map_messages(
+                caller=caller,
+                task=task,
+                schema=schema,
+                message_ids=message_ids,
+                since=since,
+                until=until,
+                sender=sender,
+                category=category,
+                limit=limit,
+            )
+            return _record_tool("map_messages", args, data)
+        except core.BudgetExceededError as e:
+            ev = EVENT.get()
+            if ev is not None:
+                ev.tool = "map_messages"
+                ev.args = log_args(args)
+                ev.fail("refused", "rate limit exceeded")
+            raise ValueError(
+                json.dumps(
+                    {"error": str(e), "retry_after": e.retry_after, "budget": e.budget}
+                )
+            ) from None
+
+    return mcp
+
+
+# --- Starlette REST + MCP Application ----------------------------------------
+
+
+def _json_resp(
+    payload: dict[str, Any], status: int = 200, headers: dict[str, str] | None = None
+) -> Any:
+    from starlette.responses import JSONResponse
+
+    body = json.dumps(payload, ensure_ascii=False)
+    ev = EVENT.get()
+    if ev is not None:
+        ev.size = len(body.encode("utf-8"))
+    return JSONResponse(payload, status_code=status, headers=headers)
+
+
+def _bool_param(value: str | None) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _int_param(value: str | None, default: int) -> int:
+    if value is None or not value.strip():
+        return default
+    try:
+        return int(value)
+    except ValueError as e:
+        raise core.UsageError(f"invalid integer parameter {value!r}") from e
+
+
+def create_app(
+    store: Any,
+    *,
+    bearer: BearerVerifier | None,
+    access: AccessVerifier | None,
+    no_auth: bool,
+    log: RequestLog,
+    allowed_hosts: list[str],
+) -> Any:
+    from mcp.server.transport_security import TransportSecuritySettings
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+
+    mcp = build_mcp(store)
+    hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    hosts += [h if ":" in h else f"{h}:*" for h in allowed_hosts] + list(allowed_hosts)
+    hosts = [h.lower() for h in hosts]
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
+    )
+    mcp_app = mcp.streamable_http_app(
+        streamable_http_path=MCP_PATH,
+        stateless_http=True,
+        json_response=True,
+        transport_security=security,
+    )
+
+    async def api_status(request: Any) -> Any:
+        ev = EVENT.get()
+        if ev:
+            ev.tool = "api.status"
+        return _json_resp(store.status(caller=_current_caller()))
+
+    async def api_structured(request: Any) -> Any:
+        table = request.path_params["table"]
+        qp = request.query_params
+        ev = EVENT.get()
+        try:
+            limit = _int_param(qp.get("limit"), 20)
+            args = {
+                "table": table,
+                "since": qp.get("since"),
+                "until": qp.get("until"),
+                "sender": qp.get("sender"),
+                "q": qp.get("q"),
+                "limit": limit,
+            }
+            if ev:
+                ev.tool = "api.structured"
+                ev.args = log_args(args)
+            data = store.query_structured(
+                table,
+                since=qp.get("since"),
+                until=qp.get("until"),
+                sender=qp.get("sender"),
+                q=qp.get("q"),
+                limit=limit,
+            )
+            return _json_resp(data)
+        except core.UsageError as e:
+            return _json_resp({"error": str(e)}, status=400)
+
+    async def api_messages(request: Any) -> Any:
+        qp = request.query_params
+        ev = EVENT.get()
+        try:
+            limit = _int_param(qp.get("limit"), 20)
+            exclude_bulk = _bool_param(qp.get("exclude_bulk"))
+            include_stubs = _bool_param(qp.get("include_recent_stubs"))
+            args = {
+                "since": qp.get("since"),
+                "until": qp.get("until"),
+                "sender": qp.get("sender"),
+                "category": qp.get("category"),
+                "q": qp.get("q"),
+                "exclude_bulk": exclude_bulk,
+                "include_recent_stubs": include_stubs,
+                "limit": limit,
+            }
+            if ev:
+                ev.tool = "api.messages"
+                ev.args = log_args(args)
+            data = store.list_messages(
+                since=qp.get("since"),
+                until=qp.get("until"),
+                sender=qp.get("sender"),
+                category=qp.get("category"),
+                q=qp.get("q"),
+                exclude_bulk=exclude_bulk,
+                include_recent_stubs=include_stubs,
+                limit=limit,
+            )
+            return _json_resp(data)
+        except core.UsageError as e:
+            return _json_resp({"error": str(e)}, status=400)
+
+    async def api_read_message(request: Any) -> Any:
+        mid = request.path_params["message_id"]
+        ev = EVENT.get()
+        if ev:
+            ev.tool = "api.read_message"
+            ev.args = log_args({"message_id": mid})
+        try:
+            data = store.read_message(mid, caller=_current_caller())
+            return _json_resp(data)
+        except core.NotFoundError as e:
+            return _json_resp({"error": str(e)}, status=404)
+        except core.AccessDeniedError as e:
+            if ev:
+                ev.fail("refused", e.reason)
+            return _json_resp(
+                {
+                    "error": str(e),
+                    "message_id": e.message_id,
+                    "reason": e.reason,
+                    "step_up_command": e.step_up_command,
+                },
+                status=403,
+            )
+        except core.BudgetExceededError as e:
+            if ev:
+                ev.fail("refused", "rate limit exceeded")
+            return _json_resp(
+                {"error": str(e), "retry_after": e.retry_after, "budget": e.budget},
+                status=429,
+                headers={"Retry-After": str(e.retry_after)},
+            )
+        except core.UsageError as e:
+            return _json_resp({"error": str(e)}, status=400)
+
+    async def api_map(request: Any) -> Any:
+        ev = EVENT.get()
+        try:
+            body = await request.json()
+        except Exception:
+            return _json_resp({"error": "invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return _json_resp({"error": "JSON body must be an object"}, status=400)
+        if ev:
+            ev.tool = "api.map"
+            ev.args = log_args(body)
+        try:
+            data = store.map_messages(
+                caller=_current_caller(),
+                task=str(body.get("task") or ""),
+                schema=body.get("schema"),
+                message_ids=body.get("message_ids"),
+                since=body.get("since"),
+                until=body.get("until"),
+                sender=body.get("sender"),
+                category=body.get("category"),
+                limit=int(body.get("limit", 5)),
+            )
+            return _json_resp(data)
+        except core.BudgetExceededError as e:
+            if ev:
+                ev.fail("refused", "rate limit exceeded")
+            return _json_resp(
+                {"error": str(e), "retry_after": e.retry_after, "budget": e.budget},
+                status=429,
+                headers={"Retry-After": str(e.retry_after)},
+            )
+        except core.ModelError as e:
+            return _json_resp({"error": str(e)}, status=502)
+        except (core.UsageError, ValueError, TypeError) as e:
+            return _json_resp({"error": str(e)}, status=400)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Any):
+        async with mcp.session_manager.run():
+            yield
+
+    inner = Starlette(
+        routes=[
+            Route("/api/status", api_status, methods=["GET", "HEAD"]),
+            Route("/api/structured/{table}", api_structured, methods=["GET", "HEAD"]),
+            Route("/api/messages", api_messages, methods=["GET", "HEAD"]),
+            Route(
+                "/api/messages/{message_id}", api_read_message, methods=["GET", "HEAD"]
+            ),
+            Route("/api/map", api_map, methods=["POST"]),
+            *mcp_app.routes,
+        ],
+        lifespan=lifespan,
+    )
+    return Gate(
+        inner,
+        bearer=bearer,
+        access=access,
+        no_auth=no_auth,
+        log=log,
+        allowed_hosts=allowed_hosts,
+    )
+
+
+# --- Background Sync Thread --------------------------------------------------
+
+
+def start_sync_loop(
+    store: Any,
+    log: RequestLog,
+    *,
+    interval_seconds: int,
+    classifier_mode: str,
+    stop_event: threading.Event,
+) -> threading.Thread:
+    def _loop() -> None:
+        while not stop_event.wait(interval_seconds):
+            ev = Event("background", event="sync")
+            try:
+                res = core.sync_from_gmail(store, classifier_mode=classifier_mode)
+                ev.extra["ingested"] = res["ingested"]
+                ev.extra["withheld"] = res["withheld"]
+            except Exception as e:
+                ev.fail("error", log_reason(str(e)))
+            log.emit(ev)
+
+    t = threading.Thread(target=_loop, name="mail-gateway-sync", daemon=True)
+    t.start()
+    return t
+
+
+# --- Entrypoint --------------------------------------------------------------
+
+
+def die(message: str, code: int = 1) -> NoReturn:
+    print(f"{PROG}: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog=PROG,
+        description="Category 5 Prepared Mail Gateway HTTP & MCP server.",
+    )
+    p.add_argument(
+        "--dir", type=Path, default=None, help=f"Data directory (default: ${DIR_ENV})"
+    )
+    p.add_argument(
+        "--stdio", action="store_true", help="Serve MCP over stdio instead of HTTP"
+    )
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8794)
+    p.add_argument(
+        "--allow-host",
+        action="append",
+        dest="allowed_hosts",
+        default=[],
+        help="Allowed HTTP Host header (repeatable; supports host:* suffix)",
+    )
+    p.add_argument(
+        "--bearer-token",
+        default=os.environ.get(BEARER_ENV, ""),
+        help=f"Bearer token or comma-separated label:token list (default: ${BEARER_ENV})",
+    )
+    p.add_argument("--access-team", default=os.environ.get(ACCESS_TEAM_ENV, ""))
+    p.add_argument("--access-aud", default=os.environ.get(ACCESS_AUD_ENV, ""))
+    p.add_argument("--access-certs-url", default=os.environ.get(ACCESS_CERTS_ENV, ""))
+    p.add_argument(
+        "--no-auth",
+        action="store_true",
+        help="Disable HTTP auth (for local loopback tests only)",
+    )
+    p.add_argument(
+        "--log",
+        type=Path,
+        default=None,
+        help=f"Request log path (default: ${LOG_ENV} or $XDG_STATE_HOME/mail-gateway/mcp.jsonl)",
+    )
+    p.add_argument("--no-log", action="store_true", help="Disable JSONL file logging")
+    p.add_argument(
+        "--sync-interval",
+        type=int,
+        default=0,
+        help="Background Gmail sync interval in seconds (0 = disabled)",
+    )
+    p.add_argument(
+        "--classifier",
+        choices=("heuristic", "gemini"),
+        default="gemini",
+        help="Classifier backend for background sync",
+    )
+    p.add_argument("--version", action="version", version=f"{PROG} {VERSION}")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    data_dir = args.dir or core.default_data_dir()
+    store = core.MailStore(data_dir)
+    store.init()
+
+    log_path: Path | None
+    if args.no_log:
+        log_path = None
+    elif args.log is not None:
+        log_path = args.log
+    elif env_log := os.environ.get(LOG_ENV):
+        log_path = Path(env_log)
+    else:
+        log_path = default_log()
+    req_log = RequestLog(log_path)
+
+    if args.stdio:
+        mcp = build_mcp(store)
+        mcp.run(transport="stdio")
+        return 0
+
+    bearer = BearerVerifier(args.bearer_token) if args.bearer_token.strip() else None
+    if bearer is not None and not bearer.tokens:
+        bearer = None
+
+    access = (
+        AccessVerifier(
+            args.access_team.strip(),
+            args.access_aud.strip(),
+            args.access_certs_url.strip() or None,
+        )
+        if args.access_team.strip() and args.access_aud.strip()
+        else None
+    )
+
+    if not args.no_auth and bearer is None and access is None:
+        die(
+            f"refusing to start without auth: set {BEARER_ENV} / --bearer-token, "
+            "--access-team + --access-aud, or pass --no-auth for local testing",
+            2,
+        )
+
+    stop_event = threading.Event()
+    if args.sync_interval > 0:
+        start_sync_loop(
+            store,
+            req_log,
+            interval_seconds=args.sync_interval,
+            classifier_mode=args.classifier,
+            stop_event=stop_event,
+        )
+
+    app = create_app(
+        store,
+        bearer=bearer,
+        access=access,
+        no_auth=args.no_auth,
+        log=req_log,
+        allowed_hosts=args.allowed_hosts,
+    )
+
+    import uvicorn
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    try:
+        uvicorn.run(
+            app,
+            host=args.host,
+            port=args.port,
+            log_level="warning",
+            access_log=False,
+        )
+    finally:
+        stop_event.set()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
