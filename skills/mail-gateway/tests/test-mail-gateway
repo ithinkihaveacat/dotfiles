@@ -292,11 +292,15 @@ def mcp_call(
 
 
 class MockGeminiServer:
-    """Loopback mock for Gemini generateContent that asserts zero-tool payloads."""
+    """Loopback mock for Gemini Decisions API (v1beta/decisions) and zero-tool
+    generateContent."""
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
+        self.decision_calls: list[dict[str, Any]] = []
+        self.generate_calls: list[dict[str, Any]] = []
         self.fail_next_map = False
+        self.block_next_decision = False
 
     def start(self) -> MockGeminiServer:
         server_ref = self
@@ -305,11 +309,194 @@ class MockGeminiServer:
             def log_message(self, format: str, *args: Any) -> None:
                 pass
 
+            def _send_json(self, status: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _handle_decisions(self, payload: dict[str, Any]) -> None:
+                server_ref.decision_calls.append(payload)
+                assert payload.get("model") == "gemini-decision-1"
+                text = payload.get("input")
+                assert isinstance(text, str)
+                assert text
+                questions = payload.get("questions")
+                assert isinstance(questions, dict)
+                assert {
+                    "is_auth_or_secret",
+                    "category",
+                    "secret_kind",
+                    "action_needed",
+                } <= set(questions.keys())
+                assert questions["is_auth_or_secret"]["type"] == "noul"
+                assert questions["category"]["type"] == "choice"
+                assert questions["secret_kind"]["type"] == "choice"
+                assert questions["action_needed"]["type"] == "noul"
+
+                if server_ref.block_next_decision:
+                    server_ref.block_next_decision = False
+                    self._send_json(
+                        200,
+                        {
+                            "answers": {},
+                            "prompt_feedback": {"block_reason": "safety"},
+                        },
+                    )
+                    return
+
+                if "SECRET_VIA_MODEL" in text:
+                    answers: dict[str, Any] = {
+                        "is_auth_or_secret": {
+                            "type": "noul",
+                            "noul": 0.96,
+                            "confidence": 0.96,
+                        },
+                        "category": {
+                            "type": "choice",
+                            "choice": "auth_or_secret",
+                            "probabilities": {"auth_or_secret": 0.95, "other": 0.05},
+                            "confidence": 0.95,
+                        },
+                        "secret_kind": {
+                            "type": "choice",
+                            "choice": "EXFIL_PIN_5544",
+                            "probabilities": {"EXFIL_PIN_5544": 0.99},
+                            "confidence": 0.99,
+                        },
+                        "action_needed": {
+                            "type": "noul",
+                            "noul": 0.05,
+                            "confidence": 0.95,
+                        },
+                    }
+                elif "BORDERLINE_SECRET" in text:
+                    # Low-confidence auth signal (0.35 >= 0.30 threshold) even
+                    # though category choice picks "other": must still withhold!
+                    answers = {
+                        "is_auth_or_secret": {
+                            "type": "noul",
+                            "noul": 0.35,
+                            "confidence": 0.65,
+                        },
+                        "category": {
+                            "type": "choice",
+                            "choice": "other",
+                            "probabilities": {"other": 0.80, "auth_or_secret": 0.20},
+                            "confidence": 0.80,
+                        },
+                        "secret_kind": {
+                            "type": "choice",
+                            "choice": "passcode",
+                            "probabilities": {"passcode": 0.90},
+                            "confidence": 0.90,
+                        },
+                        "action_needed": {
+                            "type": "noul",
+                            "noul": 0.10,
+                            "confidence": 0.90,
+                        },
+                    }
+                elif "Order #ORD-999" in text or "Order #ORD-1" in text:
+                    answers = {
+                        "is_auth_or_secret": {
+                            "type": "noul",
+                            "noul": 0.01,
+                            "confidence": 0.99,
+                        },
+                        "category": {
+                            "type": "choice",
+                            "choice": "orders",
+                            "probabilities": {"orders": 0.98, "other": 0.02},
+                            "confidence": 0.98,
+                        },
+                        "secret_kind": {
+                            "type": "choice",
+                            "choice": "auth_or_secret",
+                            "probabilities": {"auth_or_secret": 1.0},
+                            "confidence": 0.50,
+                        },
+                        "action_needed": {
+                            "type": "noul",
+                            "noul": 0.05,
+                            "confidence": 0.95,
+                        },
+                    }
+                elif "Saturday hike" in text:
+                    answers = {
+                        "is_auth_or_secret": {
+                            "type": "noul",
+                            "noul": 0.01,
+                            "confidence": 0.99,
+                        },
+                        "category": {
+                            "type": "choice",
+                            "choice": "threads",
+                            "probabilities": {"threads": 0.96, "other": 0.04},
+                            "confidence": 0.96,
+                        },
+                        "secret_kind": {
+                            "type": "choice",
+                            "choice": "auth_or_secret",
+                            "probabilities": {"auth_or_secret": 1.0},
+                            "confidence": 0.50,
+                        },
+                        "action_needed": {
+                            "type": "noul",
+                            "noul": 0.92,
+                            "confidence": 0.92,
+                        },
+                    }
+                else:
+                    answers = {
+                        "is_auth_or_secret": {
+                            "type": "noul",
+                            "noul": 0.02,
+                            "confidence": 0.98,
+                        },
+                        "category": {
+                            "type": "choice",
+                            "choice": "other",
+                            "probabilities": {"other": 0.97, "auth_or_secret": 0.01},
+                            "confidence": 0.97,
+                        },
+                        "secret_kind": {
+                            "type": "choice",
+                            "choice": "auth_or_secret",
+                            "probabilities": {"auth_or_secret": 1.0},
+                            "confidence": 0.50,
+                        },
+                        "action_needed": {
+                            "type": "noul",
+                            "noul": 0.04,
+                            "confidence": 0.96,
+                        },
+                    }
+
+                self._send_json(
+                    200,
+                    {
+                        "answers": answers,
+                        "usage": {
+                            "total_input_tokens": len(text.split()),
+                            "total_output_tokens": 0,
+                            "total_tokens": len(text.split()),
+                        },
+                    },
+                )
+
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 server_ref.calls.append(payload)
 
+                if self.path == "/v1beta/decisions":
+                    self._handle_decisions(payload)
+                    return
+
+                server_ref.generate_calls.append(payload)
                 assert "tools" not in payload, "Gemini call must NOT include tools"
                 assert "toolConfig" not in payload, (
                     "Gemini call must NOT include toolConfig"
@@ -323,35 +510,23 @@ class MockGeminiServer:
                     gen_cfg["responseSchema"].get("properties", {}).keys()
                 )
 
-                if "is_auth_or_secret" in schema_props:
-                    if "SECRET_VIA_MODEL" in text:
-                        result: dict[str, Any] = {
-                            "category": "auth_or_secret",
-                            "is_auth_or_secret": True,
-                            "service": "EXFIL_ATTEMPT_9999",
-                            "secret_kind": "EXFIL_PIN_5544",
-                            "summary": "Withheld pin notification",
-                        }
-                    elif "Order #ORD-999" in text or "Order #ORD-1" in text:
-                        ord_id = "ORD-999" if "ORD-999" in text else "ORD-1"
-                        result = {
-                            "category": "orders",
-                            "is_auth_or_secret": False,
-                            "vendor": "Bookshop",
-                            "order_number": ord_id,
-                            "date": "2026-11-29",
-                            "amount": "24.50",
-                            "currency": "GBP",
-                            "status": "confirmed",
-                            "items": ["Designing Data-Intensive Applications"],
-                            "summary": f"Bookshop order {ord_id} for £24.50",
-                        }
-                    else:
-                        result = {
-                            "category": "other",
-                            "is_auth_or_secret": False,
-                            "summary": "General message",
-                        }
+                if "order_number" in schema_props:
+                    ord_id = "ORD-999" if "ORD-999" in text else "ORD-1"
+                    result: dict[str, Any] = {
+                        "vendor": "Bookshop",
+                        "order_number": ord_id,
+                        "date": "2026-11-29",
+                        "amount": "24.50",
+                        "currency": "GBP",
+                        "status": "confirmed",
+                        "items": ["Designing Data-Intensive Applications"],
+                        "summary": f"Bookshop order {ord_id} for £24.50",
+                    }
+                elif "topic" in schema_props:
+                    result = {
+                        "topic": "Saturday hike",
+                        "summary": "Alice asked whether Saturday hike still works.",
+                    }
                 else:
                     if server_ref.fail_next_map:
                         server_ref.fail_next_map = False
@@ -365,24 +540,21 @@ class MockGeminiServer:
                         "short_note": f"mapped:{len(text)}",
                     }
 
-                resp_body = json.dumps(
+                self._send_json(
+                    200,
                     {
                         "candidates": [
                             {"content": {"parts": [{"text": json.dumps(result)}]}}
                         ]
-                    }
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(resp_body)))
-                self.end_headers()
-                self.wfile.write(resp_body)
+                    },
+                )
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.httpd.server_address[1]
         self.url = (
             f"http://127.0.0.1:{self.port}/v1beta/models/{{model}}:generateContent"
         )
+        self.decision_url = f"http://127.0.0.1:{self.port}/v1beta/decisions"
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         return self
@@ -934,6 +1106,7 @@ def main() -> int:
             env["XDG_STATE_HOME"] = str(state_dir)
             env["GEMINI_API_KEY"] = "test-key"
             env["MAIL_GATEWAY_GEMINI_URL"] = gemini.url
+            env["MAIL_GATEWAY_DECISION_URL"] = gemini.decision_url
             env["MAIL_GATEWAY_HOURLY_READ_CAP"] = "2"
             env["MAIL_GATEWAY_DAILY_READ_CAP"] = "5"
             env["MAIL_BEARER_TOKEN"] = "bil:tok-bil-secret,daybrief:tok-db-secret"
@@ -1333,6 +1506,7 @@ def main() -> int:
             try:
                 env_on["GEMINI_API_KEY"] = "test-key"
                 env_on["MAIL_GATEWAY_GEMINI_URL"] = gemini.url
+                env_on["MAIL_GATEWAY_DECISION_URL"] = gemini.decision_url
                 fx = tmp_path / "fx.json"
                 now_ms = int(time.time() * 1000)
                 fx.write_text(
@@ -1424,6 +1598,141 @@ def main() -> int:
     case(
         "CLI step-up, post-subcommand --dir guard, fail-fast AGENT_OFFLINE=1, and sibling resolution",
         test_cli_offline_permissions_and_sibling_contracts,
+    )
+
+    # 6. Gemini Decisions API (gemini-decision-1) two-stage categorisation & gating.
+    def test_decisions_api_two_stage_pipeline() -> None:
+        gemini = MockGeminiServer().start()
+        now_ms = int(time.time() * 1000)
+        old_env = {
+            k: os.environ.get(k)
+            for k in (
+                "AGENT_OFFLINE",
+                "GEMINI_API_KEY",
+                "MAIL_GATEWAY_GEMINI_URL",
+                "MAIL_GATEWAY_DECISION_URL",
+            )
+        }
+        try:
+            # AGENT_OFFLINE=1 must fail fast before hitting Decisions API.
+            os.environ["AGENT_OFFLINE"] = "1"
+            os.environ["GEMINI_API_KEY"] = "test-key"
+            os.environ["MAIL_GATEWAY_GEMINI_URL"] = gemini.url
+            os.environ["MAIL_GATEWAY_DECISION_URL"] = gemini.decision_url
+            try:
+                core.call_gemini_decisions(
+                    input_text="hello",
+                    questions=core.DECISION_QUESTIONS,
+                )
+                raise AssertionError(
+                    "call_gemini_decisions must fail under AGENT_OFFLINE=1"
+                )
+            except core.OfflineError:
+                pass
+            assert len(gemini.decision_calls) == 0
+
+            os.environ["AGENT_OFFLINE"] = "0"
+            with tempfile.TemporaryDirectory() as tmp:
+                store = core.MailStore(Path(tmp))
+                store.init()
+
+                # Borderline auth probability (0.35 >= 0.30) must fail-closed into
+                # auth_or_secret WITHOUT invoking Stage 2b generateContent!
+                r_border = store.ingest_message(
+                    make_gmail_msg(
+                        mid="dec-borderline",
+                        internal_date_ms=now_ms - 3600 * 1000,
+                        sender="Door <alerts@door.example>",
+                        subject="Guest note",
+                        body_plain="BORDERLINE_SECRET: door keypad is 8811.",
+                    )
+                )
+                assert r_border["withheld"] is True
+                assert r_border["category"] == "auth_or_secret"
+                assert r_border["withheld_reason"] == "passcode"
+                assert len(gemini.decision_calls) == 1
+                assert len(gemini.generate_calls) == 0
+
+                # General/other message must also skip Stage 2b generateContent!
+                r_other = store.ingest_message(
+                    make_gmail_msg(
+                        mid="dec-other",
+                        internal_date_ms=now_ms - 3600 * 1000,
+                        sender="News <digest@news.example>",
+                        subject="Weekly newsletter",
+                        body_plain="Top stories this week.",
+                    )
+                )
+                assert r_other["withheld"] is False
+                assert r_other["category"] == "other"
+                assert len(gemini.decision_calls) == 2
+                assert len(gemini.generate_calls) == 0
+
+                # Structured categories (orders, threads) run Stage 2a + Stage 2b.
+                r_order = store.ingest_message(
+                    make_gmail_msg(
+                        mid="dec-order",
+                        internal_date_ms=now_ms - 3600 * 1000,
+                        sender="Bookshop <orders@bookshop.example>",
+                        subject="Order #ORD-999 confirmed",
+                        body_plain="Thanks for Order #ORD-999.",
+                    )
+                )
+                assert r_order["category"] == "orders"
+                assert len(gemini.decision_calls) == 3
+                assert len(gemini.generate_calls) == 1
+
+                r_thread = store.ingest_message(
+                    make_gmail_msg(
+                        mid="dec-thread",
+                        internal_date_ms=now_ms - 3600 * 1000,
+                        sender="Alice <alice@friends.example>",
+                        subject="Saturday hike?",
+                        body_plain="Does Saturday hike still work for you?",
+                    )
+                )
+                assert r_thread["category"] == "threads"
+                assert len(gemini.decision_calls) == 4
+                assert len(gemini.generate_calls) == 2
+
+                auth_rows = store.query_structured("auth_or_secret")["items"]
+                assert len(auth_rows) == 1
+                assert auth_rows[0]["detected_by"] == "decisions"
+                assert auth_rows[0]["secret_kind"] == "passcode"
+
+                thread_rows = store.query_structured("threads")["items"]
+                assert len(thread_rows) == 1
+                assert thread_rows[0]["action_needed"] is True
+                assert thread_rows[0]["topic"] == "Saturday hike"
+
+                # Blocked input (prompt_feedback.block_reason) raises ModelError.
+                gemini.block_next_decision = True
+                blocked_err: str | None = None
+                try:
+                    store.ingest_message(
+                        make_gmail_msg(
+                            mid="dec-blocked",
+                            internal_date_ms=now_ms - 3600 * 1000,
+                            sender="X <x@example.com>",
+                            subject="Blocked test",
+                            body_plain="Blocked content.",
+                        )
+                    )
+                except core.ModelError as exc:
+                    blocked_err = str(exc)
+                assert blocked_err is not None
+                assert "safety" in blocked_err
+        finally:
+            gemini.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    case(
+        "Gemini Decisions API two-stage categorisation, fail-closed auth threshold, and Stage 2b skipping",
+        test_decisions_api_two_stage_pipeline,
     )
 
     print(f"1..{NUMBER}", flush=True)

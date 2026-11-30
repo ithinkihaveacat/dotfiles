@@ -20,9 +20,11 @@ interface (`mail-gateway-mcp`).
 ## Key Boundaries
 
 - **Read-only:** Never requests or implements send, compose, modify, or delete.
-- **Online-only:** Fails fast when `AGENT_OFFLINE=1` is set; Phase 2 structured
-  classification always uses the isolated zero-tool Gemini model (no heuristic
-  fallback).
+- **Online-only:** Fails fast when `AGENT_OFFLINE=1` is set; Phase 2
+  categorisation and auth gating always use the Gemini Decisions API
+  (`gemini-decision-1`, zero generated output tokens), followed by isolated
+  zero-tool structured extraction (`gemini-flash-lite-latest`) only for non-auth
+  structured categories (no heuristic fallback).
 - **Age floor (`>=30m`):** Enforced on provider `internalDate` (never the
   spoofable `Date:` header) across all CLI and MCP queries.
 - **Sanitisation:** Decodes RFC 2047 headers and strips scripts, styles,
