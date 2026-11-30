@@ -5,7 +5,7 @@
 # ///
 # Tests: skills/mail-gateway/tests/test-mail-gateway
 """Prepared Mail Gateway CLI: Gmail read-only ingestion, sanitisation,
-zero-tool structured classification, bounded queries, and owner step-up.
+zero-tool structured classification, bounded queries, and Gmail deep links.
 
 Runs Phases 1-2 ingestion into a local SQLite store:
   - Phase 1: enforces a >=30-minute age floor on provider internalDate (not
@@ -56,12 +56,12 @@ import tomllib
 
 if TYPE_CHECKING:
     import threading
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
 PROG = "mail-gateway"
 MCP_PROG = "mail-gateway-mcp"
 VERSION = "0.1.0"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 DIR_ENV = "MAIL_GATEWAY_DIR"
 SKILL_DIR_ENV = "MAIL_GATEWAY_SKILL_DIR"
@@ -70,12 +70,10 @@ MIN_AGE_ENV = "MAIL_GATEWAY_MIN_AGE_SECONDS"
 MAX_LOOKBACK_ENV = "MAIL_GATEWAY_MAX_LOOKBACK_DAYS"
 HOURLY_CAP_ENV = "MAIL_GATEWAY_HOURLY_READ_CAP"
 DAILY_CAP_ENV = "MAIL_GATEWAY_DAILY_READ_CAP"
-VAULT_RETENTION_ENV = "MAIL_GATEWAY_VAULT_RETENTION_DAYS"
 MODEL_ENV = "MAIL_GATEWAY_MODEL"
 GEMINI_URL_ENV = "MAIL_GATEWAY_GEMINI_URL"
 DECISION_MODEL_ENV = "MAIL_GATEWAY_DECISION_MODEL"
 DECISION_URL_ENV = "MAIL_GATEWAY_DECISION_URL"
-STEP_UP_PREFIX_ENV = "MAIL_GATEWAY_STEP_UP_CMD"
 
 DEFAULT_MIN_AGE_SECONDS = 30 * 60  # 30 minutes
 DEFAULT_MAX_LOOKBACK_DAYS = 90
@@ -83,7 +81,6 @@ DEFAULT_HOURLY_READ_CAP = 50
 DEFAULT_DAILY_READ_CAP = 200
 DEFAULT_MAX_PAGE_SIZE = 50
 DEFAULT_MAX_MAP_BATCH = 10
-DEFAULT_VAULT_RETENTION_DAYS = 7
 BUDGET_RETENTION_DAYS = 7
 DEFAULT_MODEL = "gemini-flash-lite-latest"
 DEFAULT_GEMINI_URL = (
@@ -92,7 +89,6 @@ DEFAULT_GEMINI_URL = (
 DEFAULT_DECISION_MODEL = "gemini-decision-1"
 DEFAULT_DECISION_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 AUTH_PROBABILITY_THRESHOLD = 0.30
-DEFAULT_STEP_UP_PREFIX = "ssh -t app1 sudo mail-gateway step-up"
 
 GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
@@ -164,12 +160,14 @@ class AccessDeniedError(GatewayError):
         *,
         message_id: str,
         reason: str,
-        step_up_command: str,
+        gmail_url: str,
+        rfc822_message_id: str = "",
     ):
         super().__init__(message)
         self.message_id = message_id
         self.reason = reason
-        self.step_up_command = step_up_command
+        self.gmail_url = gmail_url
+        self.rfc822_message_id = rfc822_message_id
 
 
 class NotFoundError(GatewayError):
@@ -256,9 +254,16 @@ def db_path(data_dir: Path) -> Path:
     return data_dir / "prepared.db"
 
 
-def step_up_command(message_id: str) -> str:
-    prefix = os.environ.get(STEP_UP_PREFIX_ENV, DEFAULT_STEP_UP_PREFIX).strip()
-    return f"{prefix} {message_id}"
+def gmail_url(message_id: str, *, account_email: str = "") -> str:
+    """Return a Gmail web deep link for a message_id."""
+    mid = urllib.parse.quote(message_id.strip(), safe="")
+    acct = account_email.strip()
+    if acct:
+        return (
+            "https://mail.google.com/mail/?authuser="
+            f"{urllib.parse.quote(acct, safe='')}#all/{mid}"
+        )
+    return f"https://mail.google.com/mail/u/0/#all/{mid}"
 
 
 def sender_service(from_email: str) -> str:
@@ -311,10 +316,12 @@ MAX_CONFIG_TAGS = 32
 
 @dataclass(slots=True, frozen=True)
 class ClassifierConfig:
-    """Optional local classifier configuration loaded from TOML."""
+    """Optional local classifier and sync configuration loaded from TOML."""
 
     tags: tuple[tuple[str, str], ...] = ()
     bulk_labels: frozenset[str] = frozenset()
+    account_email: str = ""
+    gmail_query: str = ""
 
 
 def load_classifier_config(data_dir: Path | None = None) -> ClassifierConfig:
@@ -342,6 +349,16 @@ def load_classifier_config(data_dir: Path | None = None) -> ClassifierConfig:
         raise UsageError("config 'bulk_labels' must be a list of strings")
     bulk_labels = frozenset(x.strip().lower() for x in raw_bulk if x.strip())
 
+    raw_account = raw.get("account_email", "")
+    if not isinstance(raw_account, str):
+        raise UsageError("config 'account_email' must be a string")
+    account_email = raw_account.strip()
+
+    raw_query = raw.get("gmail_query", "")
+    if not isinstance(raw_query, str):
+        raise UsageError("config 'gmail_query' must be a string")
+    gmail_query = raw_query.strip()
+
     raw_tags = raw.get("tags", {})
     if not isinstance(raw_tags, dict):
         raise UsageError("config '[tags]' must be a table of tag = description")
@@ -358,7 +375,12 @@ def load_classifier_config(data_dir: Path | None = None) -> ClassifierConfig:
             raise UsageError(f"tag {name!r} description must be a non-empty string")
         tags.append((name, desc.strip()[:400]))
 
-    return ClassifierConfig(tags=tuple(sorted(tags)), bulk_labels=bulk_labels)
+    return ClassifierConfig(
+        tags=tuple(sorted(tags)),
+        bulk_labels=bulk_labels,
+        account_email=account_email,
+        gmail_query=gmail_query,
+    )
 
 
 # --- Phase 1: HTML, CSS, Unicode, URL, and Auth Sanitisation -----------------
@@ -669,6 +691,12 @@ def is_auth_url(url: str, *, _depth: int = 0) -> bool:
     if parsed.username or parsed.password:
         return True
     path = urllib.parse.unquote(parsed.path or "")
+    path_low = path.lower()
+    if "unsubscribe" in path_low and not re.search(
+        r"reset|password|magic|login|signin|sign[-_]in|otp|passcode|verify|2fa|mfa",
+        path_low,
+    ):
+        return False
     if AUTH_URL_PATH_RE.search(path):
         return True
     if parsed.query:
@@ -932,7 +960,12 @@ def detect_auth_or_secret(
         if pat.search(body_text):
             return True, kind
     if redacted_urls > 0 and re.search(
-        r"\b(?:verify|sign\s*in|log\s*in|reset|confirm|password|magic|one[- ]?time|code|pin|account|login)\b",
+        r"\b(?:sign[- ]?in\s+(?:now|here|to|with)|log[- ]?in\s+(?:now|here|to|with)|"
+        r"reset\s+(?:your\s+)?password|password\s+reset|"
+        r"verify\s+(?:your\s+)?(?:email|account|identity|login)|"
+        r"confirm\s+(?:your\s+)?(?:email|account|login|sign[- ]?in)|"
+        r"magic\s+(?:link|login)|one[- ]?time\s+(?:link|login|sign[- ]?in)|"
+        r"complete\s+(?:your\s+)?(?:sign[- ]?in|log[- ]?in|verification))\b",
         f"{subject}\n{body_text[:1000]}",
         re.IGNORECASE,
     ):
@@ -1146,6 +1179,9 @@ def parse_raw_gmail_message(
     to_raw = headers.get("to", str(raw.get("to") or ""))
     cc_raw = headers.get("cc", str(raw.get("cc") or ""))
     header_date = headers.get("date", str(raw.get("date") or ""))
+    rfc822_message_id = _scrub_surrogates(
+        headers.get("message-id", str(raw.get("rfc822_message_id") or ""))
+    ).strip()[:512]
     has_list_unsub = bool(
         headers.get("list-unsubscribe") or raw.get("list_unsubscribe")
     )
@@ -1182,6 +1218,7 @@ def parse_raw_gmail_message(
     return {
         "message_id": message_id,
         "thread_id": thread_id,
+        "rfc822_message_id": rfc822_message_id,
         "internal_date_ms": internal_date_ms,
         "header_date": header_date,
         "from_name": from_name,
@@ -1413,6 +1450,112 @@ def validate_map_schema(schema: Any, *, depth: int = 0) -> dict[str, Any]:
     return out
 
 
+USAGE_KEYS: tuple[str, ...] = (
+    "decisions_calls",
+    "decisions_input_tokens",
+    "decisions_output_tokens",
+    "extract_calls",
+    "extract_input_tokens",
+    "extract_output_tokens",
+    "map_calls",
+    "map_input_tokens",
+    "map_output_tokens",
+)
+
+
+def new_usage() -> dict[str, int]:
+    """Return a fresh zeroed Gemini token/call usage counter dict."""
+    return dict.fromkeys(USAGE_KEYS, 0)
+
+
+def _record_usage_delta(
+    sink: dict[str, int] | None,
+    *,
+    prefix: str,
+    input_tokens: int,
+    output_tokens: int,
+) -> None:
+    if sink is None:
+        return
+    calls_key = f"{prefix}_calls"
+    in_key = f"{prefix}_input_tokens"
+    out_key = f"{prefix}_output_tokens"
+    sink[calls_key] = sink.get(calls_key, 0) + 1
+    sink[in_key] = sink.get(in_key, 0) + max(0, input_tokens)
+    sink[out_key] = sink.get(out_key, 0) + max(0, output_tokens)
+
+
+def _int_field(mapping: Any, key: str) -> int:
+    if not isinstance(mapping, dict):
+        return 0
+    val = mapping.get(key)
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
+def format_usage_summary(
+    raw: dict[str, int], *, include_map: bool = True
+) -> dict[str, int]:
+    """Build a compact usage dict with total_input_tokens / total_output_tokens."""
+    keys = (
+        USAGE_KEYS
+        if include_map
+        else tuple(k for k in USAGE_KEYS if not k.startswith("map_"))
+    )
+    out = {k: max(0, int(raw.get(k, 0))) for k in keys}
+    out["total_input_tokens"] = (
+        out.get("decisions_input_tokens", 0)
+        + out.get("extract_input_tokens", 0)
+        + out.get("map_input_tokens", 0)
+    )
+    out["total_output_tokens"] = (
+        out.get("decisions_output_tokens", 0)
+        + out.get("extract_output_tokens", 0)
+        + out.get("map_output_tokens", 0)
+    )
+    return out
+
+
+def write_benchmarker_telemetry(
+    usage: dict[str, int], *, status: str = "success"
+) -> None:
+    """Optionally write benchmarker-compatible JSON to $AGENT_TELEMETRY_JSON."""
+    target = (
+        os.environ.get("AGENT_TELEMETRY_JSON", "").strip()
+        or os.environ.get("CAXTON_TELEMETRY_FILE", "").strip()
+    )
+    if not target:
+        return
+    summary = format_usage_summary(usage, include_map=True)
+    steps = summary["decisions_calls"] + summary["extract_calls"] + summary["map_calls"]
+    tools: dict[str, dict[str, int]] = {}
+    for stage, key in (
+        ("gemini_decisions", "decisions_calls"),
+        ("gemini_extract", "extract_calls"),
+        ("gemini_map", "map_calls"),
+    ):
+        cnt = summary[key]
+        if cnt > 0:
+            tools[stage] = {"attempts": cnt, "successes": cnt, "failures": 0}
+    payload = {
+        "status": status,
+        "prompt_tokens": summary["total_input_tokens"],
+        "candidate_tokens": summary["total_output_tokens"],
+        "steps": steps,
+        "modified_files": [],
+        "tools": tools,
+        "usage": summary,
+    }
+    try:
+        Path(target).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def call_gemini_zero_tool(
     *,
     system_prompt: str,
@@ -1422,6 +1565,8 @@ def call_gemini_zero_tool(
     api_key: str | None = None,
     base_url: str | None = None,
     timeout: int = 30,
+    usage_sink: dict[str, int] | None = None,
+    usage_prefix: str = "extract",
 ) -> dict[str, Any]:
     """Call Gemini generateContent with zero tools and strict JSON schema."""
     require_online("Gemini API call")
@@ -1463,6 +1608,18 @@ def call_gemini_zero_tool(
     except json.JSONDecodeError as e:
         raise ModelError(f"model returned non-JSON response: {e}") from None
 
+    usage_meta = raw_resp.get("usageMetadata") if isinstance(raw_resp, dict) else None
+    in_tokens = _int_field(usage_meta, "promptTokenCount")
+    out_tokens = _int_field(usage_meta, "candidatesTokenCount") + _int_field(
+        usage_meta, "thoughtsTokenCount"
+    )
+    _record_usage_delta(
+        usage_sink,
+        prefix=usage_prefix,
+        input_tokens=in_tokens,
+        output_tokens=out_tokens,
+    )
+
     try:
         candidates = raw_resp["candidates"]
         text = candidates[0]["content"]["parts"][0]["text"]
@@ -1482,6 +1639,7 @@ def call_gemini_decisions(
     api_key: str | None = None,
     url: str | None = None,
     timeout: int = 30,
+    usage_sink: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Call Gemini Decisions API (v1beta/decisions) with zero output tokens."""
     require_online("Gemini Decisions API call")
@@ -1519,6 +1677,17 @@ def call_gemini_decisions(
 
     if not isinstance(raw_resp, dict):
         raise ModelError("decisions API response must be a JSON object")
+    raw_usage = raw_resp.get("usage")
+    in_tokens = _int_field(raw_usage, "total_input_tokens") or _int_field(
+        raw_usage, "total_tokens"
+    )
+    out_tokens = _int_field(raw_usage, "total_output_tokens")
+    _record_usage_delta(
+        usage_sink,
+        prefix="decisions",
+        input_tokens=in_tokens,
+        output_tokens=out_tokens,
+    )
     feedback = raw_resp.get("prompt_feedback")
     if isinstance(feedback, dict) and feedback.get("block_reason"):
         raise ModelError(f"decisions API blocked input: {feedback.get('block_reason')}")
@@ -1638,7 +1807,11 @@ class GmailReadOnlyClient:
         }
 
     def list_message_ids(
-        self, *, lookback_days: int, max_messages: int = 500
+        self,
+        *,
+        lookback_days: int,
+        max_messages: int = 500,
+        extra_query: str = "",
     ) -> list[str]:
         if lookback_days < 1:
             raise UsageError("lookback_days must be >= 1")
@@ -1646,7 +1819,9 @@ class GmailReadOnlyClient:
             raise UsageError("max_messages must be >= 1")
         ids: list[str] = []
         page_token: str | None = None
-        query = f"newer_than:{lookback_days}d"
+        query = f"newer_than:{lookback_days}d -in:sent -in:drafts -in:spam -in:trash"
+        if extra_query.strip():
+            query = f"{query} {extra_query.strip()}"
         while len(ids) < max_messages:
             params: dict[str, Any] = {
                 "q": query,
@@ -1682,6 +1857,7 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS messages (
     message_id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL,
+    rfc822_message_id TEXT NOT NULL DEFAULT '',
     internal_date_ms INTEGER NOT NULL,
     header_date TEXT NOT NULL DEFAULT '',
     from_name TEXT NOT NULL DEFAULT '',
@@ -1709,15 +1885,6 @@ CREATE INDEX IF NOT EXISTS idx_messages_internal_date ON messages(internal_date_
 CREATE INDEX IF NOT EXISTS idx_messages_category ON messages(category, internal_date_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(from_email, internal_date_ms DESC);
 
--- Owner-only vault for step-up viewing (<30m or withheld items within retention).
--- NEVER queried by HTTP/MCP endpoints.
-CREATE TABLE IF NOT EXISTS vault_messages (
-    message_id TEXT PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
-    raw_subject TEXT NOT NULL DEFAULT '',
-    raw_text TEXT NOT NULL DEFAULT '',
-    stored_at INTEGER NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS budget_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     caller TEXT NOT NULL,
@@ -1738,6 +1905,18 @@ CREATE TABLE IF NOT EXISTS map_cache (
 """
 
 
+NULLISH_EXTRACTED_VALUES = frozenset({"null", "none", "n/a", "na", "unknown"})
+
+
+def _clean_extracted_str(val: Any) -> str:
+    if val is None or isinstance(val, bool):
+        return ""
+    s = str(val).strip()
+    if s.lower() in NULLISH_EXTRACTED_VALUES:
+        return ""
+    return s
+
+
 def _build_structured_payload(
     parsed: dict[str, Any],
     category: str,
@@ -1756,48 +1935,48 @@ def _build_structured_payload(
     if category == Category.ORDERS:
         items = cls.get("items") if isinstance(cls.get("items"), list) else []
         return {
-            "vendor": str(cls.get("vendor") or ""),
-            "order_number": str(cls.get("order_number") or ""),
-            "order_date": str(cls.get("date") or ""),
-            "amount": str(cls.get("amount") or ""),
-            "currency": str(cls.get("currency") or ""),
-            "status": str(cls.get("status") or ""),
-            "items": [str(x) for x in items],
-            "summary": str(cls.get("summary") or ""),
+            "vendor": _clean_extracted_str(cls.get("vendor")),
+            "order_number": _clean_extracted_str(cls.get("order_number")),
+            "order_date": _clean_extracted_str(cls.get("date")),
+            "amount": _clean_extracted_str(cls.get("amount")),
+            "currency": _clean_extracted_str(cls.get("currency")),
+            "status": _clean_extracted_str(cls.get("status")),
+            "items": [c for x in items if (c := _clean_extracted_str(x))],
+            "summary": _clean_extracted_str(cls.get("summary")),
         }
     if category == Category.INVOICES:
         return {
-            "vendor": str(cls.get("vendor") or ""),
-            "invoice_number": str(cls.get("invoice_number") or ""),
-            "due_date": str(cls.get("due_date") or cls.get("date") or ""),
-            "amount": str(cls.get("amount") or ""),
-            "currency": str(cls.get("currency") or ""),
-            "status": str(cls.get("status") or ""),
-            "summary": str(cls.get("summary") or ""),
+            "vendor": _clean_extracted_str(cls.get("vendor")),
+            "invoice_number": _clean_extracted_str(cls.get("invoice_number")),
+            "due_date": _clean_extracted_str(cls.get("due_date") or cls.get("date")),
+            "amount": _clean_extracted_str(cls.get("amount")),
+            "currency": _clean_extracted_str(cls.get("currency")),
+            "status": _clean_extracted_str(cls.get("status")),
+            "summary": _clean_extracted_str(cls.get("summary")),
         }
     if category == Category.SHIPPING:
         return {
-            "vendor": str(cls.get("vendor") or ""),
-            "carrier": str(cls.get("carrier") or ""),
-            "tracking_number": str(cls.get("tracking_number") or ""),
-            "status": str(cls.get("status") or ""),
-            "expected_delivery": str(cls.get("expected_delivery") or ""),
-            "summary": str(cls.get("summary") or ""),
+            "vendor": _clean_extracted_str(cls.get("vendor")),
+            "carrier": _clean_extracted_str(cls.get("carrier")),
+            "tracking_number": _clean_extracted_str(cls.get("tracking_number")),
+            "status": _clean_extracted_str(cls.get("status")),
+            "expected_delivery": _clean_extracted_str(cls.get("expected_delivery")),
+            "summary": _clean_extracted_str(cls.get("summary")),
         }
     if category == Category.TRAVEL:
         return {
-            "provider": str(cls.get("provider") or ""),
-            "booking_ref": str(cls.get("booking_ref") or ""),
-            "travel_type": str(cls.get("travel_type") or ""),
-            "start_date": str(cls.get("start_date") or ""),
-            "end_date": str(cls.get("end_date") or ""),
-            "origin": str(cls.get("origin") or ""),
-            "destination": str(cls.get("destination") or ""),
-            "summary": str(cls.get("summary") or ""),
+            "provider": _clean_extracted_str(cls.get("provider")),
+            "booking_ref": _clean_extracted_str(cls.get("booking_ref")),
+            "travel_type": _clean_extracted_str(cls.get("travel_type")),
+            "start_date": _clean_extracted_str(cls.get("start_date")),
+            "end_date": _clean_extracted_str(cls.get("end_date")),
+            "origin": _clean_extracted_str(cls.get("origin")),
+            "destination": _clean_extracted_str(cls.get("destination")),
+            "summary": _clean_extracted_str(cls.get("summary")),
         }
     if category == Category.THREADS:
         participants = [parsed["from_email"]] + [r["email"] for r in parsed["to_list"]]
-        raw_topic = str(cls.get("topic") or "").strip()
+        raw_topic = _clean_extracted_str(cls.get("topic"))
         if raw_topic:
             t_uni, _ = strip_invisible_unicode(raw_topic)
             topic, _ = redact_auth_urls(t_uni)
@@ -1807,7 +1986,7 @@ def _build_structured_payload(
             "participants": sorted({p for p in participants if p}),
             "topic": topic,
             "action_needed": bool(cls.get("action_needed")),
-            "summary": str(cls.get("summary") or ""),
+            "summary": _clean_extracted_str(cls.get("summary")),
         }
     return {}
 
@@ -1820,7 +1999,6 @@ class GatewayPolicy:
     daily_read_cap: int = DEFAULT_DAILY_READ_CAP
     max_page_size: int = DEFAULT_MAX_PAGE_SIZE
     max_map_batch: int = DEFAULT_MAX_MAP_BATCH
-    vault_retention_days: int = DEFAULT_VAULT_RETENTION_DAYS
 
     @classmethod
     def from_env(cls) -> GatewayPolicy:
@@ -1837,9 +2015,6 @@ class GatewayPolicy:
             ),
             hourly_read_cap=hourly,
             daily_read_cap=daily,
-            vault_retention_days=env_int(
-                VAULT_RETENTION_ENV, DEFAULT_VAULT_RETENTION_DAYS, minimum=1
-            ),
         )
 
 
@@ -1885,6 +2060,9 @@ class MailStore:
         finally:
             conn.close()
 
+    def gmail_url(self, message_id: str) -> str:
+        return gmail_url(message_id, account_email=self.config.account_email)
+
     def init(self) -> None:
         with self._db() as conn:
             conn.executescript(SCHEMA_SQL)
@@ -1892,6 +2070,10 @@ class MailStore:
                 r["name"]
                 for r in conn.execute("PRAGMA table_info(messages)").fetchall()
             }
+            if "rfc822_message_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN rfc822_message_id TEXT NOT NULL DEFAULT ''"
+                )
             if "structured_json" not in cols:
                 conn.execute(
                     "ALTER TABLE messages ADD COLUMN structured_json TEXT NOT NULL DEFAULT '{}'"
@@ -1904,6 +2086,7 @@ class MailStore:
                 conn.execute(
                     "ALTER TABLE messages ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            conn.execute("DROP TABLE IF EXISTS vault_messages")
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -2070,6 +2253,7 @@ class MailStore:
         *,
         label_map: dict[str, str] | None = None,
         classifier: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
+        usage: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         """Ingest one raw Gmail message through Phase 1 sanitisation and
         Phase 2 isolated zero-tool classification."""
@@ -2106,6 +2290,7 @@ class MailStore:
                     {**parsed, "subject": san.subject},
                     san.normalized_text[:MAX_CLASSIFIER_CHARS],
                     config=self.config,
+                    usage=usage,
                 )
             detected_by = str(classification.get("detected_by") or "model")
             category = str(classification.get("category") or Category.OTHER)
@@ -2141,22 +2326,22 @@ class MailStore:
             parsed, category, classification, detected_by, san.subject
         )
         structured_json = json.dumps(structured, ensure_ascii=False)
-        vault_cutoff = now - self.policy.vault_retention_days * 86_400 * 1000
 
         with self._db(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO messages (
-                    message_id, thread_id, internal_date_ms, header_date,
+                    message_id, thread_id, rfc822_message_id, internal_date_ms, header_date,
                     from_name, from_email, to_json, cc_json, labels_json,
                     subject, list_unsubscribe, is_bulk, category,
                     action_needed, tags_json,
                     withheld, withheld_reason, normalized_text, structured_json,
                     redacted_urls_count, hidden_content_stripped,
                     classified_at, ingested_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(message_id) DO UPDATE SET
                     thread_id = excluded.thread_id,
+                    rfc822_message_id = excluded.rfc822_message_id,
                     internal_date_ms = excluded.internal_date_ms,
                     header_date = excluded.header_date,
                     from_name = excluded.from_name,
@@ -2182,6 +2367,7 @@ class MailStore:
                 (
                     parsed["message_id"],
                     parsed["thread_id"],
+                    parsed.get("rfc822_message_id", ""),
                     parsed["internal_date_ms"],
                     parsed["header_date"],
                     parsed["from_name"],
@@ -2212,26 +2398,6 @@ class MailStore:
                 (parsed["message_id"],),
             )
 
-            # Store unredacted copy in owner-only vault_messages only while within
-            # vault_retention_days, preserving original stored_at across re-syncs so
-            # periodic 90-day syncs neither reset stored_at nor re-insert pruned rows.
-            if parsed["internal_date_ms"] >= vault_cutoff:
-                conn.execute(
-                    """
-                    INSERT INTO vault_messages (message_id, raw_subject, raw_text, stored_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(message_id) DO UPDATE SET
-                        raw_subject = excluded.raw_subject,
-                        raw_text = excluded.raw_text
-                    """,
-                    (parsed["message_id"], parsed["subject"], san.raw_text, now),
-                )
-            else:
-                conn.execute(
-                    "DELETE FROM vault_messages WHERE message_id = ?",
-                    (parsed["message_id"],),
-                )
-
         return {
             "message_id": parsed["message_id"],
             "category": category,
@@ -2241,20 +2407,55 @@ class MailStore:
             "hidden_content_stripped": san.hidden_content_stripped,
         }
 
-    def prune_vault(self) -> int:
-        cutoff = self._now_ms() - self.policy.vault_retention_days * 86_400 * 1000
+    def existing_message_ids(self, message_ids: Iterable[str]) -> set[str]:
+        """Return the subset of message_ids already stored in messages."""
+        ids = [mid for mid in message_ids if mid]
+        if not ids:
+            return set()
+        found: set[str] = set()
         with self._db() as conn:
-            cur = conn.execute(
-                "DELETE FROM vault_messages WHERE stored_at < ? OR message_id IN ("
-                "SELECT message_id FROM messages WHERE internal_date_ms < ?"
-                ")",
-                (cutoff, cutoff),
-            )
-            return cur.rowcount
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT message_id FROM messages WHERE message_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                found.update(str(r["message_id"]) for r in rows)
+        return found
 
-    def record_sync_meta(self, synced_count: int) -> None:
+    def _increment_usage_conn(
+        self, conn: sqlite3.Connection, usage: dict[str, int]
+    ) -> None:
+        for key in USAGE_KEYS:
+            delta = max(0, int(usage.get(key, 0)))
+            if delta <= 0:
+                continue
+            meta_key = f"usage_{key}"
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (meta_key,)
+            ).fetchone()
+            prev = int(row["value"]) if row is not None else 0
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                (meta_key, str(prev + delta)),
+            )
+
+    def record_usage(self, usage: dict[str, int]) -> None:
+        if not any(int(usage.get(k, 0)) > 0 for k in USAGE_KEYS):
+            return
+        with self._db(immediate=True) as conn:
+            self._increment_usage_conn(conn, usage)
+
+    def record_sync_meta(
+        self,
+        synced_count: int,
+        *,
+        skipped_count: int = 0,
+        usage: dict[str, int] | None = None,
+    ) -> None:
         now = self._now_ms()
-        with self._db() as conn:
+        with self._db(immediate=True) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_sync_ms', ?)",
                 (str(now),),
@@ -2263,6 +2464,18 @@ class MailStore:
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_sync_count', ?)",
                 (str(synced_count),),
             )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_sync_skipped', ?)",
+                (str(skipped_count),),
+            )
+            if usage is not None:
+                summary = format_usage_summary(usage, include_map=False)
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) "
+                    "VALUES ('last_sync_usage_json', ?)",
+                    (json.dumps(summary),),
+                )
+                self._increment_usage_conn(conn, usage)
 
     # --- Read-Level-3 Queries (Enforcing Age Floor, Withholding, Budgets) ----
 
@@ -2296,6 +2509,19 @@ class MailStore:
                 else None
             )
 
+        cumulative_usage = format_usage_summary(
+            {k: int(meta.get(f"usage_{k}", 0)) for k in USAGE_KEYS},
+            include_map=True,
+        )
+        last_sync_usage: dict[str, Any] | None = None
+        if raw_last_usage := meta.get("last_sync_usage_json"):
+            try:
+                parsed_last = json.loads(raw_last_usage)
+                if isinstance(parsed_last, dict):
+                    last_sync_usage = parsed_last
+            except json.JSONDecodeError:
+                last_sync_usage = None
+
         res: dict[str, Any] = {
             "version": VERSION,
             "schema_version": int(meta.get("schema_version", SCHEMA_VERSION)),
@@ -2305,6 +2531,7 @@ class MailStore:
             "last_sync_count": int(meta["last_sync_count"])
             if "last_sync_count" in meta
             else 0,
+            "last_sync_skipped": int(meta.get("last_sync_skipped", 0)),
             "counts": {
                 "total": int(agg["total"]),
                 "eligible_readable": int(agg["eligible"]),
@@ -2312,6 +2539,7 @@ class MailStore:
                 "held_age_floor": int(agg["recent_cnt"]),
                 "tables": counts,
             },
+            "usage": cumulative_usage,
             "policy": {
                 "min_age_seconds": self.policy.min_age_seconds,
                 "max_lookback_days": self.policy.max_lookback_days,
@@ -2321,6 +2549,8 @@ class MailStore:
                 "max_map_batch": self.policy.max_map_batch,
             },
         }
+        if last_sync_usage is not None:
+            res["last_sync_usage"] = last_sync_usage
         if budget is not None:
             res["budget"] = budget
         return res
@@ -2382,8 +2612,8 @@ class MailStore:
                 params.append(q_like)
 
         sql = (
-            "SELECT rowid AS id, message_id, thread_id, internal_date_ms, "
-            "from_email AS sender_email, structured_json "
+            "SELECT rowid AS id, message_id, thread_id, rfc822_message_id, "
+            "internal_date_ms, from_email AS sender_email, structured_json "
             f"FROM messages WHERE {' AND '.join(where)} "
             "ORDER BY internal_date_ms DESC LIMIT ?"
         )
@@ -2402,10 +2632,13 @@ class MailStore:
             base: dict[str, Any] = {
                 "id": int(r["id"]),
                 "message_id": r["message_id"],
+                "gmail_url": self.gmail_url(r["message_id"]),
                 "internal_date_ms": ts,
                 "internal_date": iso_utc(ts),
                 "sender_email": r["sender_email"],
             }
+            if r["rfc822_message_id"]:
+                base["rfc822_message_id"] = r["rfc822_message_id"]
             if table == Category.AUTH_OR_SECRET:
                 base.update(
                     {
@@ -2417,7 +2650,6 @@ class MailStore:
                         ),
                         "detected_by": str(payload.get("detected_by") or "phase1"),
                         "withheld": True,
-                        "step_up_command": step_up_command(r["message_id"]),
                     }
                 )
             elif table == Category.ORDERS:
@@ -2508,8 +2740,8 @@ class MailStore:
 
         When include_recent_stubs=True, messages younger than the age floor are
         returned ONLY as redacted metadata stubs (message_id, sender, timestamp,
-        withheld=True, step_up_command) with zero subject or category oracle, so
-        an agent can locate a fresh verification email's ID for human step-up.
+        withheld=True, gmail_url) with zero subject or category oracle, so
+        an agent can link the owner directly to a fresh verification email.
         """
         if category and category not in VALID_CATEGORIES:
             raise UsageError(f"unknown category {category!r}")
@@ -2563,7 +2795,8 @@ class MailStore:
             params.extend([cutoff_ms, f"%{_escape_like(q.strip().lower())}%"])
 
         sql = (
-            "SELECT message_id, thread_id, internal_date_ms, from_name, from_email, "
+            "SELECT message_id, thread_id, rfc822_message_id, internal_date_ms, "
+            "from_name, from_email, "
             "labels_json, subject, is_bulk, category, action_needed, tags_json, "
             "withheld, withheld_reason "
             f"FROM messages WHERE {' AND '.join(where)} "
@@ -2585,6 +2818,7 @@ class MailStore:
             item: dict[str, Any] = {
                 "message_id": r["message_id"],
                 "thread_id": r["thread_id"],
+                "gmail_url": self.gmail_url(r["message_id"]),
                 "internal_date_ms": int(r["internal_date_ms"]),
                 "internal_date": iso_utc(int(r["internal_date_ms"])),
                 "from_name": r["from_name"],
@@ -2597,10 +2831,11 @@ class MailStore:
                 "withheld": is_withheld,
                 "body_withheld": True,
             }
+            if not is_recent and r["rfc822_message_id"]:
+                item["rfc822_message_id"] = r["rfc822_message_id"]
             if is_withheld:
                 item["subject"] = None
                 item["withheld_reason"] = reason
-                item["step_up_command"] = step_up_command(r["message_id"])
             else:
                 item["subject"] = r["subject"]
             items.append(item)
@@ -2618,7 +2853,8 @@ class MailStore:
 
         with self._db(immediate=True) as conn:
             row = conn.execute(
-                "SELECT message_id, thread_id, internal_date_ms, from_name, from_email, "
+                "SELECT message_id, thread_id, rfc822_message_id, internal_date_ms, "
+                "from_name, from_email, "
                 "to_json, cc_json, labels_json, subject, is_bulk, category, "
                 "action_needed, tags_json, withheld, "
                 "withheld_reason, normalized_text, redacted_urls_count, hidden_content_stripped "
@@ -2628,34 +2864,39 @@ class MailStore:
             if row is None:
                 raise NotFoundError(f"message {mid} not found")
             ts = int(row["internal_date_ms"])
+            url = self.gmail_url(mid)
+            rfc_id = str(row["rfc822_message_id"] or "")
             if ts > cutoff_ms:
                 raise AccessDeniedError(
                     "message is younger than the 30-minute age floor",
                     message_id=mid,
                     reason="age_floor",
-                    step_up_command=step_up_command(mid),
+                    gmail_url=url,
                 )
             if ts < floor_ms:
                 raise AccessDeniedError(
                     f"message is older than the {self.policy.max_lookback_days}-day lookback cap",
                     message_id=mid,
                     reason="lookback_cap",
-                    step_up_command=step_up_command(mid),
+                    gmail_url=url,
+                    rfc822_message_id=rfc_id,
                 )
             if row["withheld"]:
                 raise AccessDeniedError(
                     "message is withheld as auth_or_secret",
                     message_id=mid,
                     reason=normalize_secret_kind(row["withheld_reason"]),
-                    step_up_command=step_up_command(mid),
+                    gmail_url=url,
+                    rfc822_message_id=rfc_id,
                 )
             budget = self._check_or_charge_budget(
                 conn, caller, "read_message", 1, now=now, record=True
             )
 
-        return {
+        res: dict[str, Any] = {
             "message_id": row["message_id"],
             "thread_id": row["thread_id"],
+            "gmail_url": url,
             "internal_date_ms": ts,
             "internal_date": iso_utc(ts),
             "from_name": row["from_name"],
@@ -2674,6 +2915,9 @@ class MailStore:
             "hidden_content_stripped": int(row["hidden_content_stripped"]),
             "budget": budget,
         }
+        if rfc_id:
+            res["rfc822_message_id"] = rfc_id
+        return res
 
     def map_messages(
         self,
@@ -2766,7 +3010,7 @@ class MailStore:
                             {
                                 "message_id": mid,
                                 "reason": "age_floor",
-                                "step_up_command": step_up_command(mid),
+                                "gmail_url": self.gmail_url(mid),
                             }
                         )
                     elif int(r["internal_date_ms"]) < floor_ms:
@@ -2774,7 +3018,7 @@ class MailStore:
                             {
                                 "message_id": mid,
                                 "reason": "lookback_cap",
-                                "step_up_command": step_up_command(mid),
+                                "gmail_url": self.gmail_url(mid),
                             }
                         )
                     elif r["withheld"]:
@@ -2782,7 +3026,7 @@ class MailStore:
                             {
                                 "message_id": mid,
                                 "reason": normalize_secret_kind(r["withheld_reason"]),
-                                "step_up_command": step_up_command(mid),
+                                "gmail_url": self.gmail_url(mid),
                             }
                         )
                     else:
@@ -2841,6 +3085,7 @@ class MailStore:
 
         # Phase B: run zero-tool model calls outside SQLite so no DB lock is held.
         computed: list[tuple[sqlite3.Row, dict[str, Any], bool]] = []
+        map_usage = new_usage()
         for r in rows:
             mid = r["message_id"]
             if mid in cached_map:
@@ -2869,6 +3114,8 @@ class MailStore:
                     user_text=user_payload,
                     response_schema=validated_schema,
                     model=chosen_model,
+                    usage_sink=map_usage,
+                    usage_prefix="map",
                 )
             computed.append((r, data, False))
 
@@ -2901,7 +3148,7 @@ class MailStore:
                         {
                             "message_id": mid,
                             "reason": normalize_secret_kind(live["withheld_reason"]),
-                            "step_up_command": step_up_command(mid),
+                            "gmail_url": self.gmail_url(mid),
                         }
                     )
                 elif int(live["internal_date_ms"]) > commit_cutoff:
@@ -2909,7 +3156,7 @@ class MailStore:
                         {
                             "message_id": mid,
                             "reason": "age_floor",
-                            "step_up_command": step_up_command(mid),
+                            "gmail_url": self.gmail_url(mid),
                         }
                     )
                 elif int(live["internal_date_ms"]) < commit_floor:
@@ -2917,7 +3164,7 @@ class MailStore:
                         {
                             "message_id": mid,
                             "reason": "lookback_cap",
-                            "step_up_command": step_up_command(mid),
+                            "gmail_url": self.gmail_url(mid),
                         }
                     )
                 else:
@@ -2945,6 +3192,7 @@ class MailStore:
                 results.append(
                     {
                         "message_id": mid,
+                        "gmail_url": self.gmail_url(mid),
                         "internal_date": iso_utc(int(r["internal_date_ms"])),
                         "from_email": r["from_email"],
                         "cached": from_cache,
@@ -2958,66 +3206,14 @@ class MailStore:
                     "VALUES (?, ?, ?, ?)",
                     cache_writes,
                 )
+            self._increment_usage_conn(conn, map_usage)
 
+        write_benchmarker_telemetry(map_usage)
         return {
             "count": len(results),
             "results": results,
             "skipped": skipped,
             "budget": budget,
-        }
-
-    # --- Owner Step-Up (CLI-only, never exposed over HTTP/MCP) ---------------
-
-    def step_up_list(self, *, limit: int = 20) -> list[dict[str, Any]]:
-        cutoff = self._age_cutoff_ms()
-        with self._db() as conn:
-            rows = conn.execute(
-                "SELECT m.message_id, m.internal_date_ms, m.from_email, m.from_name, "
-                "m.withheld, m.withheld_reason, v.raw_subject "
-                "FROM messages m LEFT JOIN vault_messages v ON m.message_id = v.message_id "
-                "WHERE m.withheld = 1 OR m.internal_date_ms > ? "
-                "ORDER BY m.internal_date_ms DESC LIMIT ?",
-                (cutoff, limit),
-            ).fetchall()
-        now = self._now_ms()
-        return [
-            {
-                "message_id": r["message_id"],
-                "internal_date": iso_utc(int(r["internal_date_ms"])),
-                "age_seconds": max(0, int((now - int(r["internal_date_ms"])) / 1000)),
-                "from_email": r["from_email"],
-                "from_name": r["from_name"],
-                "reason": "age_floor"
-                if int(r["internal_date_ms"]) > cutoff
-                else normalize_secret_kind(r["withheld_reason"]),
-                "vault_expired": r["raw_subject"] is None,
-                "raw_subject": r["raw_subject"] or "",
-            }
-            for r in rows
-        ]
-
-    def step_up_read(self, message_id: str) -> dict[str, Any]:
-        with self._db() as conn:
-            row = conn.execute(
-                "SELECT m.message_id, m.thread_id, m.internal_date_ms, m.from_name, "
-                "m.from_email, m.withheld, m.withheld_reason, v.raw_subject, v.raw_text "
-                "FROM messages m LEFT JOIN vault_messages v ON m.message_id = v.message_id "
-                "WHERE m.message_id = ?",
-                (message_id.strip(),),
-            ).fetchone()
-        if row is None:
-            raise NotFoundError(f"message {message_id} not found")
-        return {
-            "message_id": row["message_id"],
-            "thread_id": row["thread_id"],
-            "internal_date": iso_utc(int(row["internal_date_ms"])),
-            "from_name": row["from_name"],
-            "from_email": row["from_email"],
-            "withheld": bool(row["withheld"]),
-            "withheld_reason": row["withheld_reason"],
-            "vault_expired": row["raw_subject"] is None,
-            "raw_subject": row["raw_subject"] or "",
-            "raw_text": row["raw_text"] or "",
         }
 
 
@@ -3060,6 +3256,7 @@ def _model_classifier(
     text: str,
     *,
     config: ClassifierConfig | None = None,
+    usage: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Two-stage Phase 2 classifier:
     - Stage 2a: Gemini Decisions API (gemini-decision-1, zero output tokens)
@@ -3097,6 +3294,7 @@ def _model_classifier(
     answers = call_gemini_decisions(
         input_text=user_payload,
         questions=questions,
+        usage_sink=usage,
     )
     is_auth_prob = _parse_noul_prob(answers, "is_auth_or_secret")
     raw_category, cat_probs = _parse_choice(answers, "category")
@@ -3143,6 +3341,8 @@ def _model_classifier(
         system_prompt=EXTRACTOR_SYSTEM_PROMPT,
         user_text=f"Category: {category}\n\n{user_payload}",
         response_schema=EXTRACTION_SCHEMAS[category],
+        usage_sink=usage,
+        usage_prefix="extract",
     )
     return {
         **extracted,
@@ -3159,6 +3359,7 @@ def sync_from_fixture(
     fixture_path: Path,
     *,
     classifier: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
+    reclassify: bool = False,
 ) -> dict[str, Any]:
     """Ingest synthetic Gmail JSON fixture(s) using the Phase 2 Gemini classifier."""
     require_online("sync --fixture")
@@ -3175,16 +3376,33 @@ def sync_from_fixture(
         data = json.loads(fixture_path.read_text(encoding="utf-8"))
         raw_items = data if isinstance(data, list) else [data]
 
+    existing: set[str] = set()
+    if not reclassify:
+        existing = store.existing_message_ids(
+            str(item.get("id") or "") for item in raw_items if isinstance(item, dict)
+        )
+
     ingested = 0
+    skipped = 0
     withheld = 0
+    usage = new_usage()
     for item in raw_items:
-        res = store.ingest_message(item, classifier=classifier)
+        mid = str(item.get("id") or "") if isinstance(item, dict) else ""
+        if not reclassify and mid and mid in existing:
+            skipped += 1
+            continue
+        res = store.ingest_message(item, classifier=classifier, usage=usage)
         ingested += 1
         if res["withheld"]:
             withheld += 1
-    pruned = store.prune_vault()
-    store.record_sync_meta(ingested)
-    return {"ingested": ingested, "withheld": withheld, "vault_pruned": pruned}
+    store.record_sync_meta(ingested, skipped_count=skipped, usage=usage)
+    write_benchmarker_telemetry(usage)
+    return {
+        "ingested": ingested,
+        "skipped": skipped,
+        "withheld": withheld,
+        "usage": format_usage_summary(usage, include_map=False),
+    }
 
 
 def sync_from_gmail(
@@ -3192,6 +3410,7 @@ def sync_from_gmail(
     *,
     lookback_days: int | None = None,
     max_messages: int = 500,
+    reclassify: bool = False,
     stop_event: threading.Event | None = None,
     write_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
@@ -3207,32 +3426,51 @@ def sync_from_gmail(
     days = min(
         lookback_days or store.policy.max_lookback_days, store.policy.max_lookback_days
     )
-    ids = client.list_message_ids(lookback_days=days, max_messages=max_messages)
+    ids = client.list_message_ids(
+        lookback_days=days,
+        max_messages=max_messages,
+        extra_query=store.config.gmail_query,
+    )
+
+    existing: set[str] = set()
+    if not reclassify and ids:
+        existing = store.existing_message_ids(ids)
 
     ingested = 0
+    skipped = 0
     withheld = 0
+    usage = new_usage()
+    stopped = False
     try:
         for mid in ids:
             if stop_event is not None and stop_event.is_set():
+                stopped = True
                 break
+            if not reclassify and mid in existing:
+                skipped += 1
+                continue
             raw = client.get_message(mid)
             if stop_event is not None and stop_event.is_set():
+                stopped = True
                 break
             cm = write_lock if write_lock is not None else contextlib.nullcontext()
             with cm:
-                res = store.ingest_message(raw, label_map=labels)
+                res = store.ingest_message(raw, label_map=labels, usage=usage)
             ingested += 1
             if res["withheld"]:
                 withheld += 1
     finally:
-        if ingested > 0:
-            cm = write_lock if write_lock is not None else contextlib.nullcontext()
-            with cm:
-                pruned = store.prune_vault()
-                store.record_sync_meta(ingested)
-        else:
-            pruned = store.prune_vault()
-    return {"ingested": ingested, "withheld": withheld, "vault_pruned": pruned}
+        cm = write_lock if write_lock is not None else contextlib.nullcontext()
+        with cm:
+            if ingested > 0 or not stopped:
+                store.record_sync_meta(ingested, skipped_count=skipped, usage=usage)
+    write_benchmarker_telemetry(usage)
+    return {
+        "ingested": ingested,
+        "skipped": skipped,
+        "withheld": withheld,
+        "usage": format_usage_summary(usage, include_map=False),
+    }
 
 
 # --- CLI ---------------------------------------------------------------------
@@ -3269,7 +3507,7 @@ Examples:
   {PROG} query orders --limit 10
   {PROG} list --exclude-bulk --include-recent-stubs
   {PROG} read msg-12345
-  {PROG} step-up --list
+  {PROG} list --action-needed --exclude-bulk
   {PROG} mcp --host 127.0.0.1 --port 8794
 """
 
@@ -3301,7 +3539,7 @@ class _Parser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     # Keep root options empty (except -h/--help) so the first non-help token is
     # always the subcommand, preventing pre-subcommand flags from bypassing
-    # 'permissions/unsafe' prefix rules ('mail-gateway step-up', 'sync', 'mcp').
+    # 'permissions/unsafe' prefix rules ('mail-gateway sync', 'mail-gateway mcp').
     common = _Parser(add_help=False)
     common.add_argument(
         "--dir",
@@ -3338,6 +3576,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sync.add_argument("--lookback-days", type=int, default=None)
     p_sync.add_argument("--max-messages", type=int, default=500)
+    p_sync.add_argument(
+        "--reclassify",
+        action="store_true",
+        help="Re-fetch and re-classify messages already stored in SQLite",
+    )
 
     p_status = sub.add_parser(
         "status",
@@ -3395,16 +3638,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_map.add_argument("--until", default=None)
     p_map.add_argument("--limit", type=int, default=5)
 
-    p_step = sub.add_parser(
-        "step-up",
-        parents=[common],
-        help="Owner-only view of withheld or <30m messages (for ssh -t app1 ...)",
-    )
-    p_step.add_argument("message_id", nargs="?", default=None)
-    p_step.add_argument("--list", action="store_true", dest="list_items")
-    p_step.add_argument("--limit", type=int, default=20)
-    p_step.add_argument("--json", action="store_true", dest="as_json")
-
     sub.add_parser(
         "mcp",
         help="Run the Streamable HTTP / stdio MCP gateway server",
@@ -3436,12 +3669,13 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"status": "ok", "db": str(store.path)}, indent=2))
         elif args.command == "sync":
             if args.fixture is not None:
-                out = sync_from_fixture(store, args.fixture)
+                out = sync_from_fixture(store, args.fixture, reclassify=args.reclassify)
             else:
                 out = sync_from_gmail(
                     store,
                     lookback_days=args.lookback_days,
                     max_messages=args.max_messages,
+                    reclassify=args.reclassify,
                 )
             print(json.dumps(out, indent=2))
         elif args.command == "status":
@@ -3497,46 +3731,17 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
             )
             print(json.dumps(out, indent=2))
-        elif args.command == "step-up":
-            store.init()
-            if args.list_items or not args.message_id:
-                items = store.step_up_list(limit=args.limit)
-                if args.as_json:
-                    print(json.dumps(items, indent=2))
-                else:
-                    if not items:
-                        print("No withheld or <30m messages.")
-                    for item in items:
-                        print(
-                            f"{item['message_id']}  {item['internal_date']}  "
-                            f"[{item['reason']}]  {item['from_email']}  {item['raw_subject']}"
-                        )
-            else:
-                item = store.step_up_read(args.message_id)
-                if args.as_json:
-                    print(json.dumps(item, indent=2))
-                else:
-                    print(f"Message-ID: {item['message_id']}")
-                    print(f"Date:       {item['internal_date']}")
-                    print(f"From:       {item['from_name']} <{item['from_email']}>")
-                    print(f"Subject:    {item['raw_subject']}")
-                    if item["withheld"]:
-                        print(f"Withheld:   {item['withheld_reason']}")
-                    if item["vault_expired"]:
-                        print("Vault:      expired (raw content pruned)")
-                    print("-" * 60)
-                    print(item["raw_text"])
     except AccessDeniedError as e:
+        err_payload: dict[str, Any] = {
+            "error": str(e),
+            "message_id": e.message_id,
+            "reason": e.reason,
+            "gmail_url": e.gmail_url,
+        }
+        if e.rfc822_message_id:
+            err_payload["rfc822_message_id"] = e.rfc822_message_id
         print(
-            json.dumps(
-                {
-                    "error": str(e),
-                    "message_id": e.message_id,
-                    "reason": e.reason,
-                    "step_up_command": e.step_up_command,
-                },
-                indent=2,
-            ),
+            json.dumps(err_payload, indent=2),
             file=sys.stderr,
         )
         return 3

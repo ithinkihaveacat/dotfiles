@@ -5,8 +5,9 @@ description: >-
   read-only history into a prepared SQLite store with a >=30-minute internalDate
   age floor, hidden HTML/CSS/Unicode and magic-login URL stripping, isolated
   zero-tool Gemini classification (orders, invoices, shipping, travel, threads,
-  auth_or_secret) stored in messages.structured_json, rate-limited Read Level 3
-  Streamable HTTP and stdio MCP tools, and an owner-only step-up CLI verb.
+  auth_or_secret) stored in messages.structured_json, Gmail deep links
+  (gmail_url) and rfc822_message_id references, and rate-limited Read Level 3
+  Streamable HTTP and stdio MCP tools.
 compatibility: Requires Python 3.11+ (via uv) and online access (GEMINI_API_KEY).
 ---
 
@@ -31,21 +32,26 @@ interface (`mail-gateway-mcp`).
   comments, CSS-hidden elements, invisible Unicode (including Tag block
   `U+E0000–U+E007F` and variation selectors), and magic-login, password-reset,
   redirect-wrapped, or token-bearing URLs across both subjects and bodies.
-- **Withholding:** `auth_or_secret` messages (detected deterministically and by
-  the isolated zero-tool classifier) have their body and subject withheld; only
-  `message_id`, sender metadata, a closed `secret_kind` label, and an owner
-  step-up command are exposed.
+- **Withholding & deep links:** `auth_or_secret` messages (detected
+  deterministically and by the isolated zero-tool classifier) have their body
+  and subject withheld and are never stored raw in SQLite; only `message_id`,
+  sender metadata, a closed `secret_kind` label, `gmail_url` (respecting
+  optional `account_email` in `config.toml`), and `rfc822_message_id` (when
+  present) are exposed so the owner can open them directly in their mail client.
 - **JSON category metadata & optional tags:** Per-category structured fields
   (`orders`, `invoices`, `shipping`, `travel`, `threads`, `auth_or_secret`) live
   in `messages.structured_json` and are queried via SQLite JSON operators.
   `action_needed` is persisted on all non-auth messages. Existing Gmail labels
   are passed as an optional hint (maintaining Gmail filters is not required). An
   optional host-local TOML config (`MAIL_GATEWAY_CONFIG` or
-  `<data_dir>/config.toml`) can declare extra `bulk_labels` and custom `[tags]`
-  (`tag = "description"`), which are evaluated as additional `noul` questions in
-  the same Decisions API forward pass and filterable via `list --tag`.
+  `<data_dir>/config.toml`) can declare `account_email`, `gmail_query`, extra
+  `bulk_labels`, and custom `[tags]` (`tag = "description"`), which are
+  evaluated as additional `noul` questions in the same Decisions API forward
+  pass and filterable via `list --tag`.
+- **Incremental sync & token telemetry:** `mail-gateway sync` skips messages
+  already stored in SQLite by default (pass `--reclassify` to re-run
+  classification after changing `[tags]` or `bulk_labels`), excludes sent,
+  drafts, spam, and trash, reports Gemini call/token usage in `sync` output and
+  cumulative `status.usage`, and writes `$AGENT_TELEMETRY_JSON` when set.
 - **Hard budgets:** Hourly and daily message-read caps and lookback caps are
   persisted in SQLite per caller.
-- **Owner step-up:** `mail-gateway step-up [--list | <message_id>]` reads the
-  owner-only `vault_messages` table directly on the host (retained up to 7 days
-  and never exposed over HTTP or MCP).
