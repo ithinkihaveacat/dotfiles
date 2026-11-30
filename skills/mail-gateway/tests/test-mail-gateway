@@ -825,11 +825,15 @@ def main() -> int:
             )
             assert model_sec_row["secret_kind"] == "auth_or_secret"
             assert model_sec_row["service"] == "vaultbank.example"
+            assert (
+                model_sec_row["gmail_url"]
+                == "https://mail.google.com/mail/u/0/#all/msg-model-secret"
+            )
 
-            # Owner step-up reads raw <30m OTP.
-            raw_otp = store.step_up_read("msg-fresh-spoof")
-            assert "847291" in raw_otp["raw_subject"]
-            assert raw_otp["vault_expired"] is False
+            # Raw OTP bodies are never persisted in SQLite.
+            with sqlite3.connect(store.path) as conn:
+                raw_dump = json.dumps(conn.execute("SELECT * FROM messages").fetchall())
+            assert "847291" not in raw_dump
 
     case(
         "age floor, constrained withheld metadata, LIKE escaping, and <30m category oracle defense",
@@ -843,12 +847,11 @@ def main() -> int:
             policy = core.GatewayPolicy(
                 hourly_read_cap=2,
                 daily_read_cap=5,
-                vault_retention_days=7,
             )
             store = core.MailStore(Path(tmp), policy=policy, clock=lambda: clock_sec)
             store.init()
 
-            # Verify SQLite schema has only the 5 core tables (no separate category tables).
+            # Verify SQLite schema has only the 4 core tables (no separate category or vault tables).
             with sqlite3.connect(store.path) as conn:
                 tables = {
                     r[0]
@@ -859,7 +862,6 @@ def main() -> int:
             assert tables == {
                 "meta",
                 "messages",
-                "vault_messages",
                 "budget_events",
                 "map_cache",
             }, tables
@@ -1054,32 +1056,58 @@ def main() -> int:
             )
             assert recovered["count"] == 2
 
-            # Vault 7-day retention: periodic re-syncs across days 0..9 must NOT keep
-            # >7d secrets in vault_messages or re-insert them after pruning!
-            day0_ms = int(clock_sec * 1000)
-            sec_msg = make_gmail_msg(
-                mid="v-secret",
-                internal_date_ms=day0_ms,
-                sender="Auth <noreply@auth.example>",
-                subject="Your login code is 314159",
-                body_plain="Your login code is 314159",
+            # Verify gmail_url with account_email, rfc822_message_id, unsubscribe-auth
+            # exemption, and nullish string normalisation in structured_json.
+            assert not core.is_auth_url(
+                "https://github.com/notifications/unsubscribe-auth/ABC123XYZ999"
             )
-            store.ingest_message(sec_msg, classifier=stub_classifier)
-            assert "314159" in store.step_up_read("v-secret")["raw_text"]
-            clock_sec += 5 * 86400
-            store.ingest_message(sec_msg, classifier=stub_classifier)
-            store.prune_vault()
-            assert store.step_up_read("v-secret")["vault_expired"] is False
-            clock_sec += 3 * 86400  # day 8 > 7d retention
-            store.prune_vault()
-            assert store.step_up_read("v-secret")["vault_expired"] is True
-            assert store.step_up_read("v-secret")["raw_text"] == ""
-            clock_sec += 1 * 86400  # day 9 re-sync must NOT re-insert into vault!
-            store.ingest_message(sec_msg, classifier=stub_classifier)
-            assert store.step_up_read("v-secret")["vault_expired"] is True
+            assert core.is_auth_url(
+                "https://example.com/auth/magic-login?token=secret12345"
+            )
+            cleaned = core._build_structured_payload(
+                {"from_email": "billing@example.com", "to_list": []},
+                str(core.Category.INVOICES),
+                {
+                    "vendor": "Acme",
+                    "invoice_number": "null",
+                    "due_date": "N/A",
+                    "amount": "12.00",
+                    "currency": "GBP",
+                    "status": "None",
+                    "summary": "Bill",
+                },
+                "decisions",
+                "Bill",
+            )
+            assert cleaned["invoice_number"] == ""
+            assert cleaned["due_date"] == ""
+            assert cleaned["status"] == ""
+
+            acct_cfg = core.ClassifierConfig(account_email="me@example.com")
+            acct_store = core.MailStore(
+                Path(tmp), policy=policy, config=acct_cfg, clock=lambda: clock_sec
+            )
+            raw_rfc = make_gmail_msg(
+                mid="rfc-1",
+                internal_date_ms=old_ms,
+                sender="Shop <orders@store.example>",
+                subject="Order confirmation #ORD-55",
+                body_plain="Order #ORD-55 confirmed.",
+            )
+            raw_rfc["payload"]["headers"].append(
+                {"name": "Message-ID", "value": "<ord-55@store.example>"}
+            )
+            acct_store.ingest_message(raw_rfc, classifier=stub_classifier)
+            listed = acct_store.list_messages(sender="orders@store.example")
+            rfc_row = next(r for r in listed["items"] if r["message_id"] == "rfc-1")
+            assert (
+                rfc_row["gmail_url"]
+                == "https://mail.google.com/mail/?authuser=me%40example.com#all/rfc-1"
+            )
+            assert rfc_row["rfc822_message_id"] == "<ord-55@store.example>"
 
     case(
-        "single structured_json schema, map race/error safety, exact retry_after, and 7d vault expiry",
+        "single structured_json schema, map race/error safety, exact retry_after, deep links, and Phase 1/2 guards",
         test_structured_json_and_state_machines,
     )
 
@@ -1326,7 +1354,7 @@ def main() -> int:
                 assert ord_data["count"] == 1
                 assert ord_data["items"][0]["order_number"] == "ORD-999"
 
-                # Withheld & <30m reads return isError=True WITH step_up_command & reason intact!
+                # Withheld & <30m reads return isError=True WITH gmail_url & reason intact!
                 for blocked_id, expected_reason in (
                     ("m-model-secret", "auth_or_secret"),
                     ("m-fresh", "age_floor"),
@@ -1341,7 +1369,7 @@ def main() -> int:
                     assert err_resp["result"]["isError"] is True
                     err_json = json.loads(err_resp["result"]["content"][0]["text"])
                     assert err_json["reason"] == expected_reason, err_json
-                    assert blocked_id in err_json["step_up_command"]
+                    assert err_json["gmail_url"].endswith(f"#all/{blocked_id}")
                     assert "5544" not in json.dumps(err_json)
                     assert "998877" not in json.dumps(err_json)
 
@@ -1485,7 +1513,7 @@ def main() -> int:
                 ["list", "--dir", str(data_dir)],
                 ["query", "orders", "--dir", str(data_dir)],
                 ["read", "m1", "--dir", str(data_dir)],
-                ["step-up", "--list", "--dir", str(data_dir)],
+                ["sync", "--dir", str(data_dir)],
                 ["mcp", "--dir", str(data_dir)],
             ):
                 p = subprocess.run(
@@ -1508,11 +1536,11 @@ def main() -> int:
             assert p_mcp_off.returncode == 1
             assert "AGENT_OFFLINE=1" in p_mcp_off.stderr
 
-            # Pre-subcommand --dir ("mail-gateway --dir ... step-up") MUST be rejected so
-            # prefix rules in permissions/unsafe ("mail-gateway step-up") cannot be bypassed!
+            # Pre-subcommand --dir ("mail-gateway --dir ... sync") MUST be rejected so
+            # prefix rules in permissions/unsafe ("mail-gateway sync") cannot be bypassed!
             env_on = dict(os.environ, AGENT_OFFLINE="0")
             p_bypass = subprocess.run(
-                [CLI_PY, str(CLI), "--dir", str(data_dir), "step-up", "--list"],
+                [CLI_PY, str(CLI), "--dir", str(data_dir), "sync"],
                 env=env_on,
                 capture_output=True,
                 text=True,
@@ -1520,12 +1548,14 @@ def main() -> int:
             )
             assert p_bypass.returncode == 1
 
-            # Online CLI sync + step-up works with post-subcommand --dir.
+            # Online CLI sync + withheld read (gmail_url) + AGENT_TELEMETRY_JSON works.
             gemini = MockGeminiServer().start()
             try:
+                telem_path = tmp_path / "telemetry.json"
                 env_on["GEMINI_API_KEY"] = "test-key"
                 env_on["MAIL_GATEWAY_GEMINI_URL"] = gemini.url
                 env_on["MAIL_GATEWAY_DECISION_URL"] = gemini.decision_url
+                env_on["AGENT_TELEMETRY_JSON"] = str(telem_path)
                 fx = tmp_path / "fx.json"
                 now_ms = int(time.time() * 1000)
                 fx.write_text(
@@ -1563,14 +1593,25 @@ def main() -> int:
                     check=True,
                     capture_output=True,
                 )
-                p_su = subprocess.run(
-                    [CLI_PY, str(CLI), "step-up", "su-1", "--dir", str(data_dir)],
+                telem = json.loads(telem_path.read_text(encoding="utf-8"))
+                assert telem["status"] == "success"
+                assert telem["prompt_tokens"] > 0
+                assert telem["candidate_tokens"] > 0
+                assert (
+                    telem["steps"] == 2
+                )  # 1 decisions + 1 extract (su-1 stopped in Phase 1)
+
+                p_denied = subprocess.run(
+                    [CLI_PY, str(CLI), "read", "su-1", "--dir", str(data_dir)],
                     env=env_on,
-                    check=True,
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
-                assert "Your security code is 774411." in p_su.stdout
+                assert p_denied.returncode == 3
+                denied_json = json.loads(p_denied.stderr)
+                assert denied_json["reason"] == "age_floor"
+                assert denied_json["gmail_url"].endswith("#all/su-1")
             finally:
                 gemini.close()
 
@@ -1615,7 +1656,7 @@ def main() -> int:
                 assert "Usage: mail-gateway-mcp" in p_ovr.stdout
 
     case(
-        "CLI step-up, post-subcommand --dir guard, fail-fast AGENT_OFFLINE=1, and sibling resolution",
+        "CLI deep-link denial, benchmarker telemetry, post-subcommand --dir guard, AGENT_OFFLINE=1, and sibling resolution",
         test_cli_offline_permissions_and_sibling_contracts,
     )
 
