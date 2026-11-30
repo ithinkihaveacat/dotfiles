@@ -1,7 +1,9 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11,<3.15"
-# dependencies = []
+# dependencies = [
+#     "pypdf==7.1.1",
+# ]
 # ///
 """Offline TAP test suite for mail-gateway and mail-gateway-mcp.
 
@@ -2017,6 +2019,216 @@ def main() -> int:
     case(
         "Incremental sync skips existing messages, --reclassify forces re-run, and token telemetry accumulates",
         test_incremental_sync_and_token_telemetry,
+    )
+
+    def _build_minimal_pdf(text: str) -> bytes:
+        """Build a valid single-page PDF 1.4 containing literal ASCII text."""
+        escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        stream = f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET".encode("ascii")
+        objs = [
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+            (
+                b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n"
+            ),
+            b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+            b"5 0 obj << /Length "
+            + str(len(stream)).encode("ascii")
+            + b" >> stream\n"
+            + stream
+            + b"\nendstream endobj\n",
+        ]
+        out = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for obj in objs:
+            offsets.append(len(out))
+            out.extend(obj)
+        xref_pos = len(out)
+        out.extend(f"xref\n0 {len(objs) + 1}\n".encode("ascii"))
+        out.extend(b"0000000000 65535 f \n")
+        for off in offsets[1:]:
+            out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        out.extend(
+            f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+        )
+        return bytes(out)
+
+    def test_structured_attachments_pdf_and_fail_closed() -> None:
+        gemini = MockGeminiServer().start()
+        old_env = {
+            k: os.environ.get(k)
+            for k in (
+                "GEMINI_API_KEY",
+                "MAIL_GATEWAY_GEMINI_URL",
+                "MAIL_GATEWAY_DECISION_URL",
+                "AGENT_OFFLINE",
+            )
+        }
+        try:
+            os.environ["GEMINI_API_KEY"] = "test-key"
+            os.environ["MAIL_GATEWAY_GEMINI_URL"] = gemini.url
+            os.environ["MAIL_GATEWAY_DECISION_URL"] = gemini.decision_url
+            os.environ.pop("AGENT_OFFLINE", None)
+
+            with tempfile.TemporaryDirectory() as td:
+                store = core.MailStore(Path(td))
+                store.init()
+                now_ms = int(time.time() * 1000)
+
+                pdf_bytes = _build_minimal_pdf("Order #ORD-999 Total 24.50 GBP")
+                fetched_calls: list[tuple[str, str]] = []
+
+                def fake_fetcher(mid: str, att_id: str) -> bytes:
+                    fetched_calls.append((mid, att_id))
+                    if att_id == "att-pdf-1":
+                        return pdf_bytes
+                    if att_id == "att-secret":
+                        return _build_minimal_pdf("Your verification code is 991122")
+                    return b"BEGIN:VCALENDAR\nSUMMARY:Club Event\nEND:VCALENDAR"
+
+                # 1. Non-bulk order email with PDF attachment fetched via attachment_fetcher.
+                msg_pdf = make_gmail_msg(
+                    mid="att-msg-1",
+                    internal_date_ms=now_ms - 3 * 3600 * 1000,
+                    sender="Orders <orders@bookshop.example>",
+                    subject="Order #ORD-999 confirmed",
+                    body_plain="Please see the attached receipt.",
+                )
+                msg_pdf["payload"]["parts"] = [
+                    {
+                        "mimeType": "text/plain",
+                        "body": {
+                            "data": base64.urlsafe_b64encode(
+                                b"Please see the attached receipt."
+                            ).decode("ascii")
+                        },
+                    },
+                    {
+                        "filename": "receipt.pdf",
+                        "mimeType": "application/pdf",
+                        "headers": [
+                            {
+                                "name": "Content-Disposition",
+                                "value": 'attachment; filename="receipt.pdf"',
+                            }
+                        ],
+                        "body": {"attachmentId": "att-pdf-1", "size": len(pdf_bytes)},
+                    },
+                ]
+                res1 = store.ingest_message(msg_pdf, attachment_fetcher=fake_fetcher)
+                assert res1["category"] == "orders"
+                assert not res1["withheld"]
+                assert ("att-msg-1", "att-pdf-1") in fetched_calls
+
+                # Stage 2a received Attachments: header; Stage 2b received rendered PDF text.
+                assert (
+                    "Attachments: receipt.pdf (application/pdf,"
+                    in gemini.decision_calls[-1]["input"]
+                )
+                assert (
+                    "--- Attachment: receipt.pdf ---"
+                    in gemini.generate_calls[-1]["contents"][0]["parts"][0]["text"]
+                )
+                assert (
+                    "ORD-999"
+                    in gemini.generate_calls[-1]["contents"][0]["parts"][0]["text"]
+                )
+
+                # Storage keeps normalized_text clean and attachments_json structured.
+                listed = store.list_messages(sender="orders@bookshop.example")
+                assert len(listed["items"]) == 1
+                list_att = listed["items"][0]["attachments"][0]
+                assert list_att["filename"] == "receipt.pdf"
+                assert list_att["extracted"] is True
+                assert "text" not in list_att
+
+                read_res = store.read_message("att-msg-1", caller="cli")
+                assert "--- Attachment:" not in read_res["normalized_text"]
+                assert read_res["attachments"][0]["extracted"] is True
+                assert "24.50 GBP" in read_res["attachments"][0]["text"]
+
+                # map_messages receives rendered body + attachment text.
+                seen_map_text: list[str] = []
+                store.map_messages(
+                    caller="cli",
+                    task="Check PDF total",
+                    schema={
+                        "type": "object",
+                        "properties": {"ok": {"type": "boolean"}},
+                        "required": ["ok"],
+                    },
+                    message_ids=["att-msg-1"],
+                    runner=lambda m, _t, _s: (
+                        seen_map_text.append(m["normalized_text"]) or {"ok": True}
+                    ),
+                )
+                assert len(seen_map_text) == 1
+                assert "--- Attachment: receipt.pdf ---" in seen_map_text[0]
+                assert "24.50 GBP" in seen_map_text[0]
+
+                # 2. Bulk promo email with PDF must NOT fetch attachment bytes.
+                fetched_before = len(fetched_calls)
+                msg_bulk = make_gmail_msg(
+                    mid="att-bulk-1",
+                    internal_date_ms=now_ms - 3 * 3600 * 1000,
+                    sender="Promo <deals@shop.example>",
+                    subject="Winter catalog",
+                    body_plain="Big sale!",
+                    labels=["CATEGORY_PROMOTIONS"],
+                )
+                msg_bulk["attachments"] = [
+                    {
+                        "filename": "catalog.pdf",
+                        "mime_type": "application/pdf",
+                        "size_bytes": 50000,
+                        "attachment_id": "att-promo-1",
+                    }
+                ]
+                store.ingest_message(msg_bulk, attachment_fetcher=fake_fetcher)
+                assert len(fetched_calls) == fetched_before
+                bulk_read = store.read_message("att-bulk-1", caller="cli")
+                assert bulk_read["attachments"][0]["filename"] == "catalog.pdf"
+                assert bulk_read["attachments"][0]["extracted"] is False
+                assert bulk_read["attachments"][0]["text"] == ""
+
+                # 3. Attachment containing an OTP fails closed into withheld auth_or_secret!
+                msg_sec = make_gmail_msg(
+                    mid="att-sec-1",
+                    internal_date_ms=now_ms - 3 * 3600 * 1000,
+                    sender="Notices <info@bank.example>",
+                    subject="Document ready",
+                    body_plain="See attached PDF.",
+                )
+                msg_sec["attachments"] = [
+                    {
+                        "filename": "notice.pdf",
+                        "mime_type": "application/pdf",
+                        "size_bytes": 1000,
+                        "attachment_id": "att-secret",
+                    }
+                ]
+                res_sec = store.ingest_message(msg_sec, attachment_fetcher=fake_fetcher)
+                assert res_sec["withheld"] is True
+                assert res_sec["category"] == "auth_or_secret"
+                with sqlite3.connect(store.path) as conn:
+                    row = conn.execute(
+                        "SELECT normalized_text, attachments_json FROM messages WHERE message_id = 'att-sec-1'"
+                    ).fetchone()
+                assert row[0] is None
+                assert row[1] == "[]"
+        finally:
+            gemini.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    case(
+        "Structured attachments extract PDF text, stay separate in SQLite, skip bulk, and fail closed on secrets",
+        test_structured_attachments_pdf_and_fail_closed,
     )
 
     print(f"1..{NUMBER}", flush=True)
