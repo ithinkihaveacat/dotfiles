@@ -1,7 +1,9 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = [
+#   "pypdf==7.1.1",
+# ]
 # ///
 # Tests: skills/mail-gateway/tests/test-mail-gateway
 """Prepared Mail Gateway CLI: Gmail read-only ingestion, sanitisation,
@@ -35,6 +37,7 @@ import email.policy
 import email.utils
 import hashlib
 import html
+import io
 import json
 import math
 import os
@@ -61,7 +64,7 @@ if TYPE_CHECKING:
 PROG = "mail-gateway"
 MCP_PROG = "mail-gateway-mcp"
 VERSION = "0.1.0"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 DIR_ENV = "MAIL_GATEWAY_DIR"
 SKILL_DIR_ENV = "MAIL_GATEWAY_SKILL_DIR"
@@ -96,6 +99,13 @@ GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 MAX_NORMALIZED_CHARS = 32_000
 MAX_CLASSIFIER_CHARS = 12_000
 MAX_MAP_CHARS = 12_000
+MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024
+MAX_ATTACHMENTS_PER_MESSAGE = 3
+MAX_ATTACHMENT_TEXT_CHARS = 8_000
+EXTRACTABLE_ATTACHMENT_MIMES = frozenset(
+    {"application/pdf", "text/calendar", "text/plain", "text/csv"}
+)
+EXTRACTABLE_ATTACHMENT_EXTS = frozenset({".pdf", ".ics", ".txt", ".csv"})
 
 
 class Category(StrEnum):
@@ -1091,24 +1101,74 @@ def _is_attachment_part(part: dict[str, Any]) -> bool:
     return False
 
 
-def _decode_b64url(data: str, charset: str = "utf-8") -> str:
+def _decode_b64url_bytes(data: str) -> bytes:
     padded = data + "=" * ((4 - len(data) % 4) % 4)
-    raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+    return base64.urlsafe_b64decode(padded.encode("ascii"))
+
+
+def _decode_b64url(data: str, charset: str = "utf-8") -> str:
+    raw_bytes = _decode_b64url_bytes(data)
     try:
         return raw_bytes.decode(charset, errors="replace")
     except LookupError:
         return raw_bytes.decode("utf-8", errors="replace")
 
 
-def _extract_parts(payload: dict[str, Any]) -> tuple[list[str], list[str]]:
+def _is_inline_cid_image(part: dict[str, Any]) -> bool:
+    mime = (part.get("mimeType") or "").lower().strip()
+    if not mime.startswith("image/"):
+        return False
+    has_cid = False
+    is_attachment_disp = False
+    is_inline_disp = False
+    for hdr in part.get("headers") or ():
+        name = str(hdr.get("name") or "").lower()
+        val = str(hdr.get("value") or "").lower().strip()
+        if name == "content-id" and val:
+            has_cid = True
+        elif name == "content-disposition":
+            if val.startswith("attachment"):
+                is_attachment_disp = True
+            elif val.startswith("inline"):
+                is_inline_disp = True
+    return not is_attachment_disp and (has_cid or is_inline_disp)
+
+
+def _extract_parts(
+    payload: dict[str, Any],
+) -> tuple[list[str], list[str], list[dict[str, Any]]]:
     plain_parts: list[str] = []
     html_parts: list[str] = []
+    attachments: list[dict[str, Any]] = []
 
     def _walk(part: dict[str, Any]) -> None:
-        if _is_attachment_part(part):
+        if _is_inline_cid_image(part):
             return
-        mime = (part.get("mimeType") or "").lower()
+        mime = (part.get("mimeType") or "").lower().strip()
         body = part.get("body") or {}
+        filename = _decode_mime_header(str(part.get("filename") or "")).strip()
+        att_id = str(body.get("attachmentId") or "").strip()
+        is_att = (
+            _is_attachment_part(part)
+            or bool(att_id)
+            or (bool(filename) and mime not in ("text/plain", "text/html"))
+        )
+        if is_att:
+            raw_size = body.get("size")
+            try:
+                size_bytes = max(0, int(raw_size)) if raw_size is not None else 0
+            except (TypeError, ValueError):
+                size_bytes = 0
+            entry: dict[str, Any] = {
+                "filename": filename[:255] or "attachment",
+                "mime_type": mime or "application/octet-stream",
+                "size_bytes": size_bytes,
+                "attachment_id": att_id,
+            }
+            if body.get("data") and not att_id:
+                entry["inline_data"] = str(body["data"])
+            attachments.append(entry)
+            return
         data = body.get("data")
         if data and mime == "text/plain":
             plain_parts.append(_decode_b64url(data, _part_charset(part)))
@@ -1118,7 +1178,197 @@ def _extract_parts(payload: dict[str, Any]) -> tuple[list[str], list[str]]:
             _walk(child)
 
     _walk(payload)
-    return plain_parts, html_parts
+    return plain_parts, html_parts, attachments
+
+
+def _is_extractable_attachment(att: dict[str, Any]) -> bool:
+    mime = str(att.get("mime_type") or "").lower().split(";", 1)[0].strip()
+    if mime in EXTRACTABLE_ATTACHMENT_MIMES:
+        return True
+    name = str(att.get("filename") or "").lower()
+    return any(name.endswith(ext) for ext in EXTRACTABLE_ATTACHMENT_EXTS)
+
+
+def _extract_pdf_text(raw_bytes: bytes) -> str:
+    try:
+        import logging
+
+        import pypdf  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    try:
+        logging.getLogger("pypdf").setLevel(logging.ERROR)
+        reader = pypdf.PdfReader(io.BytesIO(raw_bytes))
+        if getattr(reader, "is_encrypted", False):
+            return ""
+        chunks: list[str] = []
+        total_len = 0
+        for page in reader.pages:
+            page_text = page.extract_text() or ""
+            if page_text:
+                chunks.append(page_text)
+                total_len += len(page_text)
+                if total_len >= MAX_ATTACHMENT_TEXT_CHARS + 500:
+                    break
+        return "\n".join(chunks)
+    except Exception:
+        return ""
+
+
+def _extract_attachment_raw_text(att: dict[str, Any], raw_bytes: bytes) -> str:
+    mime = str(att.get("mime_type") or "").lower().split(";", 1)[0].strip()
+    name = str(att.get("filename") or "").lower()
+    if mime == "application/pdf" or name.endswith(".pdf"):
+        return _extract_pdf_text(raw_bytes)
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def extract_attachments_for_message(
+    parsed: dict[str, Any],
+    *,
+    extract_text: bool,
+    attachment_fetcher: Callable[[str, str], bytes] | None = None,
+) -> tuple[list[dict[str, Any]], bool, str | None, int, int]:
+    """Build structured attachment records; optionally extract & sanitise text.
+
+    Returns (records, auth_triggered, auth_kind, redacted_urls, hidden_stripped).
+    """
+    raw_atts = parsed.get("attachments") or []
+    records: list[dict[str, Any]] = []
+    auth_triggered = False
+    auth_kind: str | None = None
+    extra_redacted = 0
+    extra_hidden = 0
+    extracted_count = 0
+
+    for att in raw_atts:
+        if not isinstance(att, dict):
+            continue
+        filename = _scrub_surrogates(str(att.get("filename") or "attachment")).strip()[
+            :255
+        ]
+        mime_type = (
+            str(att.get("mime_type") or "application/octet-stream").lower().strip()
+        )
+        try:
+            size_bytes = max(0, int(att.get("size_bytes") or 0))
+        except (TypeError, ValueError):
+            size_bytes = 0
+
+        rec: dict[str, Any] = {
+            "filename": filename or "attachment",
+            "mime_type": mime_type or "application/octet-stream",
+            "size_bytes": size_bytes,
+            "extracted": False,
+            "text": "",
+        }
+        if (
+            extract_text
+            and extracted_count < MAX_ATTACHMENTS_PER_MESSAGE
+            and size_bytes <= MAX_ATTACHMENT_BYTES
+            and _is_extractable_attachment(rec)
+        ):
+            raw_text = ""
+            if isinstance(att.get("text"), str) and att["text"].strip():
+                raw_text = att["text"]
+            else:
+                raw_bytes: bytes | None = None
+                if isinstance(att.get("inline_data"), str) and att["inline_data"]:
+                    try:
+                        raw_bytes = _decode_b64url_bytes(att["inline_data"])
+                    except Exception:
+                        raw_bytes = None
+                elif isinstance(att.get("data_base64"), str) and att["data_base64"]:
+                    try:
+                        raw_bytes = base64.b64decode(att["data_base64"])
+                    except Exception:
+                        raw_bytes = None
+                elif (
+                    attachment_fetcher is not None
+                    and isinstance(att.get("attachment_id"), str)
+                    and att["attachment_id"]
+                ):
+                    try:
+                        raw_bytes = attachment_fetcher(
+                            str(parsed["message_id"]), att["attachment_id"]
+                        )
+                    except Exception:
+                        raw_bytes = None
+                if raw_bytes is not None and len(raw_bytes) <= MAX_ATTACHMENT_BYTES:
+                    if size_bytes == 0:
+                        rec["size_bytes"] = len(raw_bytes)
+                    raw_text = _extract_attachment_raw_text(rec, raw_bytes)
+
+            if raw_text and raw_text.strip():
+                san = sanitize_message("", raw_text, None)
+                extra_redacted += san.redacted_urls_count
+                extra_hidden += san.hidden_content_stripped
+                if san.deterministic_auth:
+                    auth_triggered = True
+                    auth_kind = san.auth_kind or "auth_or_secret"
+                    return [], True, auth_kind, extra_redacted, extra_hidden
+                clean = san.normalized_text
+                if len(clean) > MAX_ATTACHMENT_TEXT_CHARS:
+                    clean = clean[:MAX_ATTACHMENT_TEXT_CHARS] + "\n[TRUNCATED]"
+                if clean:
+                    rec["extracted"] = True
+                    rec["text"] = clean
+                    extracted_count += 1
+        records.append(rec)
+
+    return records, auth_triggered, auth_kind, extra_redacted, extra_hidden
+
+
+def attachment_metadata_list(attachments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return lightweight attachment metadata without extracted text bodies."""
+    return [
+        {
+            "filename": str(a.get("filename") or ""),
+            "mime_type": str(a.get("mime_type") or ""),
+            "size_bytes": int(a.get("size_bytes") or 0),
+            "extracted": bool(a.get("extracted")),
+        }
+        for a in attachments
+        if isinstance(a, dict)
+    ]
+
+
+def format_attachments_header(attachments: list[dict[str, Any]]) -> str:
+    """Format a compact 'Attachments: ...' header line for Stage 2a decisions."""
+    if not attachments:
+        return ""
+    parts: list[str] = []
+    for a in attachments[:10]:
+        if not isinstance(a, dict):
+            continue
+        name = str(a.get("filename") or "attachment")
+        mime = str(a.get("mime_type") or "application/octet-stream")
+        sz = int(a.get("size_bytes") or 0)
+        sz_str = f"{sz // 1024} KB" if sz >= 1024 else f"{sz} B"
+        parts.append(f"{name} ({mime}, {sz_str})")
+    return f"Attachments: {', '.join(parts)}\n" if parts else ""
+
+
+def render_message_with_attachments(
+    body_text: str,
+    attachments: list[dict[str, Any]],
+    *,
+    max_chars: int,
+) -> str:
+    """Combine normalized body and extracted attachment text for LLM prompts."""
+    sections = [body_text or ""]
+    for a in attachments:
+        if not isinstance(a, dict):
+            continue
+        text = str(a.get("text") or "").strip()
+        if not text:
+            continue
+        name = str(a.get("filename") or "attachment")
+        sections.append(f"--- Attachment: {name} ---\n{text}")
+    combined = "\n\n".join(s for s in sections if s)
+    if len(combined) > max_chars:
+        return combined[:max_chars] + "\n[TRUNCATED]"
+    return combined
 
 
 def parse_address_list(raw: str) -> list[dict[str, str]]:
@@ -1211,9 +1461,15 @@ def parse_raw_gmail_message(
         )
     )
 
-    plain_parts, html_parts = _extract_parts(payload)
+    plain_parts, html_parts, mime_attachments = _extract_parts(payload)
     body_plain = "\n\n".join(plain_parts) if plain_parts else raw.get("body_plain")
     body_html = "\n\n".join(html_parts) if html_parts else raw.get("body_html")
+    raw_attachments = raw.get("attachments")
+    attachments: list[dict[str, Any]] = list(mime_attachments)
+    if isinstance(raw_attachments, list):
+        for item in raw_attachments:
+            if isinstance(item, dict):
+                attachments.append(item)
 
     return {
         "message_id": message_id,
@@ -1231,6 +1487,7 @@ def parse_raw_gmail_message(
         "is_bulk": 1 if is_bulk else 0,
         "body_plain": body_plain,
         "body_html": body_html,
+        "attachments": attachments,
     }
 
 
@@ -1312,15 +1569,19 @@ DECISION_QUESTIONS: dict[str, dict[str, Any]] = {
     "action_needed": {
         "type": "noul",
         "instructions": (
-            "Does this email ask a question or request a reply or action from "
-            "the recipient?"
+            "Does this email ask a question, request a reply or action, or "
+            "announce a schedule change, time/location update, or cancellation "
+            "of an upcoming event or appointment?"
         ),
         "criteria": {
             "true_description": (
-                "The sender expects a reply, decision, or action from the recipient."
+                "The sender expects a reply, decision, or action from the "
+                "recipient, OR announces a cancellation or time/location change "
+                "to an upcoming event, club, class, or appointment."
             ),
             "false_description": (
-                "Informational or automated message requiring no reply or action."
+                "Routine informational, promotional, or automated message "
+                "requiring no reply, action, or schedule adjustment."
             ),
         },
     },
@@ -1842,6 +2103,16 @@ class GmailReadOnlyClient:
             f"messages/{urllib.parse.quote(message_id, safe='')}", {"format": "full"}
         )
 
+    def get_attachment(self, message_id: str, attachment_id: str) -> bytes:
+        data = self._get(
+            f"messages/{urllib.parse.quote(message_id, safe='')}/attachments/"
+            f"{urllib.parse.quote(attachment_id, safe='')}"
+        )
+        raw_b64 = data.get("data")
+        if not isinstance(raw_b64, str) or not raw_b64:
+            return b""
+        return _decode_b64url_bytes(raw_b64)
+
 
 # --- Prepared SQLite Store ---------------------------------------------------
 
@@ -1874,6 +2145,7 @@ CREATE TABLE IF NOT EXISTS messages (
     withheld INTEGER NOT NULL DEFAULT 0,
     withheld_reason TEXT,
     normalized_text TEXT,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
     structured_json TEXT NOT NULL DEFAULT '{}',
     redacted_urls_count INTEGER NOT NULL DEFAULT 0,
     hidden_content_stripped INTEGER NOT NULL DEFAULT 0,
@@ -2086,6 +2358,10 @@ class MailStore:
                 conn.execute(
                     "ALTER TABLE messages ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            if "attachments_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
+                )
             conn.execute("DROP TABLE IF EXISTS vault_messages")
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
@@ -2254,6 +2530,7 @@ class MailStore:
         label_map: dict[str, str] | None = None,
         classifier: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
         usage: dict[str, int] | None = None,
+        attachment_fetcher: Callable[[str, str], bytes] | None = None,
     ) -> dict[str, Any]:
         """Ingest one raw Gmail message through Phase 1 sanitisation and
         Phase 2 isolated zero-tool classification."""
@@ -2269,6 +2546,9 @@ class MailStore:
         withheld_reason: str | None = None
         detected_by = "phase1"
         classification: dict[str, Any] = {}
+        extracted_attachments: list[dict[str, Any]] = []
+        redacted_urls_count = san.redacted_urls_count
+        hidden_content_stripped = san.hidden_content_stripped
 
         if san.deterministic_auth:
             withheld = True
@@ -2291,6 +2571,7 @@ class MailStore:
                     san.normalized_text[:MAX_CLASSIFIER_CHARS],
                     config=self.config,
                     usage=usage,
+                    attachment_fetcher=attachment_fetcher,
                 )
             detected_by = str(classification.get("detected_by") or "model")
             category = str(classification.get("category") or Category.OTHER)
@@ -2304,11 +2585,45 @@ class MailStore:
                 withheld_reason = normalize_secret_kind(
                     classification.get("secret_kind")
                 )
+            elif "_attachments" in classification:
+                extracted_attachments = list(classification.get("_attachments") or [])
+                redacted_urls_count += int(
+                    classification.get("_att_redacted_urls") or 0
+                )
+                hidden_content_stripped += int(
+                    classification.get("_att_hidden_stripped") or 0
+                )
+            elif parsed.get("attachments"):
+                should_extract = (
+                    not bool(parsed["is_bulk"])
+                    or bool(classification.get("tags"))
+                    or category in EXTRACTION_SCHEMAS
+                )
+                (
+                    extracted_attachments,
+                    att_auth,
+                    att_kind,
+                    att_redacted,
+                    att_hidden,
+                ) = extract_attachments_for_message(
+                    parsed,
+                    extract_text=should_extract,
+                    attachment_fetcher=attachment_fetcher,
+                )
+                redacted_urls_count += att_redacted
+                hidden_content_stripped += att_hidden
+                if att_auth:
+                    category = str(Category.AUTH_OR_SECRET)
+                    withheld = True
+                    withheld_reason = normalize_secret_kind(att_kind)
+                    detected_by = "phase1"
+                    extracted_attachments = []
 
-        # Never store raw/sanitized subject, text, tags, or action_needed for
-        # withheld auth_or_secret messages in the prepared messages table.
+        # Never store raw/sanitized subject, text, attachments, tags, or action_needed
+        # for withheld auth_or_secret messages in the prepared messages table.
         safe_subject = "[withheld auth/secret]" if withheld else san.subject
         stored_normalized = None if withheld else san.normalized_text
+        stored_attachments = [] if withheld else extracted_attachments
         action_needed = False if withheld else bool(classification.get("action_needed"))
         raw_tags = classification.get("tags") if not withheld else []
         stored_tags = (
@@ -2335,10 +2650,11 @@ class MailStore:
                     from_name, from_email, to_json, cc_json, labels_json,
                     subject, list_unsubscribe, is_bulk, category,
                     action_needed, tags_json,
-                    withheld, withheld_reason, normalized_text, structured_json,
+                    withheld, withheld_reason, normalized_text, attachments_json,
+                    structured_json,
                     redacted_urls_count, hidden_content_stripped,
                     classified_at, ingested_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(message_id) DO UPDATE SET
                     thread_id = excluded.thread_id,
                     rfc822_message_id = excluded.rfc822_message_id,
@@ -2358,6 +2674,7 @@ class MailStore:
                     withheld = excluded.withheld,
                     withheld_reason = excluded.withheld_reason,
                     normalized_text = excluded.normalized_text,
+                    attachments_json = excluded.attachments_json,
                     structured_json = excluded.structured_json,
                     redacted_urls_count = excluded.redacted_urls_count,
                     hidden_content_stripped = excluded.hidden_content_stripped,
@@ -2384,9 +2701,10 @@ class MailStore:
                     1 if withheld else 0,
                     withheld_reason,
                     stored_normalized,
+                    json.dumps(stored_attachments, ensure_ascii=False),
                     structured_json,
-                    san.redacted_urls_count,
-                    san.hidden_content_stripped,
+                    redacted_urls_count,
+                    hidden_content_stripped,
                     now,
                     now,
                 ),
@@ -2403,8 +2721,8 @@ class MailStore:
             "category": category,
             "withheld": withheld,
             "withheld_reason": withheld_reason,
-            "redacted_urls_count": san.redacted_urls_count,
-            "hidden_content_stripped": san.hidden_content_stripped,
+            "redacted_urls_count": redacted_urls_count,
+            "hidden_content_stripped": hidden_content_stripped,
         }
 
     def existing_message_ids(self, message_ids: Iterable[str]) -> set[str]:
@@ -2613,7 +2931,8 @@ class MailStore:
 
         sql = (
             "SELECT rowid AS id, message_id, thread_id, rfc822_message_id, "
-            "internal_date_ms, from_email AS sender_email, structured_json "
+            "internal_date_ms, from_email AS sender_email, structured_json, "
+            "attachments_json "
             f"FROM messages WHERE {' AND '.join(where)} "
             "ORDER BY internal_date_ms DESC LIMIT ?"
         )
@@ -2639,6 +2958,12 @@ class MailStore:
             }
             if r["rfc822_message_id"]:
                 base["rfc822_message_id"] = r["rfc822_message_id"]
+            if table != Category.AUTH_OR_SECRET:
+                atts = attachment_metadata_list(
+                    json.loads(r["attachments_json"] or "[]")
+                )
+                if atts:
+                    base["attachments"] = atts
             if table == Category.AUTH_OR_SECRET:
                 base.update(
                     {
@@ -2798,7 +3123,7 @@ class MailStore:
             "SELECT message_id, thread_id, rfc822_message_id, internal_date_ms, "
             "from_name, from_email, "
             "labels_json, subject, is_bulk, category, action_needed, tags_json, "
-            "withheld, withheld_reason "
+            "attachments_json, withheld, withheld_reason "
             f"FROM messages WHERE {' AND '.join(where)} "
             "ORDER BY internal_date_ms DESC LIMIT ?"
         )
@@ -2838,6 +3163,11 @@ class MailStore:
                 item["withheld_reason"] = reason
             else:
                 item["subject"] = r["subject"]
+                atts = attachment_metadata_list(
+                    json.loads(r["attachments_json"] or "[]")
+                )
+                if atts:
+                    item["attachments"] = atts
             items.append(item)
         return {"count": len(items), "items": items}
 
@@ -2857,7 +3187,8 @@ class MailStore:
                 "from_name, from_email, "
                 "to_json, cc_json, labels_json, subject, is_bulk, category, "
                 "action_needed, tags_json, withheld, "
-                "withheld_reason, normalized_text, redacted_urls_count, hidden_content_stripped "
+                "withheld_reason, normalized_text, attachments_json, "
+                "redacted_urls_count, hidden_content_stripped "
                 "FROM messages WHERE message_id = ?",
                 (mid,),
             ).fetchone()
@@ -2911,6 +3242,7 @@ class MailStore:
             "tags": json.loads(row["tags_json"] or "[]"),
             "withheld": False,
             "normalized_text": row["normalized_text"] or "",
+            "attachments": json.loads(row["attachments_json"] or "[]"),
             "redacted_urls_count": int(row["redacted_urls_count"]),
             "hidden_content_stripped": int(row["hidden_content_stripped"]),
             "budget": budget,
@@ -2995,7 +3327,8 @@ class MailStore:
                     r["message_id"]: r
                     for r in conn.execute(
                         "SELECT message_id, internal_date_ms, from_email, subject, "
-                        "category, withheld, withheld_reason, normalized_text "
+                        "category, withheld, withheld_reason, normalized_text, "
+                        "attachments_json "
                         f"FROM messages WHERE message_id IN ({placeholders})",
                         unique_ids,
                     ).fetchall()
@@ -3052,7 +3385,8 @@ class MailStore:
                 params.append(limit)
                 rows = conn.execute(
                     "SELECT message_id, internal_date_ms, from_email, subject, "
-                    "category, withheld, withheld_reason, normalized_text "
+                    "category, withheld, withheld_reason, normalized_text, "
+                    "attachments_json "
                     f"FROM messages WHERE {' AND '.join(where)} "
                     "ORDER BY internal_date_ms DESC LIMIT ?",
                     params,
@@ -3091,13 +3425,18 @@ class MailStore:
             if mid in cached_map:
                 computed.append((r, cached_map[mid], True))
                 continue
+            row_atts = json.loads(r["attachments_json"] or "[]")
+            combined_text = render_message_with_attachments(
+                r["normalized_text"] or "", row_atts, max_chars=MAX_MAP_CHARS
+            )
             msg_dict = {
                 "message_id": mid,
                 "internal_date": iso_utc(int(r["internal_date_ms"])),
                 "from_email": r["from_email"],
                 "subject": r["subject"],
                 "category": r["category"],
-                "normalized_text": (r["normalized_text"] or "")[:MAX_MAP_CHARS],
+                "normalized_text": combined_text,
+                "attachments": row_atts,
             }
             if runner is not None:
                 data = runner(msg_dict, clean_task, validated_schema)
@@ -3257,25 +3596,29 @@ def _model_classifier(
     *,
     config: ClassifierConfig | None = None,
     usage: dict[str, int] | None = None,
+    attachment_fetcher: Callable[[str, str], bytes] | None = None,
 ) -> dict[str, Any]:
     """Two-stage Phase 2 classifier:
     - Stage 2a: Gemini Decisions API (gemini-decision-1, zero output tokens)
       for auth/secret gating, category routing, secret_kind, action_needed,
       and optional user-defined tags.
     - Stage 2b: Zero-tool Gemini generateContent extraction ONLY for non-auth
-      structured categories (orders, invoices, shipping, travel, threads).
+      structured categories (orders, invoices, shipping, travel, threads),
+      with eligible attachment text rendered on the fly.
     """
     cfg = config or ClassifierConfig()
     labels_line = (
         f"Labels: {', '.join(parsed['labels'])}\n" if parsed.get("labels") else ""
     )
-    user_payload = (
+    attachments_line = format_attachments_header(parsed.get("attachments") or [])
+    header_block = (
         f"From: {parsed['from_name']} <{parsed['from_email']}>\n"
         f"Date: {iso_utc(parsed['internal_date_ms'])}\n"
         f"{labels_line}"
+        f"{attachments_line}"
         f"Subject: {parsed['subject']}\n\n"
-        f"{text}"
     )
+    user_payload = f"{header_block}{text}"
     questions: dict[str, dict[str, Any]] = dict(DECISION_QUESTIONS)
     for tag_name, description in cfg.tags:
         questions[f"tag_{tag_name}"] = {
@@ -3328,6 +3671,39 @@ def _model_classifier(
     except ValueError:
         category = Category.OTHER
 
+    stored_attachments: list[dict[str, Any]] = []
+    att_redacted = 0
+    att_hidden = 0
+    if parsed.get("attachments"):
+        should_extract = (
+            not bool(parsed.get("is_bulk"))
+            or bool(matched_tags)
+            or category in EXTRACTION_SCHEMAS
+        )
+        (
+            stored_attachments,
+            att_auth,
+            att_kind,
+            att_redacted,
+            att_hidden,
+        ) = extract_attachments_for_message(
+            parsed,
+            extract_text=should_extract,
+            attachment_fetcher=attachment_fetcher,
+        )
+        if att_auth:
+            return {
+                "category": str(Category.AUTH_OR_SECRET),
+                "is_auth_or_secret": True,
+                "secret_kind": normalize_secret_kind(att_kind),
+                "action_needed": False,
+                "tags": [],
+                "detected_by": "phase1",
+                "_attachments": [],
+                "_att_redacted_urls": att_redacted,
+                "_att_hidden_stripped": att_hidden,
+            }
+
     if category not in EXTRACTION_SCHEMAS:
         return {
             "category": str(Category.OTHER),
@@ -3335,11 +3711,17 @@ def _model_classifier(
             "action_needed": action_needed,
             "tags": matched_tags,
             "detected_by": "decisions",
+            "_attachments": stored_attachments,
+            "_att_redacted_urls": att_redacted,
+            "_att_hidden_stripped": att_hidden,
         }
 
+    combined_for_extract = render_message_with_attachments(
+        text, stored_attachments, max_chars=MAX_CLASSIFIER_CHARS
+    )
     extracted = call_gemini_zero_tool(
         system_prompt=EXTRACTOR_SYSTEM_PROMPT,
-        user_text=f"Category: {category}\n\n{user_payload}",
+        user_text=f"Category: {category}\n\n{header_block}{combined_for_extract}",
         response_schema=EXTRACTION_SCHEMAS[category],
         usage_sink=usage,
         usage_prefix="extract",
@@ -3351,6 +3733,9 @@ def _model_classifier(
         "action_needed": action_needed,
         "tags": matched_tags,
         "detected_by": "decisions",
+        "_attachments": stored_attachments,
+        "_att_redacted_urls": att_redacted,
+        "_att_hidden_stripped": att_hidden,
     }
 
 
@@ -3455,7 +3840,12 @@ def sync_from_gmail(
                 break
             cm = write_lock if write_lock is not None else contextlib.nullcontext()
             with cm:
-                res = store.ingest_message(raw, label_map=labels, usage=usage)
+                res = store.ingest_message(
+                    raw,
+                    label_map=labels,
+                    usage=usage,
+                    attachment_fetcher=client.get_attachment,
+                )
             ingested += 1
             if res["withheld"]:
                 withheld += 1

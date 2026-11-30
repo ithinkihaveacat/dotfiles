@@ -53,5 +53,14 @@ interface (`mail-gateway-mcp`).
   classification after changing `[tags]` or `bulk_labels`), excludes sent,
   drafts, spam, and trash, reports Gemini call/token usage in `sync` output and
   cumulative `status.usage`, and writes `$AGENT_TELEMETRY_JSON` when set.
+- **Structured attachments:** Attachment metadata (`filename`, `mime_type`,
+  `size_bytes`, `extracted`) is stored separately from `normalized_text` in
+  `messages.attachments_json` (`[]` for withheld messages). For non-bulk,
+  tagged, or structured-category messages, small PDF/`.ics`/text/CSV attachments
+  (`<=2 MB`, up to 3/message) have their text extracted, Phase 1 sanitised
+  (failing closed on secrets), and stored in `attachments_json`. `list`/`query`
+  expose metadata only; `read` returns full structured records; Stage 2b
+  extraction and `map` render body and extracted attachments together for LLM
+  prompts.
 - **Hard budgets:** Hourly and daily message-read caps and lookback caps are
   persisted in SQLite per caller.
