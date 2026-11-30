@@ -13,6 +13,8 @@ targeted model checking so the codebase tells you what to verify:
    before narrowing scope.
 1. **Map states, transitions, and failure modes** to surface candidate defects
    and decide which ones depend on event ordering.
+1. **Check external boundaries** for opaque OS, SDK, or service state that the
+   repo does not expose—and ask the user when it may be obtainable.
 1. **Model-check high-risk interleavings** with
    [`everystate`](https://github.com/mattzcarey/everystate) (TLA+) in an
    external scratch directory.
@@ -38,6 +40,28 @@ model-checking) from **direct code defects** (such as a missing timeout or
 swallowed error, which are better reported directly with code evidence than
 forced into a TLA+ model).
 
+## 2b. Check external boundaries and missing platform state
+
+Before model-checking, list the external state machines the code interacts with
+(OS process, service, or power lifecycles; platform SDKs or system daemons;
+databases; message brokers; hardware or permission states) and note which
+transitions or preconditions cannot be verified from this repository alone.
+
+- **Interactive sessions:** If a high-risk external boundary is opaque—meaning
+  an unmodeled OS, SDK, or service rule could cause a crash, leak, or race that
+  the app code alone will not reveal—pause briefly before Step 3. Name the
+  specific boundary and ask the user whether they want to:
+  1. Point to an existing platform contract (`.yaml`/`.tla`), runtime trace, or
+     upstream source checkout to include in Step 3;
+  1. Have you draft a reusable YAML platform-contract request for the platform
+     owner (without requiring TLA+ tooling on the provider's side); or
+  1. Proceed now with explicit idealized assumptions.
+- **Unattended sessions:** Proceed with explicit assumptions and list the
+  unmodeled external boundaries prominently in Coverage and Omissions.
+- **Keep the bar high:** Do not pause for standard library behavior or contracts
+  already visible in local code or docs—only for genuinely opaque, high-risk
+  platform boundaries.
+
 ## 3. Model-check high-risk interleavings with everystate
 
 For machines where correctness depends on async or concurrent interleavings,
@@ -59,6 +83,12 @@ Key exit codes: `0` (all reachable states passed), `11` (deadlock), `12`
 Keep these practices tight—this is where formal checks silently mislead if
 skipped:
 
+- **Import platform environment contracts when available.** If the user provides
+  (or the workspace contains) reusable OS or SDK contract files (`.yaml` or
+  `.tla` environment modules), compile or wire the app's API calls onto them
+  instead of inventing idealized OS stubs. When recorded runtime traces are
+  available, validate the environment model with
+  `npx everystate conform -trace`.
 - **Model derived views and failure paths.** Encode derived getters/snapshots as
   TLA+ operators alongside the core promises and candidate invariants from Step
   2, and prefer exact accounting (`=`) over loose inequalities (`<=`) unless

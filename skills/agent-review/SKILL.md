@@ -217,6 +217,10 @@ checkout, placing any temporary TLA+ models in an external scratch directory:
 1. **Map states, transitions, derived views, and failure modes** (invalid
    states, races, lost updates, liveness or error-handling gaps), separating
    event-ordering defects from direct code defects.
+1. **Check external boundaries** for opaque OS, SDK, or daemon state before
+   modeling; in interactive sessions, pause to ask the user if a platform
+   contract, trace, or upstream source is available (or offer to draft a YAML
+   contract request).
 1. **Model-check high-risk interleavings with `npx everystate`** in scratch,
    verifying every counterexample against the code and running a mutation check
    on passing invariants.
