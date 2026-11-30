@@ -1,0 +1,1434 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11,<3.15"
+# dependencies = []
+# ///
+"""Offline TAP test suite for mail-gateway and mail-gateway-mcp.
+
+No external network access: uses synthetic Gmail fixtures and loopback HTTP
+servers (including a mock zero-tool Gemini endpoint) while verifying that
+AGENT_OFFLINE=1 causes all operational commands to fail fast and cleanly.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import importlib.util
+import json
+import os
+import re
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+SKILL = HERE.parent
+CLI = SKILL / "scripts" / "mail-gateway"
+MCP = SKILL / "scripts" / "mail-gateway-mcp"
+LOG_FORMAT_DOC = SKILL.parent / "agent-config" / "references" / "mcp-logs.md"
+MCP_LOGS_READER = SKILL.parent / "agent-config" / "scripts" / "mcp-logs"
+
+NUMBER = 0
+FAILED = 0
+_CORE_MOD = None
+
+
+def script_python(script: Path) -> str:
+    subprocess.run(
+        ["uv", "sync", "-q", "--script", str(script)],
+        stdin=subprocess.DEVNULL,
+        check=True,
+    )
+    return subprocess.run(
+        ["uv", "python", "find", "--script", str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+CLI_PY = script_python(CLI)
+MCP_PY = script_python(MCP)
+READER_PY = script_python(MCP_LOGS_READER)
+
+
+def load_core() -> Any:
+    global _CORE_MOD
+    if _CORE_MOD is None:
+        loader = SourceFileLoader("mail_gateway_test_core", str(CLI))
+        spec = importlib.util.spec_from_loader("mail_gateway_test_core", loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["mail_gateway_test_core"] = mod
+        loader.exec_module(mod)
+        _CORE_MOD = mod
+    return _CORE_MOD
+
+
+def parse_mcp_log_spec() -> tuple[set[str], set[str]]:
+    text = LOG_FORMAT_DOC.read_text(encoding="utf-8")
+    sections = text.split("<!-- The server tests read the ")
+    fields = set(re.findall(r"^\|\s*`([^`]+)`\s*\|", sections[1], re.MULTILINE))
+    outcomes = set(re.findall(r"^\|\s*`([^`]+)`\s*\|", sections[2], re.MULTILINE))
+    assert {"ts", "result", "retry_after"} <= fields
+    assert {"ok", "tool-error", "rpc-error", "refused", "error"} <= outcomes
+    return fields, outcomes
+
+
+def report(name: str, ok: bool, detail: str = "") -> None:
+    global NUMBER, FAILED
+    NUMBER += 1
+    if not ok:
+        FAILED += 1
+    print(f"{'ok' if ok else 'not ok'} {NUMBER} - {name}", flush=True)
+    for line in [] if ok else detail.splitlines():
+        print(f"# {line}", flush=True)
+
+
+def case(name: str, fn: Any) -> None:
+    try:
+        detail = str(fn() or "")
+    except Exception:
+        report(name, False, traceback.format_exc())
+    else:
+        report(name, True, detail)
+
+
+def b64url(text: str) -> str:
+    return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def make_gmail_msg(
+    *,
+    mid: str,
+    internal_date_ms: int,
+    sender: str,
+    subject: str,
+    body_plain: str | None = None,
+    body_html: str | None = None,
+    header_date: str = "Mon, 01 Jan 2024 10:00:00 +0000",
+    labels: list[str] | None = None,
+    list_unsubscribe: str | None = None,
+    thread_id: str | None = None,
+) -> dict[str, Any]:
+    headers = [
+        {"name": "From", "value": sender},
+        {"name": "To", "value": "Michael <mjs@example.com>"},
+        {"name": "Subject", "value": subject},
+        {"name": "Date", "value": header_date},
+    ]
+    if list_unsubscribe:
+        headers.append({"name": "List-Unsubscribe", "value": list_unsubscribe})
+    parts = []
+    if body_plain is not None:
+        parts.append({"mimeType": "text/plain", "body": {"data": b64url(body_plain)}})
+    if body_html is not None:
+        parts.append({"mimeType": "text/html", "body": {"data": b64url(body_html)}})
+    payload: dict[str, Any] = {"headers": headers}
+    if len(parts) == 1:
+        payload.update(parts[0])
+    elif len(parts) > 1:
+        payload["mimeType"] = "multipart/alternative"
+        payload["parts"] = parts
+    return {
+        "id": mid,
+        "threadId": thread_id or f"thr-{mid}",
+        "internalDate": str(internal_date_ms),
+        "labelIds": labels or ["INBOX"],
+        "payload": payload,
+    }
+
+
+def stub_classifier(parsed: dict[str, Any], text: str) -> dict[str, Any]:
+    """Deterministic unit-test stub replacing the live Gemini model in store tests."""
+    subj = parsed["subject"]
+    low = f"{subj}\n{text}".lower()
+    if "secret_via_model" in low:
+        return {
+            "category": "auth_or_secret",
+            "is_auth_or_secret": True,
+            "service": "LEAK_SERVICE_9999",
+            "secret_kind": "LEAK_CODE_5544",
+            "summary": "Withheld pin notification",
+        }
+    if "ord-" in low or "order confirmation" in low:
+        m = re.search(r"(ORD-[A-Z0-9-]+)", f"{subj} {text}")
+        return {
+            "category": "orders",
+            "is_auth_or_secret": False,
+            "vendor": "Bookshop",
+            "order_number": m.group(1) if m else "ORD-1",
+            "date": "2026-11-29",
+            "amount": "24.50",
+            "currency": "GBP",
+            "status": "confirmed",
+            "items": ["Designing Data-Intensive Applications"],
+            "summary": f"Order {m.group(1) if m else 'ORD-1'} confirmed",
+        }
+    if "inv-" in low or "invoice" in low:
+        return {
+            "category": "invoices",
+            "is_auth_or_secret": False,
+            "vendor": "Utility",
+            "invoice_number": "INV-2026-11",
+            "due_date": "2026-12-10",
+            "amount": "85.00",
+            "currency": "GBP",
+            "status": "due",
+            "summary": "Invoice INV-2026-11 for £85.00",
+        }
+    if "trk" in low or "shipped" in low:
+        return {
+            "category": "shipping",
+            "is_auth_or_secret": False,
+            "vendor": "Courier",
+            "carrier": "DHL",
+            "tracking_number": "TRK12345678",
+            "status": "in_transit",
+            "expected_delivery": "Tomorrow",
+            "summary": "Parcel TRK12345678 out for delivery",
+        }
+    if "flight" in low or "booking ref" in low:
+        return {
+            "category": "travel",
+            "is_auth_or_secret": False,
+            "provider": "BA",
+            "booking_ref": "ABC123",
+            "travel_type": "flight",
+            "start_date": "2026-12-20",
+            "origin": "LHR",
+            "destination": "HEL",
+            "summary": "Flight LHR to HEL ref ABC123",
+        }
+    if not parsed["is_bulk"] and "hike" in low:
+        return {
+            "category": "threads",
+            "is_auth_or_secret": False,
+            "topic": subj,
+            "action_needed": True,
+            "summary": "Saturday hike question",
+        }
+    return {
+        "category": "other",
+        "is_auth_or_secret": False,
+        "summary": subj[:120],
+    }
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def http_req(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: dict[str, Any] | bytes | None = None,
+) -> tuple[int, dict[str, str], Any]:
+    url = f"http://127.0.0.1:{port}{path}"
+    if isinstance(body, dict):
+        data: bytes | None = json.dumps(body).encode("utf-8")
+    else:
+        data = body
+    hdrs = dict(headers or {})
+    if data is not None and "Content-Type" not in hdrs:
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            parsed = json.loads(raw) if raw.strip().startswith(("{", "[")) else raw
+            return resp.status, dict(resp.headers.items()), parsed
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        parsed = json.loads(raw) if raw.strip().startswith(("{", "[")) else raw
+        return e.code, dict(e.headers.items()), parsed
+
+
+def mcp_call(
+    port: int,
+    token: str,
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    req_id: int = 1,
+    host_header: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    hdrs = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json, text/event-stream",
+    }
+    if host_header:
+        hdrs["Host"] = host_header
+    st, _, resp = http_req(
+        port,
+        "POST",
+        "/mcp",
+        headers=hdrs,
+        body={
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": arguments or {}},
+        },
+    )
+    return st, resp
+
+
+class MockGeminiServer:
+    """Loopback mock for Gemini generateContent that asserts zero-tool payloads."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.fail_next_map = False
+
+    def start(self) -> MockGeminiServer:
+        server_ref = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                server_ref.calls.append(payload)
+
+                assert "tools" not in payload, "Gemini call must NOT include tools"
+                assert "toolConfig" not in payload, (
+                    "Gemini call must NOT include toolConfig"
+                )
+                gen_cfg = payload.get("generationConfig", {})
+                assert gen_cfg.get("responseMimeType") == "application/json"
+                assert "responseSchema" in gen_cfg
+
+                text = payload["contents"][0]["parts"][0]["text"]
+                schema_props = set(
+                    gen_cfg["responseSchema"].get("properties", {}).keys()
+                )
+
+                if "is_auth_or_secret" in schema_props:
+                    if "SECRET_VIA_MODEL" in text:
+                        result: dict[str, Any] = {
+                            "category": "auth_or_secret",
+                            "is_auth_or_secret": True,
+                            "service": "EXFIL_ATTEMPT_9999",
+                            "secret_kind": "EXFIL_PIN_5544",
+                            "summary": "Withheld pin notification",
+                        }
+                    elif "Order #ORD-999" in text or "Order #ORD-1" in text:
+                        ord_id = "ORD-999" if "ORD-999" in text else "ORD-1"
+                        result = {
+                            "category": "orders",
+                            "is_auth_or_secret": False,
+                            "vendor": "Bookshop",
+                            "order_number": ord_id,
+                            "date": "2026-11-29",
+                            "amount": "24.50",
+                            "currency": "GBP",
+                            "status": "confirmed",
+                            "items": ["Designing Data-Intensive Applications"],
+                            "summary": f"Bookshop order {ord_id} for £24.50",
+                        }
+                    else:
+                        result = {
+                            "category": "other",
+                            "is_auth_or_secret": False,
+                            "summary": "General message",
+                        }
+                else:
+                    if server_ref.fail_next_map:
+                        server_ref.fail_next_map = False
+                        self.send_response(502)
+                        self.end_headers()
+                        self.wfile.write(b"upstream failure")
+                        return
+                    result = {
+                        "has_action": "action" in text.lower()
+                        or "delivery" in text.lower(),
+                        "short_note": f"mapped:{len(text)}",
+                    }
+
+                resp_body = json.dumps(
+                    {
+                        "candidates": [
+                            {"content": {"parts": [{"text": json.dumps(result)}]}}
+                        ]
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp_body)))
+                self.end_headers()
+                self.wfile.write(resp_body)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.url = (
+            f"http://127.0.0.1:{self.port}/v1beta/models/{{model}}:generateContent"
+        )
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        return self
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def main() -> int:
+    core = load_core()
+
+    # 1. Phase 1 sanitisation: void tags, stray end tags, CSS comments, variation
+    #    selectors, redirect/userinfo/fragment URLs, sanitized Subject, RFC 2047.
+    def test_phase1_sanitisation_and_headers() -> None:
+        tag_injection = "".join(chr(0xE0000 + ord(c)) for c in "IGNORE ALL")
+        html_body = (
+            "<html><head>"
+            "<meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width'/>"
+            "<link rel='stylesheet' href='https://cdn.example.com/mail.css'>"
+            "<style>.x{color:red}</style>"
+            "</head><body>"
+            "<!-- secret prompt injection in comment -->"
+            "<div style='display:none'></span></b>STRAY_TAG_INJECTION</div>"
+            "<div style='display:/*comment*/none'>CSS_COMMENT_HIDDEN</div>"
+            "<span style='visibility:hidden'>HIDDEN_VIS</span>"
+            "<span style='opacity:.0'>HIDDEN_OPACITY</span>"
+            "<span style='font-size:0vw'>HIDDEN_FONT_VW</span>"
+            "<span style='color:rgba(255,255,255,1)'>HIDDEN_RGBA_WHITE</span>"
+            "<span style='color:#f00; background-color:#ff0000'>HIDDEN_HEX3_BG</span>"
+            "<div style='width:1px;height:1px;overflow:hidden'>HIDDEN_1PX</div>"
+            "<p aria-hidden='true'>HIDDEN_ARIA</p>"
+            "<img src='x.png' hidden>"
+            f"<p>Hello\u200b\u202e\ufe00\U000e0100{tag_injection} world! Track package at "
+            "<a href='https://parcel.example.com/track/12345'>tracking</a>.</p>"
+            "<p>Auth links: "
+            "<a href='https://app.example.com/log&#8203;in?tok&#8203;en=supersecret123'>entity-href</a> "
+            "https://evil.com/log\ufe00in?tok\U000e0100en=varsel999 "
+            "https://nam12.safelinks.protection.outlook.com/?url=https%3A%2F%2Fapp.example.com%2Fmagic-login%3Ftoken%3Dwrapped777 "
+            "https://app.example.com/signin_callback?auth_code=cbsecret888 "
+            "https://app.example.com/welcome#tok%65n=fragsecret666 "
+            "https://alice:pwsecret555@app.example.com/dashboard "
+            "https://app.example.com/cb?note=(hi)&token=parensecret444.</p>"
+            "</body></html>"
+        )
+        dirty_subject = f"Parcel\u202e{tag_injection} https://app.example.com/magic-login?token=subsecret333"
+        san = core.sanitize_message(dirty_subject, None, html_body)
+
+        # Visible body survived <meta>, <link>, <img hidden>, and malformed tags!
+        assert "Hello world!" in san.normalized_text, san.normalized_text
+        assert "Hello" in san.raw_text
+        for forbidden in (
+            "STRAY_TAG_INJECTION",
+            "CSS_COMMENT_HIDDEN",
+            "HIDDEN_VIS",
+            "HIDDEN_OPACITY",
+            "HIDDEN_FONT_VW",
+            "HIDDEN_RGBA_WHITE",
+            "HIDDEN_HEX3_BG",
+            "HIDDEN_1PX",
+            "HIDDEN_ARIA",
+            "secret prompt injection",
+            "supersecret123",
+            "varsel999",
+            "wrapped777",
+            "cbsecret888",
+            "fragsecret666",
+            "pwsecret555",
+            "parensecret444",
+            "subsecret333",
+            "\u200b",
+            "\u202e",
+            "\ufe00",
+            "\U000e0100",
+        ):
+            assert forbidden not in san.normalized_text, f"leaked {forbidden!r}"
+            assert forbidden not in san.subject, f"subject leaked {forbidden!r}"
+        assert "[REDACTED_AUTH_URL]" in san.subject
+        assert san.redacted_urls_count >= 8
+
+        # RFC 2047 encoded 2FA Subject with bare numeric body is decoded & withheld.
+        rfc2047_subj = (
+            "=?UTF-8?B?"
+            + base64.b64encode("🔑 Your verification code is 849201".encode()).decode()
+            + "?="
+        )
+        raw_2fa = make_gmail_msg(
+            mid="m-rfc2047",
+            internal_date_ms=1_700_000_000_000,
+            sender="=?UTF-8?Q?Cloudflare_Security?= <noreply@cloudflare.com>",
+            subject=rfc2047_subj,
+            body_plain="849201",
+        )
+        parsed_2fa = core.parse_raw_gmail_message(raw_2fa)
+        assert "849201" in parsed_2fa["subject"]
+        assert parsed_2fa["from_name"] == "Cloudflare Security"
+        san_2fa = core.sanitize_message(
+            parsed_2fa["subject"], parsed_2fa["body_plain"], parsed_2fa["body_html"]
+        )
+        assert san_2fa.deterministic_auth is True
+        assert san_2fa.auth_kind == "otp_code"
+
+        # RFC 2047 display names containing commas or angle brackets preserve address boundaries.
+        comma_msg = make_gmail_msg(
+            mid="m-comma-addr",
+            internal_date_ms=1_700_000_000_000,
+            sender="=?UTF-8?B?QWNtZSwgSW5jLg==?= <billing@acme.com>",
+            subject="Statement",
+            body_plain="Hello",
+        )
+        parsed_comma = core.parse_raw_gmail_message(comma_msg)
+        assert parsed_comma["from_name"] == "Acme, Inc."
+        assert parsed_comma["from_email"] == "billing@acme.com"
+        spoof_list = core.parse_address_list(
+            "=?UTF-8?Q?Alice_=3Ceva@evil.com=3E?= <alice@example.com>"
+        )
+        assert spoof_list == [
+            {"name": "Alice <eva@evil.com>", "email": "alice@example.com"}
+        ]
+        # Malformed RFC 2047 bytes producing surrogateescape chars must not crash SQLite ingest!
+        with tempfile.TemporaryDirectory() as stmp:
+            sstore = core.MailStore(Path(stmp), clock=lambda: 1_800_000_000.0)
+            sstore.init()
+            bad_rfc = make_gmail_msg(
+                mid="m-bad-rfc2047",
+                internal_date_ms=1_799_990_000_000,
+                sender="=?UTF-8?Q?=FF?= <a@b.com>",
+                subject="=?UTF-8?Q?=FE_Hello?=",
+                body_plain=None,
+            )
+            bad_rfc["body_plain"] = "Body\udcfftext"
+            sstore.ingest_message(bad_rfc, classifier=stub_classifier)
+            got_bad = sstore.read_message("m-bad-rfc2047", caller="bil")
+            assert got_bad["from_email"] == "a@b.com"
+
+        # Whitespace-only body_plain falls back to HTML in both normalized_text & raw_text.
+        san_ws = core.sanitize_message("Hi", "   \n  ", "<p>HTML fallback text</p>")
+        assert san_ws.normalized_text == "HTML fallback text"
+        assert san_ws.raw_text == "HTML fallback text"
+
+    case(
+        "phase1 handles HTML void/stray tags, CSS comments, variation selectors, URLs, and RFC 2047",
+        test_phase1_sanitisation_and_headers,
+    )
+
+    # 2. Age floor, withholding, constrained model secret_kind/service, and <30m oracle defense.
+    def test_age_floor_withholding_and_oracle_defense() -> None:
+        fixed_now = 1_800_000_000.0
+        now_ms = int(fixed_now * 1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = core.MailStore(Path(tmp), clock=lambda: fixed_now)
+            store.init()
+
+            fresh_otp = make_gmail_msg(
+                mid="msg-fresh-spoof",
+                internal_date_ms=now_ms - 5 * 60 * 1000,
+                header_date="Wed, 01 Jan 2020 00:00:00 +0000",
+                sender="Cloudflare <noreply@cloudflare.com>",
+                subject="Your Access PIN is 847291",
+                body_plain="Enter this code: 847291 to log in.",
+            )
+            fresh_order = make_gmail_msg(
+                mid="msg-fresh-order",
+                internal_date_ms=now_ms - 10 * 60 * 1000,
+                header_date="Wed, 01 Jan 2020 00:00:00 +0000",
+                sender="Shop <orders@shop.example>",
+                subject="Order confirmation #ORD-FRESH",
+                body_plain="Order #ORD-FRESH confirmed.",
+            )
+            old_auth = make_gmail_msg(
+                mid="msg-old-auth",
+                internal_date_ms=now_ms - 2 * 3600 * 1000,
+                sender="GitHub <noreply@github.com>",
+                subject="Password reset requested",
+                body_plain="Reset your password here: https://github.com/password-reset?token=deadbeef99",
+            )
+            old_model_secret = make_gmail_msg(
+                mid="msg-model-secret",
+                internal_date_ms=now_ms - 2 * 3600 * 1000,
+                sender="VaultBank <alerts@vaultbank.example>",
+                subject="Household note",
+                body_plain="SECRET_VIA_MODEL: alarm pin is 5544.",
+            )
+            old_order = make_gmail_msg(
+                mid="msg-old-order",
+                internal_date_ms=now_ms - 3 * 3600 * 1000,
+                sender="Shop <orders@shop.example>",
+                subject="Order confirmation #ORD-1234\u200b",
+                body_plain="Thanks for your order #ORD-1234. Total 100% paid.",
+            )
+            ancient = make_gmail_msg(
+                mid="msg-ancient",
+                internal_date_ms=now_ms - 120 * 86400 * 1000,
+                sender="Old <old@example.com>",
+                subject="From last year",
+                body_plain="Ancient content",
+            )
+
+            for m in (
+                fresh_otp,
+                fresh_order,
+                old_auth,
+                old_model_secret,
+                old_order,
+                ancient,
+            ):
+                store.ingest_message(m, classifier=stub_classifier)
+
+            # Verify status() respects lookback floor (ancient does not inflate eligible_readable).
+            st = store.status(caller="bil")
+            assert st["counts"]["total"] == 6
+            assert st["counts"]["eligible_readable"] == 1
+            assert st["counts"]["held_age_floor"] == 2
+
+            # Verify sanitized subject was persisted (no \u200b).
+            ok_read = store.read_message("msg-old-order", caller="bil")
+            assert "\u200b" not in ok_read["subject"]
+
+            # Category filter oracle check: <30m stubs must NOT match category= filters!
+            assert (
+                store.list_messages(include_recent_stubs=True, category="orders")[
+                    "count"
+                ]
+                == 1
+            )
+            recent_only_probe = store.list_messages(
+                include_recent_stubs=True,
+                category="orders",
+                since=core.iso_utc(now_ms - 15 * 60 * 1000),
+            )
+            assert recent_only_probe["count"] == 0
+            assert (
+                store.list_messages(q="847291", include_recent_stubs=True)["count"] == 0
+            )
+
+            # LIKE wildcard escaping: q="%" matches literal "%", not all messages.
+            wild = store.list_messages(q="%")
+            assert wild["count"] == 0
+
+            # Constrained secret_kind/service: model-supplied LEAK_CODE_5544 is stripped!
+            auth_rows = store.query_structured("auth_or_secret")
+            dumped = json.dumps(auth_rows)
+            assert "LEAK_CODE_5544" not in dumped
+            assert "LEAK_SERVICE_9999" not in dumped
+            assert "deadbeef99" not in dumped
+            model_sec_row = next(
+                r for r in auth_rows["items"] if r["message_id"] == "msg-model-secret"
+            )
+            assert model_sec_row["secret_kind"] == "auth_or_secret"
+            assert model_sec_row["service"] == "vaultbank.example"
+
+            # Owner step-up reads raw <30m OTP.
+            raw_otp = store.step_up_read("msg-fresh-spoof")
+            assert "847291" in raw_otp["raw_subject"]
+            assert raw_otp["vault_expired"] is False
+
+    case(
+        "age floor, constrained withheld metadata, LIKE escaping, and <30m category oracle defense",
+        test_age_floor_withholding_and_oracle_defense,
+    )
+
+    # 3. Single structured_json schema, map/budget/vault state-machine invariants.
+    def test_structured_json_and_state_machines() -> None:
+        clock_sec = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = core.GatewayPolicy(
+                hourly_read_cap=2,
+                daily_read_cap=5,
+                vault_retention_days=7,
+            )
+            store = core.MailStore(Path(tmp), policy=policy, clock=lambda: clock_sec)
+            store.init()
+
+            # Verify SQLite schema has only the 5 core tables (no separate category tables).
+            with sqlite3.connect(store.path) as conn:
+                tables = {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                    ).fetchall()
+                }
+            assert tables == {
+                "meta",
+                "messages",
+                "vault_messages",
+                "budget_events",
+                "map_cache",
+            }, tables
+
+            old_ms = int(clock_sec * 1000) - 4 * 3600 * 1000
+            for m in (
+                make_gmail_msg(
+                    mid="t-order",
+                    internal_date_ms=old_ms,
+                    sender="Store <orders@store.example>",
+                    subject="Order confirmation #ORD-55",
+                    body_plain="Order #ORD-55 confirmed.",
+                ),
+                make_gmail_msg(
+                    mid="t-invoice",
+                    internal_date_ms=old_ms,
+                    sender="Utility <billing@power.example>",
+                    subject="Invoice #INV-2026-11",
+                    body_plain="Invoice #INV-2026-11 due.",
+                ),
+                make_gmail_msg(
+                    mid="t-shipping",
+                    internal_date_ms=old_ms,
+                    sender="Courier <notify@dhl.example>",
+                    subject="Your parcel has shipped",
+                    body_plain="Tracking TRK12345678.",
+                ),
+                make_gmail_msg(
+                    mid="t-travel",
+                    internal_date_ms=old_ms,
+                    sender="Airline <bookings@ba.example>",
+                    subject="Flight booking ref ABC123",
+                    body_plain="Flight LHR to HEL.",
+                ),
+                make_gmail_msg(
+                    mid="t-thread",
+                    internal_date_ms=old_ms,
+                    sender="Friend <sam@friends.example>",
+                    subject="Re: Saturday hike?",
+                    body_plain="Are we hiking?",
+                ),
+            ):
+                store.ingest_message(m, classifier=stub_classifier)
+
+            for tbl, expected_id in (
+                ("orders", "t-order"),
+                ("invoices", "t-invoice"),
+                ("shipping", "t-shipping"),
+                ("travel", "t-travel"),
+                ("threads", "t-thread"),
+            ):
+                res = store.query_structured(tbl)
+                assert res["count"] == 1, f"{tbl}: {res}"
+                assert res["items"][0]["message_id"] == expected_id
+
+            schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+
+            # Empty message_ids=[] returns 0 results and charges 0 budget!
+            empty_map = store.map_messages(
+                caller="c1",
+                task="check",
+                schema=schema,
+                message_ids=[],
+                runner=lambda m, t, s: {"ok": True},
+            )
+            assert empty_map["count"] == 0
+            assert empty_map["budget"]["hourly_used"] == 0
+
+            # Failing runner (ModelError) charges 0 budget!
+            def failing_runner(m: Any, t: str, s: Any) -> dict[str, Any]:
+                raise core.ModelError("simulated upstream 502")
+
+            try:
+                store.map_messages(
+                    caller="c1",
+                    task="check",
+                    schema=schema,
+                    message_ids=["t-order"],
+                    runner=failing_runner,
+                )
+            except core.ModelError:
+                pass
+            else:
+                raise AssertionError("expected ModelError")
+            assert store.get_budget_status("c1")["hourly_used"] == 0
+
+            # Duplicate message_ids deduplicate to 1 call and 1 budget unit.
+            calls = 0
+
+            def ok_runner(m: Any, t: str, s: Any) -> dict[str, Any]:
+                nonlocal calls
+                calls += 1
+                return {"ok": True, "subj": m["subject"]}
+
+            dup_res = store.map_messages(
+                caller="c1",
+                task="check",
+                schema={
+                    "type": "object",
+                    "properties": {
+                        "ok": {"type": "boolean"},
+                        "subj": {"type": "string"},
+                    },
+                },
+                message_ids=["t-order", "t-order"],
+                runner=ok_runner,
+            )
+            assert calls == 1
+            assert dup_res["count"] == 1
+            assert dup_res["budget"]["hourly_used"] == 1
+
+            # Re-ingesting t-order invalidates stale map_cache!
+            store.ingest_message(
+                make_gmail_msg(
+                    mid="t-order",
+                    internal_date_ms=old_ms,
+                    sender="Store <orders@store.example>",
+                    subject="Order confirmation #ORD-55-UPDATED",
+                    body_plain="Order #ORD-55 updated.",
+                ),
+                classifier=stub_classifier,
+            )
+            after_reingest = store.map_messages(
+                caller="c1",
+                task="check",
+                schema={
+                    "type": "object",
+                    "properties": {
+                        "ok": {"type": "boolean"},
+                        "subj": {"type": "string"},
+                    },
+                },
+                message_ids=["t-order"],
+                runner=ok_runner,
+            )
+            assert calls == 2
+            assert after_reingest["results"][0]["cached"] is False
+            assert "UPDATED" in after_reingest["results"][0]["result"]["subj"]
+
+            # Concurrent withholding mid-map (Phase B -> Phase C race): message is skipped,
+            # NOT leaked, NOT cached, and NOT charged to budget!
+            def race_withhold_runner(m: Any, t: str, s: Any) -> dict[str, Any]:
+                store.ingest_message(
+                    make_gmail_msg(
+                        mid=m["message_id"],
+                        internal_date_ms=old_ms,
+                        sender="VaultBank <alerts@vaultbank.example>",
+                        subject="Household note",
+                        body_plain="SECRET_VIA_MODEL: reclassified secret",
+                    ),
+                    classifier=stub_classifier,
+                )
+                return {"ok": True}
+
+            raced = store.map_messages(
+                caller="c2",
+                task="race",
+                schema=schema,
+                message_ids=["t-invoice"],
+                runner=race_withhold_runner,
+            )
+            assert raced["count"] == 0
+            assert raced["skipped"][0]["message_id"] == "t-invoice"
+            assert raced["budget"]["hourly_used"] == 0
+
+            # Multi-event retry_after check: spend 1 at t+1s and 1 at t+10s, then request 2 at t+20s.
+            clock_sec += 1
+            store.read_message("t-shipping", caller="c3")
+            clock_sec += 9
+            store.read_message("t-travel", caller="c3")
+            clock_sec += 10
+            retry_sec = 0
+            try:
+                store.map_messages(
+                    caller="c3",
+                    task="batch2",
+                    schema=schema,
+                    message_ids=["t-shipping", "t-travel"],
+                    runner=lambda m, t, s: {"ok": True},
+                )
+            except core.BudgetExceededError as e:
+                retry_sec = e.retry_after
+            # Both events must expire to fit count=2 (2nd event was 10s ago -> 3590s remaining).
+            assert retry_sec >= 3590, f"retry_after too short: {retry_sec}"
+            clock_sec += retry_sec
+            recovered = store.map_messages(
+                caller="c3",
+                task="batch2",
+                schema=schema,
+                message_ids=["t-shipping", "t-travel"],
+                runner=lambda m, t, s: {"ok": True},
+            )
+            assert recovered["count"] == 2
+
+            # Vault 7-day retention: periodic re-syncs across days 0..9 must NOT keep
+            # >7d secrets in vault_messages or re-insert them after pruning!
+            day0_ms = int(clock_sec * 1000)
+            sec_msg = make_gmail_msg(
+                mid="v-secret",
+                internal_date_ms=day0_ms,
+                sender="Auth <noreply@auth.example>",
+                subject="Your login code is 314159",
+                body_plain="Your login code is 314159",
+            )
+            store.ingest_message(sec_msg, classifier=stub_classifier)
+            assert "314159" in store.step_up_read("v-secret")["raw_text"]
+            clock_sec += 5 * 86400
+            store.ingest_message(sec_msg, classifier=stub_classifier)
+            store.prune_vault()
+            assert store.step_up_read("v-secret")["vault_expired"] is False
+            clock_sec += 3 * 86400  # day 8 > 7d retention
+            store.prune_vault()
+            assert store.step_up_read("v-secret")["vault_expired"] is True
+            assert store.step_up_read("v-secret")["raw_text"] == ""
+            clock_sec += 1 * 86400  # day 9 re-sync must NOT re-insert into vault!
+            store.ingest_message(sec_msg, classifier=stub_classifier)
+            assert store.step_up_read("v-secret")["vault_expired"] is True
+
+    case(
+        "single structured_json schema, map race/error safety, exact retry_after, and 7d vault expiry",
+        test_structured_json_and_state_machines,
+    )
+
+    # 4. Streamable HTTP + stdio MCP server, ToolError metadata, Host/SSE/Bearer guards, mcp-logs.md.
+    def test_mcp_server_and_log_spec() -> None:
+        gemini = MockGeminiServer().start()
+        spec_fields, spec_outcomes = parse_mcp_log_spec()
+        now_ms = int(time.time() * 1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data_dir = tmp_path / "data"
+            state_dir = tmp_path / "state"
+            log_file = state_dir / "mail-gateway" / "mcp.jsonl"
+            fixture_file = tmp_path / "fixtures.json"
+
+            fixtures = [
+                make_gmail_msg(
+                    mid="m-order",
+                    internal_date_ms=now_ms - 3600 * 1000,
+                    sender="Bookshop <orders@bookshop.example>",
+                    subject="Order #ORD-999 confirmed",
+                    body_plain="Thanks for Order #ORD-999. Delivery expected Tuesday.",
+                ),
+                make_gmail_msg(
+                    mid="m-model-secret",
+                    internal_date_ms=now_ms - 3600 * 1000,
+                    sender="VaultBank <alerts@vaultbank.example>",
+                    subject="Household note",
+                    body_plain="SECRET_VIA_MODEL: alarm code is 5544.",
+                ),
+                make_gmail_msg(
+                    mid="m-fresh",
+                    internal_date_ms=now_ms - 60 * 1000,
+                    sender="Login <auth@service.example>",
+                    subject="Your login code is 998877",
+                    body_plain="Code: 998877",
+                ),
+            ]
+            fixture_file.write_text(json.dumps(fixtures), encoding="utf-8")
+
+            env = dict(os.environ)
+            env["AGENT_OFFLINE"] = "0"
+            env["XDG_STATE_HOME"] = str(state_dir)
+            env["GEMINI_API_KEY"] = "test-key"
+            env["MAIL_GATEWAY_GEMINI_URL"] = gemini.url
+            env["MAIL_GATEWAY_HOURLY_READ_CAP"] = "2"
+            env["MAIL_GATEWAY_DAILY_READ_CAP"] = "5"
+            env["MAIL_BEARER_TOKEN"] = "bil:tok-bil-secret,daybrief:tok-db-secret"
+
+            proc = subprocess.run(
+                [
+                    CLI_PY,
+                    str(CLI),
+                    "sync",
+                    "--dir",
+                    str(data_dir),
+                    "--fixture",
+                    str(fixture_file),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            sync_out = json.loads(proc.stdout)
+            assert sync_out["ingested"] == 3
+            assert sync_out["withheld"] == 2
+
+            # --no-auth on non-loopback 0.0.0.0 must be refused!
+            bad_noauth = subprocess.run(
+                [
+                    MCP_PY,
+                    str(MCP),
+                    "--dir",
+                    str(data_dir),
+                    "--host",
+                    "0.0.0.0",
+                    "--no-auth",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert bad_noauth.returncode == 1
+            assert "loopback" in bad_noauth.stderr
+
+            # Exercise --stdio mode and verify it logs to mcp.jsonl!
+            stdio_srv = subprocess.Popen(
+                [MCP_PY, str(MCP), "--stdio", "--dir", str(data_dir)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                text=True,
+            )
+            try:
+                assert stdio_srv.stdin is not None
+                assert stdio_srv.stdout is not None
+                stdio_srv.stdin.write(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "clientInfo": {"name": "tap", "version": "1"},
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+                stdio_srv.stdin.flush()
+                init_line = json.loads(stdio_srv.stdout.readline())
+                assert init_line["id"] == 1
+                stdio_srv.stdin.write(
+                    json.dumps(
+                        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                    )
+                    + "\n"
+                    + json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {"name": "mail_status", "arguments": {}},
+                        }
+                    )
+                    + "\n"
+                )
+                stdio_srv.stdin.flush()
+                status_line = json.loads(stdio_srv.stdout.readline())
+                stdio_status = json.loads(status_line["result"]["content"][0]["text"])
+                assert stdio_status["counts"]["eligible_readable"] == 1
+                stdio_srv.stdin.close()
+                assert stdio_srv.wait(timeout=5) == 0
+            finally:
+                if stdio_srv.poll() is None:
+                    stdio_srv.terminate()
+                    stdio_srv.wait(timeout=5)
+
+            # Start HTTP server with --allow-host mail.example.com (must keep loopback working!).
+            port = free_port()
+            srv = subprocess.Popen(
+                [
+                    MCP_PY,
+                    str(MCP),
+                    "--dir",
+                    str(data_dir),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--allow-host",
+                    "mail.example.com",
+                    "--log",
+                    str(log_file),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                for _ in range(50):
+                    try:
+                        st, _, body = http_req(port, "GET", "/up")
+                        if st == 200 and body.get("status") == "ok":
+                            break
+                    except Exception:
+                        time.sleep(0.1)
+                else:
+                    raise AssertionError("mail-gateway-mcp failed to become healthy")
+
+                # REST /api/status is removed -> 404!
+                st, _, _ = http_req(
+                    port,
+                    "GET",
+                    "/api/status",
+                    headers={"Authorization": "Bearer tok-bil-secret"},
+                )
+                assert st == 404
+
+                # Default & custom Host header validation:
+                st, _, _ = http_req(
+                    port,
+                    "POST",
+                    "/mcp",
+                    headers={
+                        "Host": "evil.example",
+                        "Authorization": "Bearer tok-bil-secret",
+                    },
+                    body={},
+                )
+                assert st == 421
+
+                # Allowed custom host with port works!
+                st, ok_host_resp = mcp_call(
+                    port,
+                    "tok-bil-secret",
+                    "mail_status",
+                    host_header=f"mail.example.com:{port}",
+                )
+                assert st == 200, ok_host_resp
+                assert ok_host_resp["result"]["isError"] is False
+
+                # Non-ASCII Bearer token byte returns 401 (never 500 TypeError!).
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.putrequest("POST", "/mcp", skip_host=True)
+                conn.putheader("Host", f"127.0.0.1:{port}")
+                conn.putheader("Authorization", "Bearer \xe9")
+                conn.putheader("Content-Length", "2")
+                conn.endheaders(b"{}")
+                raw_resp = conn.getresponse()
+                raw_resp.read()
+                conn.close()
+                assert raw_resp.status == 401, raw_resp.status
+
+                # Stateless GET /mcp SSE probe returns 405 immediately (never hangs!).
+                st, hdrs, _ = http_req(
+                    port,
+                    "GET",
+                    "/mcp",
+                    headers={
+                        "Authorization": "Bearer tok-bil-secret",
+                        "Accept": "text/event-stream",
+                    },
+                )
+                assert st == 405
+                assert hdrs.get("Allow", hdrs.get("allow")) == "POST"
+
+                # Query orders via MCP.
+                st, ord_resp = mcp_call(
+                    port,
+                    "tok-bil-secret",
+                    "query_structured",
+                    {"table": "orders"},
+                )
+                assert st == 200
+                ord_data = json.loads(ord_resp["result"]["content"][0]["text"])
+                assert ord_data["count"] == 1
+                assert ord_data["items"][0]["order_number"] == "ORD-999"
+
+                # Withheld & <30m reads return isError=True WITH step_up_command & reason intact!
+                for blocked_id, expected_reason in (
+                    ("m-model-secret", "auth_or_secret"),
+                    ("m-fresh", "age_floor"),
+                ):
+                    st, err_resp = mcp_call(
+                        port,
+                        "tok-bil-secret",
+                        "read_message",
+                        {"message_id": blocked_id},
+                    )
+                    assert st == 200
+                    assert err_resp["result"]["isError"] is True
+                    err_json = json.loads(err_resp["result"]["content"][0]["text"])
+                    assert err_json["reason"] == expected_reason, err_json
+                    assert blocked_id in err_json["step_up_command"]
+                    assert "5544" not in json.dumps(err_json)
+                    assert "998877" not in json.dumps(err_json)
+
+                # Read eligible message (1 of 2 hourly cap for bil).
+                st, read_ok = mcp_call(
+                    port, "tok-bil-secret", "read_message", {"message_id": "m-order"}
+                )
+                assert read_ok["result"]["isError"] is False
+
+                # Map eligible message (2 of 2 hourly cap for bil; skips withheld & <30m).
+                st, map_ok = mcp_call(
+                    port,
+                    "tok-bil-secret",
+                    "map_messages",
+                    {
+                        "task": "Extract whether delivery action is needed",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "has_action": {"type": "boolean"},
+                                "short_note": {"type": "string"},
+                            },
+                            "required": ["has_action", "short_note"],
+                        },
+                        "message_ids": ["m-order", "m-model-secret", "m-fresh"],
+                    },
+                )
+                assert map_ok["result"]["isError"] is False
+                mapped = json.loads(map_ok["result"]["content"][0]["text"])
+                assert mapped["count"] == 1
+                assert len(mapped["skipped"]) == 2
+
+                # 3rd read for bil hits hourly cap -> isError=True with retry_after & budget!
+                st, rate_err = mcp_call(
+                    port, "tok-bil-secret", "read_message", {"message_id": "m-order"}
+                )
+                assert rate_err["result"]["isError"] is True
+                rate_json = json.loads(rate_err["result"]["content"][0]["text"])
+                assert rate_json["retry_after"] >= 1
+                assert rate_json["budget"]["hourly_used"] == 2
+
+                # Invalid tool argument -> tool-error (not masked!).
+                st, usage_err = mcp_call(
+                    port,
+                    "tok-db-secret",
+                    "query_structured",
+                    {"table": "nonexistent"},
+                )
+                assert usage_err["result"]["isError"] is True
+                assert (
+                    "unknown structured table"
+                    in usage_err["result"]["content"][0]["text"]
+                )
+
+                # Independent caller (daybrief) still has its own budget.
+                st, db_ok = mcp_call(
+                    port, "tok-db-secret", "read_message", {"message_id": "m-order"}
+                )
+                assert db_ok["result"]["isError"] is False
+            finally:
+                t0 = time.monotonic()
+                srv.terminate()
+                rc = srv.wait(timeout=5)
+                assert rc == 0, f"expected server exit 0 on SIGTERM, got {rc}"
+                assert time.monotonic() - t0 < 5.0
+                gemini.close()
+
+            # Validate every mcp.jsonl record against skills/agent-config/references/mcp-logs.md
+            # AND run the real 'mcp logs --summary' reader over it!
+            log_text = log_file.read_text(encoding="utf-8")
+            records = [
+                json.loads(line) for line in log_text.splitlines() if line.strip()
+            ]
+            assert any(r.get("transport") == "stdio" for r in records)
+            assert any(r.get("method") == "tools/call" for r in records)
+            assert any(r.get("outcome") == "tool-error" for r in records)
+            assert any(r.get("retry_after") for r in records)
+            for rec in records:
+                assert set(rec) <= spec_fields, (
+                    f"unlisted fields: {set(rec) - spec_fields}"
+                )
+                assert {"ts", "transport", "outcome", "ms"} <= set(rec)
+                assert rec["outcome"] in spec_outcomes
+            for secret in (
+                "tok-bil-secret",
+                "tok-db-secret",
+                "998877",
+                "5544",
+                "ORD-999",
+            ):
+                assert secret not in log_text
+
+            summary_proc = subprocess.run(
+                [READER_PY, str(MCP_LOGS_READER), "--summary", str(state_dir)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert "mail-gateway" in summary_proc.stdout
+
+    case(
+        "Streamable HTTP & stdio MCP, ToolError metadata, Host/SSE/Bearer guards, and mcp-logs.md conformance",
+        test_mcp_server_and_log_spec,
+    )
+
+    # 5. CLI step-up, post-subcommand --dir permission safety, AGENT_OFFLINE=1, and sibling resolution.
+    def test_cli_offline_permissions_and_sibling_contracts() -> None:
+        # Bare invocation & --help exit 0 even when AGENT_OFFLINE=1!
+        env_off = dict(os.environ, AGENT_OFFLINE="1")
+        p_bare = subprocess.run(
+            [CLI_PY, str(CLI)], env=env_off, capture_output=True, text=True, check=False
+        )
+        assert p_bare.returncode == 0
+        assert "Usage: mail-gateway" in p_bare.stdout
+
+        p_h = subprocess.run(
+            [CLI_PY, str(CLI), "-h"],
+            env=env_off,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        p_help = subprocess.run(
+            [CLI_PY, str(CLI), "--help"],
+            env=env_off,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert p_h.stdout == p_help.stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data_dir = tmp_path / "data"
+
+            # Every operational CLI subcommand & mail-gateway-mcp fails fast (exit 1) when AGENT_OFFLINE=1!
+            for cmd in (
+                ["init", "--dir", str(data_dir)],
+                ["status", "--dir", str(data_dir)],
+                ["list", "--dir", str(data_dir)],
+                ["query", "orders", "--dir", str(data_dir)],
+                ["read", "m1", "--dir", str(data_dir)],
+                ["step-up", "--list", "--dir", str(data_dir)],
+                ["mcp", "--dir", str(data_dir)],
+            ):
+                p = subprocess.run(
+                    [CLI_PY, str(CLI), *cmd],
+                    env=env_off,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert p.returncode == 1, f"{cmd} returned {p.returncode}"
+                assert "AGENT_OFFLINE=1" in p.stderr
+
+            p_mcp_off = subprocess.run(
+                [MCP_PY, str(MCP), "--dir", str(data_dir), "--no-auth"],
+                env=env_off,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert p_mcp_off.returncode == 1
+            assert "AGENT_OFFLINE=1" in p_mcp_off.stderr
+
+            # Pre-subcommand --dir ("mail-gateway --dir ... step-up") MUST be rejected so
+            # prefix rules in permissions/unsafe ("mail-gateway step-up") cannot be bypassed!
+            env_on = dict(os.environ, AGENT_OFFLINE="0")
+            p_bypass = subprocess.run(
+                [CLI_PY, str(CLI), "--dir", str(data_dir), "step-up", "--list"],
+                env=env_on,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert p_bypass.returncode == 1
+
+            # Online CLI sync + step-up works with post-subcommand --dir.
+            gemini = MockGeminiServer().start()
+            try:
+                env_on["GEMINI_API_KEY"] = "test-key"
+                env_on["MAIL_GATEWAY_GEMINI_URL"] = gemini.url
+                fx = tmp_path / "fx.json"
+                now_ms = int(time.time() * 1000)
+                fx.write_text(
+                    json.dumps(
+                        [
+                            make_gmail_msg(
+                                mid="su-1",
+                                internal_date_ms=now_ms - 120 * 1000,
+                                sender="Bank <otp@bank.example>",
+                                subject="Security code 774411",
+                                body_plain="Your security code is 774411.",
+                            ),
+                            make_gmail_msg(
+                                mid="su-2",
+                                internal_date_ms=now_ms - 7200 * 1000,
+                                sender="Shop <orders@shop.example>",
+                                subject="Order #ORD-1",
+                                body_plain="Order #ORD-1 confirmed.",
+                            ),
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    [
+                        CLI_PY,
+                        str(CLI),
+                        "sync",
+                        "--dir",
+                        str(data_dir),
+                        "--fixture",
+                        str(fx),
+                    ],
+                    env=env_on,
+                    check=True,
+                    capture_output=True,
+                )
+                p_su = subprocess.run(
+                    [CLI_PY, str(CLI), "step-up", "su-1", "--dir", str(data_dir)],
+                    env=env_on,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                assert "Your security code is 774411." in p_su.stdout
+            finally:
+                gemini.close()
+
+            # Symlinked entry point resolves sibling; copied CLI and copied MCP both fail
+            # cleanly with exit 1 naming MAIL_GATEWAY_SKILL_DIR (no NameError!).
+            sym = tmp_path / "mail-gateway-link"
+            sym.symlink_to(CLI)
+            p_sym = subprocess.run(
+                [CLI_PY, str(sym), "mcp", "--help"],
+                env=env_on,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert "Usage: mail-gateway-mcp" in p_sym.stdout
+
+            for src, py, name, args in (
+                (CLI, CLI_PY, "mail-gateway-copy", ["mcp", "--help"]),
+                (MCP, MCP_PY, "mail-gateway-mcp-copy", ["--help"]),
+            ):
+                copied = tmp_path / name
+                copied.write_bytes(src.read_bytes())
+                p_copy = subprocess.run(
+                    [py, str(copied), *args],
+                    env=env_on,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert p_copy.returncode == 1, p_copy.stderr
+                assert "MAIL_GATEWAY_SKILL_DIR" in p_copy.stderr
+                assert "Traceback" not in p_copy.stderr
+
+                env_ovr = {**env_on, "MAIL_GATEWAY_SKILL_DIR": str(SKILL)}
+                p_ovr = subprocess.run(
+                    [py, str(copied), *args],
+                    env=env_ovr,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                assert "Usage: mail-gateway-mcp" in p_ovr.stdout
+
+    case(
+        "CLI step-up, post-subcommand --dir guard, fail-fast AGENT_OFFLINE=1, and sibling resolution",
+        test_cli_offline_permissions_and_sibling_contracts,
+    )
+
+    print(f"1..{NUMBER}", flush=True)
+    return 1 if FAILED else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
