@@ -553,12 +553,18 @@ class MockGeminiServer:
                         "short_note": f"mapped:{len(text)}",
                     }
 
+                result_text = json.dumps(result)
+                prompt_tokens = max(1, len(text.split()))
+                cand_tokens = max(1, len(result_text.split()))
                 self._send_json(
                     200,
                     {
-                        "candidates": [
-                            {"content": {"parts": [{"text": json.dumps(result)}]}}
-                        ]
+                        "candidates": [{"content": {"parts": [{"text": result_text}]}}],
+                        "usageMetadata": {
+                            "promptTokenCount": prompt_tokens,
+                            "candidatesTokenCount": cand_tokens,
+                            "totalTokenCount": prompt_tokens + cand_tokens,
+                        },
                     },
                 )
 
@@ -1810,6 +1816,149 @@ def main() -> int:
     case(
         "Gemini Decisions API two-stage categorisation, fail-closed auth threshold, and Stage 2b skipping",
         test_decisions_api_two_stage_pipeline,
+    )
+
+    def test_incremental_sync_and_token_telemetry() -> None:
+        gemini = MockGeminiServer().start()
+        old_env = {
+            k: os.environ.get(k)
+            for k in (
+                "GEMINI_API_KEY",
+                "MAIL_GATEWAY_GEMINI_URL",
+                "MAIL_GATEWAY_DECISION_URL",
+                "AGENT_OFFLINE",
+            )
+        }
+        try:
+            os.environ["GEMINI_API_KEY"] = "test-key"
+            os.environ["MAIL_GATEWAY_GEMINI_URL"] = gemini.url
+            os.environ["MAIL_GATEWAY_DECISION_URL"] = gemini.decision_url
+            os.environ.pop("AGENT_OFFLINE", None)
+
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                store_dir = base / "store"
+                now_ms = int(time.time() * 1000)
+                fixture_path = base / "fixture.json"
+                fixture_items = [
+                    make_gmail_msg(
+                        mid="inc-order-1",
+                        internal_date_ms=now_ms - 3 * 3600 * 1000,
+                        sender="Orders <orders@bookshop.example>",
+                        subject="Order #ORD-999 confirmed",
+                        body_plain="Thanks for your order ORD-999 totalling £24.50.",
+                    ),
+                    make_gmail_msg(
+                        mid="inc-other-1",
+                        internal_date_ms=now_ms - 2 * 3600 * 1000,
+                        sender="News <news@digest.example>",
+                        subject="Weekly roundup",
+                        body_plain="Here are this week's top links.",
+                    ),
+                ]
+                fixture_path.write_text(json.dumps(fixture_items), encoding="utf-8")
+
+                store = core.MailStore(store_dir)
+                # 1. First sync ingests both messages and records token telemetry.
+                out1 = core.sync_from_fixture(store, fixture_path)
+                assert out1["ingested"] == 2
+                assert out1["skipped"] == 0
+                u1 = out1["usage"]
+                assert u1["decisions_calls"] == 2
+                assert u1["decisions_input_tokens"] > 0
+                assert u1["decisions_output_tokens"] == 0
+                assert u1["extract_calls"] == 1
+                assert u1["extract_input_tokens"] > 0
+                assert u1["extract_output_tokens"] > 0
+                assert (
+                    u1["total_input_tokens"]
+                    == u1["decisions_input_tokens"] + u1["extract_input_tokens"]
+                )
+                assert u1["total_output_tokens"] == u1["extract_output_tokens"]
+
+                st1 = store.status()
+                assert st1["last_sync_count"] == 2
+                assert st1["last_sync_skipped"] == 0
+                assert st1["last_sync_usage"] == u1
+                assert st1["usage"]["decisions_calls"] == 2
+                assert st1["usage"]["extract_calls"] == 1
+
+                # 2. Second sync without --reclassify skips both with zero API calls.
+                calls_before = len(gemini.calls)
+                out2 = core.sync_from_fixture(store, fixture_path)
+                assert out2["ingested"] == 0
+                assert out2["skipped"] == 2
+                assert len(gemini.calls) == calls_before
+                assert out2["usage"]["decisions_calls"] == 0
+                assert out2["usage"]["extract_calls"] == 0
+                assert out2["usage"]["total_input_tokens"] == 0
+
+                st2 = store.status()
+                assert st2["last_sync_count"] == 0
+                assert st2["last_sync_skipped"] == 2
+                assert st2["usage"]["decisions_calls"] == 2
+                assert st2["usage"]["extract_calls"] == 1
+
+                # 3. Sync with reclassify=True re-runs classification and accumulates usage.
+                out3 = core.sync_from_fixture(store, fixture_path, reclassify=True)
+                assert out3["ingested"] == 2
+                assert out3["skipped"] == 0
+                assert out3["usage"]["decisions_calls"] == 2
+                assert out3["usage"]["extract_calls"] == 1
+                st3 = store.status()
+                assert st3["usage"]["decisions_calls"] == 4
+                assert st3["usage"]["extract_calls"] == 2
+                assert (
+                    st3["usage"]["decisions_input_tokens"]
+                    == u1["decisions_input_tokens"] * 2
+                )
+
+                # 4. map_messages records map usage on cache miss, not on cache hit.
+                schema = {
+                    "type": "object",
+                    "properties": {
+                        "has_action": {"type": "boolean"},
+                        "short_note": {"type": "string"},
+                    },
+                    "required": ["has_action", "short_note"],
+                }
+                m1 = store.map_messages(
+                    task="Check action",
+                    schema=schema,
+                    message_ids=["inc-order-1"],
+                    caller="cli",
+                )
+                assert len(m1["results"]) == 1
+                assert not m1["results"][0]["cached"]
+                st4 = store.status()
+                assert st4["usage"]["map_calls"] == 1
+                assert st4["usage"]["map_input_tokens"] > 0
+                assert st4["usage"]["map_output_tokens"] > 0
+
+                m2 = store.map_messages(
+                    task="Check action",
+                    schema=schema,
+                    message_ids=["inc-order-1"],
+                    caller="cli",
+                )
+                assert len(m2["results"]) == 1
+                assert m2["results"][0]["cached"]
+                st5 = store.status()
+                assert st5["usage"]["map_calls"] == 1
+                assert (
+                    st5["usage"]["map_input_tokens"] == st4["usage"]["map_input_tokens"]
+                )
+        finally:
+            gemini.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    case(
+        "Incremental sync skips existing messages, --reclassify forces re-run, and token telemetry accumulates",
+        test_incremental_sync_and_token_telemetry,
     )
 
     print(f"1..{NUMBER}", flush=True)

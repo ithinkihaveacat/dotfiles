@@ -44,6 +44,10 @@ interface (`mail-gateway-mcp`).
   `<data_dir>/config.toml`) can declare extra `bulk_labels` and custom `[tags]`
   (`tag = "description"`), which are evaluated as additional `noul` questions in
   the same Decisions API forward pass and filterable via `list --tag`.
+- **Incremental sync & token telemetry:** `mail-gateway sync` skips messages
+  already stored in SQLite by default (pass `--reclassify` to re-run
+  classification after changing `[tags]` or `bulk_labels`) and reports Gemini
+  call/token usage in both `sync` output and cumulative `status.usage`.
 - **Hard budgets:** Hourly and daily message-read caps and lookback caps are
   persisted in SQLite per caller.
 - **Owner step-up:** `mail-gateway step-up [--list | <message_id>]` reads the

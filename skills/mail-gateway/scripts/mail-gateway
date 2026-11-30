@@ -56,7 +56,7 @@ import tomllib
 
 if TYPE_CHECKING:
     import threading
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
 PROG = "mail-gateway"
 MCP_PROG = "mail-gateway-mcp"
@@ -1413,6 +1413,76 @@ def validate_map_schema(schema: Any, *, depth: int = 0) -> dict[str, Any]:
     return out
 
 
+USAGE_KEYS: tuple[str, ...] = (
+    "decisions_calls",
+    "decisions_input_tokens",
+    "decisions_output_tokens",
+    "extract_calls",
+    "extract_input_tokens",
+    "extract_output_tokens",
+    "map_calls",
+    "map_input_tokens",
+    "map_output_tokens",
+)
+
+
+def new_usage() -> dict[str, int]:
+    """Return a fresh zeroed Gemini token/call usage counter dict."""
+    return dict.fromkeys(USAGE_KEYS, 0)
+
+
+def _record_usage_delta(
+    sink: dict[str, int] | None,
+    *,
+    prefix: str,
+    input_tokens: int,
+    output_tokens: int,
+) -> None:
+    if sink is None:
+        return
+    calls_key = f"{prefix}_calls"
+    in_key = f"{prefix}_input_tokens"
+    out_key = f"{prefix}_output_tokens"
+    sink[calls_key] = sink.get(calls_key, 0) + 1
+    sink[in_key] = sink.get(in_key, 0) + max(0, input_tokens)
+    sink[out_key] = sink.get(out_key, 0) + max(0, output_tokens)
+
+
+def _int_field(mapping: Any, key: str) -> int:
+    if not isinstance(mapping, dict):
+        return 0
+    val = mapping.get(key)
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
+def format_usage_summary(
+    raw: dict[str, int], *, include_map: bool = True
+) -> dict[str, int]:
+    """Build a compact usage dict with total_input_tokens / total_output_tokens."""
+    keys = (
+        USAGE_KEYS
+        if include_map
+        else tuple(k for k in USAGE_KEYS if not k.startswith("map_"))
+    )
+    out = {k: max(0, int(raw.get(k, 0))) for k in keys}
+    out["total_input_tokens"] = (
+        out.get("decisions_input_tokens", 0)
+        + out.get("extract_input_tokens", 0)
+        + out.get("map_input_tokens", 0)
+    )
+    out["total_output_tokens"] = (
+        out.get("decisions_output_tokens", 0)
+        + out.get("extract_output_tokens", 0)
+        + out.get("map_output_tokens", 0)
+    )
+    return out
+
+
 def call_gemini_zero_tool(
     *,
     system_prompt: str,
@@ -1422,6 +1492,8 @@ def call_gemini_zero_tool(
     api_key: str | None = None,
     base_url: str | None = None,
     timeout: int = 30,
+    usage_sink: dict[str, int] | None = None,
+    usage_prefix: str = "extract",
 ) -> dict[str, Any]:
     """Call Gemini generateContent with zero tools and strict JSON schema."""
     require_online("Gemini API call")
@@ -1463,6 +1535,18 @@ def call_gemini_zero_tool(
     except json.JSONDecodeError as e:
         raise ModelError(f"model returned non-JSON response: {e}") from None
 
+    usage_meta = raw_resp.get("usageMetadata") if isinstance(raw_resp, dict) else None
+    in_tokens = _int_field(usage_meta, "promptTokenCount")
+    out_tokens = _int_field(usage_meta, "candidatesTokenCount") + _int_field(
+        usage_meta, "thoughtsTokenCount"
+    )
+    _record_usage_delta(
+        usage_sink,
+        prefix=usage_prefix,
+        input_tokens=in_tokens,
+        output_tokens=out_tokens,
+    )
+
     try:
         candidates = raw_resp["candidates"]
         text = candidates[0]["content"]["parts"][0]["text"]
@@ -1482,6 +1566,7 @@ def call_gemini_decisions(
     api_key: str | None = None,
     url: str | None = None,
     timeout: int = 30,
+    usage_sink: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Call Gemini Decisions API (v1beta/decisions) with zero output tokens."""
     require_online("Gemini Decisions API call")
@@ -1519,6 +1604,17 @@ def call_gemini_decisions(
 
     if not isinstance(raw_resp, dict):
         raise ModelError("decisions API response must be a JSON object")
+    raw_usage = raw_resp.get("usage")
+    in_tokens = _int_field(raw_usage, "total_input_tokens") or _int_field(
+        raw_usage, "total_tokens"
+    )
+    out_tokens = _int_field(raw_usage, "total_output_tokens")
+    _record_usage_delta(
+        usage_sink,
+        prefix="decisions",
+        input_tokens=in_tokens,
+        output_tokens=out_tokens,
+    )
     feedback = raw_resp.get("prompt_feedback")
     if isinstance(feedback, dict) and feedback.get("block_reason"):
         raise ModelError(f"decisions API blocked input: {feedback.get('block_reason')}")
@@ -2070,6 +2166,7 @@ class MailStore:
         *,
         label_map: dict[str, str] | None = None,
         classifier: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
+        usage: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         """Ingest one raw Gmail message through Phase 1 sanitisation and
         Phase 2 isolated zero-tool classification."""
@@ -2106,6 +2203,7 @@ class MailStore:
                     {**parsed, "subject": san.subject},
                     san.normalized_text[:MAX_CLASSIFIER_CHARS],
                     config=self.config,
+                    usage=usage,
                 )
             detected_by = str(classification.get("detected_by") or "model")
             category = str(classification.get("category") or Category.OTHER)
@@ -2252,9 +2350,55 @@ class MailStore:
             )
             return cur.rowcount
 
-    def record_sync_meta(self, synced_count: int) -> None:
-        now = self._now_ms()
+    def existing_message_ids(self, message_ids: Iterable[str]) -> set[str]:
+        """Return the subset of message_ids already stored in messages."""
+        ids = [mid for mid in message_ids if mid]
+        if not ids:
+            return set()
+        found: set[str] = set()
         with self._db() as conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT message_id FROM messages WHERE message_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                found.update(str(r["message_id"]) for r in rows)
+        return found
+
+    def _increment_usage_conn(
+        self, conn: sqlite3.Connection, usage: dict[str, int]
+    ) -> None:
+        for key in USAGE_KEYS:
+            delta = max(0, int(usage.get(key, 0)))
+            if delta <= 0:
+                continue
+            meta_key = f"usage_{key}"
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (meta_key,)
+            ).fetchone()
+            prev = int(row["value"]) if row is not None else 0
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                (meta_key, str(prev + delta)),
+            )
+
+    def record_usage(self, usage: dict[str, int]) -> None:
+        if not any(int(usage.get(k, 0)) > 0 for k in USAGE_KEYS):
+            return
+        with self._db(immediate=True) as conn:
+            self._increment_usage_conn(conn, usage)
+
+    def record_sync_meta(
+        self,
+        synced_count: int,
+        *,
+        skipped_count: int = 0,
+        usage: dict[str, int] | None = None,
+    ) -> None:
+        now = self._now_ms()
+        with self._db(immediate=True) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_sync_ms', ?)",
                 (str(now),),
@@ -2263,6 +2407,18 @@ class MailStore:
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_sync_count', ?)",
                 (str(synced_count),),
             )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_sync_skipped', ?)",
+                (str(skipped_count),),
+            )
+            if usage is not None:
+                summary = format_usage_summary(usage, include_map=False)
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) "
+                    "VALUES ('last_sync_usage_json', ?)",
+                    (json.dumps(summary),),
+                )
+                self._increment_usage_conn(conn, usage)
 
     # --- Read-Level-3 Queries (Enforcing Age Floor, Withholding, Budgets) ----
 
@@ -2296,6 +2452,19 @@ class MailStore:
                 else None
             )
 
+        cumulative_usage = format_usage_summary(
+            {k: int(meta.get(f"usage_{k}", 0)) for k in USAGE_KEYS},
+            include_map=True,
+        )
+        last_sync_usage: dict[str, Any] | None = None
+        if raw_last_usage := meta.get("last_sync_usage_json"):
+            try:
+                parsed_last = json.loads(raw_last_usage)
+                if isinstance(parsed_last, dict):
+                    last_sync_usage = parsed_last
+            except json.JSONDecodeError:
+                last_sync_usage = None
+
         res: dict[str, Any] = {
             "version": VERSION,
             "schema_version": int(meta.get("schema_version", SCHEMA_VERSION)),
@@ -2305,6 +2474,7 @@ class MailStore:
             "last_sync_count": int(meta["last_sync_count"])
             if "last_sync_count" in meta
             else 0,
+            "last_sync_skipped": int(meta.get("last_sync_skipped", 0)),
             "counts": {
                 "total": int(agg["total"]),
                 "eligible_readable": int(agg["eligible"]),
@@ -2312,6 +2482,7 @@ class MailStore:
                 "held_age_floor": int(agg["recent_cnt"]),
                 "tables": counts,
             },
+            "usage": cumulative_usage,
             "policy": {
                 "min_age_seconds": self.policy.min_age_seconds,
                 "max_lookback_days": self.policy.max_lookback_days,
@@ -2321,6 +2492,8 @@ class MailStore:
                 "max_map_batch": self.policy.max_map_batch,
             },
         }
+        if last_sync_usage is not None:
+            res["last_sync_usage"] = last_sync_usage
         if budget is not None:
             res["budget"] = budget
         return res
@@ -2841,6 +3014,7 @@ class MailStore:
 
         # Phase B: run zero-tool model calls outside SQLite so no DB lock is held.
         computed: list[tuple[sqlite3.Row, dict[str, Any], bool]] = []
+        map_usage = new_usage()
         for r in rows:
             mid = r["message_id"]
             if mid in cached_map:
@@ -2869,6 +3043,8 @@ class MailStore:
                     user_text=user_payload,
                     response_schema=validated_schema,
                     model=chosen_model,
+                    usage_sink=map_usage,
+                    usage_prefix="map",
                 )
             computed.append((r, data, False))
 
@@ -2958,6 +3134,7 @@ class MailStore:
                     "VALUES (?, ?, ?, ?)",
                     cache_writes,
                 )
+            self._increment_usage_conn(conn, map_usage)
 
         return {
             "count": len(results),
@@ -3060,6 +3237,7 @@ def _model_classifier(
     text: str,
     *,
     config: ClassifierConfig | None = None,
+    usage: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Two-stage Phase 2 classifier:
     - Stage 2a: Gemini Decisions API (gemini-decision-1, zero output tokens)
@@ -3097,6 +3275,7 @@ def _model_classifier(
     answers = call_gemini_decisions(
         input_text=user_payload,
         questions=questions,
+        usage_sink=usage,
     )
     is_auth_prob = _parse_noul_prob(answers, "is_auth_or_secret")
     raw_category, cat_probs = _parse_choice(answers, "category")
@@ -3143,6 +3322,8 @@ def _model_classifier(
         system_prompt=EXTRACTOR_SYSTEM_PROMPT,
         user_text=f"Category: {category}\n\n{user_payload}",
         response_schema=EXTRACTION_SCHEMAS[category],
+        usage_sink=usage,
+        usage_prefix="extract",
     )
     return {
         **extracted,
@@ -3159,6 +3340,7 @@ def sync_from_fixture(
     fixture_path: Path,
     *,
     classifier: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
+    reclassify: bool = False,
 ) -> dict[str, Any]:
     """Ingest synthetic Gmail JSON fixture(s) using the Phase 2 Gemini classifier."""
     require_online("sync --fixture")
@@ -3175,16 +3357,34 @@ def sync_from_fixture(
         data = json.loads(fixture_path.read_text(encoding="utf-8"))
         raw_items = data if isinstance(data, list) else [data]
 
+    existing: set[str] = set()
+    if not reclassify:
+        existing = store.existing_message_ids(
+            str(item.get("id") or "") for item in raw_items if isinstance(item, dict)
+        )
+
     ingested = 0
+    skipped = 0
     withheld = 0
+    usage = new_usage()
     for item in raw_items:
-        res = store.ingest_message(item, classifier=classifier)
+        mid = str(item.get("id") or "") if isinstance(item, dict) else ""
+        if not reclassify and mid and mid in existing:
+            skipped += 1
+            continue
+        res = store.ingest_message(item, classifier=classifier, usage=usage)
         ingested += 1
         if res["withheld"]:
             withheld += 1
     pruned = store.prune_vault()
-    store.record_sync_meta(ingested)
-    return {"ingested": ingested, "withheld": withheld, "vault_pruned": pruned}
+    store.record_sync_meta(ingested, skipped_count=skipped, usage=usage)
+    return {
+        "ingested": ingested,
+        "skipped": skipped,
+        "withheld": withheld,
+        "vault_pruned": pruned,
+        "usage": format_usage_summary(usage, include_map=False),
+    }
 
 
 def sync_from_gmail(
@@ -3192,6 +3392,7 @@ def sync_from_gmail(
     *,
     lookback_days: int | None = None,
     max_messages: int = 500,
+    reclassify: bool = False,
     stop_event: threading.Event | None = None,
     write_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
@@ -3209,30 +3410,46 @@ def sync_from_gmail(
     )
     ids = client.list_message_ids(lookback_days=days, max_messages=max_messages)
 
+    existing: set[str] = set()
+    if not reclassify and ids:
+        existing = store.existing_message_ids(ids)
+
     ingested = 0
+    skipped = 0
     withheld = 0
+    usage = new_usage()
+    stopped = False
     try:
         for mid in ids:
             if stop_event is not None and stop_event.is_set():
+                stopped = True
                 break
+            if not reclassify and mid in existing:
+                skipped += 1
+                continue
             raw = client.get_message(mid)
             if stop_event is not None and stop_event.is_set():
+                stopped = True
                 break
             cm = write_lock if write_lock is not None else contextlib.nullcontext()
             with cm:
-                res = store.ingest_message(raw, label_map=labels)
+                res = store.ingest_message(raw, label_map=labels, usage=usage)
             ingested += 1
             if res["withheld"]:
                 withheld += 1
     finally:
-        if ingested > 0:
-            cm = write_lock if write_lock is not None else contextlib.nullcontext()
-            with cm:
-                pruned = store.prune_vault()
-                store.record_sync_meta(ingested)
-        else:
+        cm = write_lock if write_lock is not None else contextlib.nullcontext()
+        with cm:
             pruned = store.prune_vault()
-    return {"ingested": ingested, "withheld": withheld, "vault_pruned": pruned}
+            if ingested > 0 or not stopped:
+                store.record_sync_meta(ingested, skipped_count=skipped, usage=usage)
+    return {
+        "ingested": ingested,
+        "skipped": skipped,
+        "withheld": withheld,
+        "vault_pruned": pruned,
+        "usage": format_usage_summary(usage, include_map=False),
+    }
 
 
 # --- CLI ---------------------------------------------------------------------
@@ -3338,6 +3555,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sync.add_argument("--lookback-days", type=int, default=None)
     p_sync.add_argument("--max-messages", type=int, default=500)
+    p_sync.add_argument(
+        "--reclassify",
+        action="store_true",
+        help="Re-fetch and re-classify messages already stored in SQLite",
+    )
 
     p_status = sub.add_parser(
         "status",
@@ -3436,12 +3658,13 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"status": "ok", "db": str(store.path)}, indent=2))
         elif args.command == "sync":
             if args.fixture is not None:
-                out = sync_from_fixture(store, args.fixture)
+                out = sync_from_fixture(store, args.fixture, reclassify=args.reclassify)
             else:
                 out = sync_from_gmail(
                     store,
                     lookback_days=args.lookback_days,
                     max_messages=args.max_messages,
+                    reclassify=args.reclassify,
                 )
             print(json.dumps(out, indent=2))
         elif args.command == "status":
