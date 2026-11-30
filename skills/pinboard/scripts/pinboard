@@ -686,7 +686,12 @@ def catch_up(repo: Repo, local: LocalState) -> None:
 
 
 def commit_change(
-    repo: Repo, apply: Callable[[], None], message: str, body: str, retry: bool
+    repo: Repo,
+    apply: Callable[[], None],
+    message: str,
+    body: str,
+    retry: bool,
+    local: LocalState | None = None,
 ) -> Outcome:
     """Writes, commits and pushes one change, re-applying it after a rejected push."""
     for attempt in range(1, PUSH_ATTEMPTS + 1):
@@ -712,7 +717,21 @@ def commit_change(
         upstream = repo.upstream()
         if upstream is None:
             return Outcome("unpushed", error)
+        dropped = (
+            repo.out("log", "--format=%h %s", f"{upstream}..HEAD~1").splitlines()
+            if repo.run("rev-parse", "--verify", "HEAD~1", check=False).returncode == 0
+            else []
+        )
         repo.run("reset", "-q", "--hard", upstream)
+        if dropped:
+            if local is not None:
+                local.data.pop("update_time", None)
+                local.data.pop("last_sync", None)
+                local.save()
+            warn(
+                "dropped earlier unpushed mirror commit(s) while re-applying "
+                f"({'; '.join(dropped)}); the next sync restores anything they held"
+            )
     return Outcome("unpushed")
 
 
@@ -908,24 +927,38 @@ def write_mirror(
     write_if_changed(root / ".gitattributes", MIRROR_GITATTRIBUTES)
 
 
-def patch_mirror(repo: Repo, record: dict[str, Any], verb: str) -> Outcome:
+def patch_mirror(
+    repo: Repo,
+    record: dict[str, Any],
+    verb: str,
+    local: LocalState | None = None,
+) -> Outcome:
     def apply() -> None:
         records = load_mirror(repo.path)
         records[record["url"]] = record
         write_mirror(repo.path, records)
 
     return commit_change(
-        repo, apply, subject(verb, record["url"]), record["url"], retry=True
+        repo,
+        apply,
+        subject(verb, record["url"]),
+        record["url"],
+        retry=True,
+        local=local,
     )
 
 
-def remove_from_mirror(repo: Repo, url: str) -> Outcome:
+def remove_from_mirror(
+    repo: Repo, url: str, local: LocalState | None = None
+) -> Outcome:
     def apply() -> None:
         records = load_mirror(repo.path)
         records.pop(url, None)
         write_mirror(repo.path, records)
 
-    return commit_change(repo, apply, subject("delete", url), url, retry=True)
+    return commit_change(
+        repo, apply, subject("delete", url), url, retry=True, local=local
+    )
 
 
 # --- Context -----------------------------------------------------------------
@@ -1131,6 +1164,7 @@ def run_sync(
             message,
             body,
             retry=False,
+            local=ctx.local,
         )
         ctx.local.data["last_sync"] = iso(time.time())
         ctx.local.data["update_time"] = update_time
@@ -1196,7 +1230,7 @@ def run_add(
             raise Error(
                 "posts/add succeeded, but posts/get cannot find the bookmark; try 'pinboard sync' later"
             )
-        outcome = patch_mirror(repo, live, "add")
+        outcome = patch_mirror(repo, live, "add", ctx.local)
     return live, code == "done", outcome
 
 
@@ -1287,7 +1321,7 @@ def run_update(
             raise Error(
                 "posts/get cannot find the bookmark after the update; try 'pinboard sync' later"
             )
-        outcome = patch_mirror(repo, after, "update")
+        outcome = patch_mirror(repo, after, "update", ctx.local)
     return current, after, outcome
 
 
@@ -1336,7 +1370,7 @@ def run_delete(
             code = "done"
         if code not in ("done", "item not found"):
             raise Error(f"posts/delete: {code}")
-        outcome = remove_from_mirror(repo, current["url"])
+        outcome = remove_from_mirror(repo, current["url"], ctx.local)
     return current, outcome
 
 
@@ -1492,7 +1526,7 @@ def run_restore(
                 raise Error(
                     "posts/add succeeded, but posts/get cannot find the bookmark; try 'pinboard sync' later"
                 )
-        outcome = patch_mirror(repo, live, "restore")
+        outcome = patch_mirror(repo, live, "restore", ctx.local)
     return live, result, outcome
 
 
