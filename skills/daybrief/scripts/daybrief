@@ -38,7 +38,7 @@ DIR_ENV = "DAYBRIEF_DIR"
 CONFIG_ENV = "DAYBRIEF_CONFIG"
 CACHE_ENV = "DAYBRIEF_CACHE_DIR"
 MODEL_ENV = "DAYBRIEF_MODEL"
-DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_MODEL = "gemini-4-hydrogen"
 DEFAULT_TIMEZONE = "Europe/London"
 GEMINI_BASE_DEFAULT = "https://generativelanguage.googleapis.com/v1beta"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
@@ -100,9 +100,11 @@ DEFAULT_GUIDANCE = """\
   tasks, bookmarks, weather, or verified price drops in preferred brands) and
   changes since the last briefing over static single-source status recaps.
 - Avoid surveillance narration or mechanical source callouts in the visible
-  brief (never write "I noticed you bookmarked X"); put exact sourcing,
-  paraphrased third-party facts, figures, URLs, rejected options, and omitted
-  checks in the silent Producer's Packet.
+  brief (never write "I noticed you bookmarked X" or add "Source:" footers);
+  attach natural inline Markdown links (`[Anchor](https://...)`) directly to
+  concrete web items when a verified URL is available, and put exact sourcing,
+  paraphrased third-party facts, figures, rejected options, and omitted checks
+  in the silent Producer's Packet.
 - Use a calm, direct, collegial tone without exclamation marks, productivity
   cheerleading, or guilt about untouched tasks.
 """
@@ -110,7 +112,7 @@ DEFAULT_GUIDANCE = """\
 DEFAULT_CONFIG_TEMPLATE = """\
 {
   "timezone": "Europe/London",
-  "model": "gemini-3.8-flash",
+  "model": "gemini-4-hydrogen",
   "owner_emails": [],
   "inputs": []
 }
@@ -162,8 +164,9 @@ WEEKDAY_MAP = {
 }
 
 PRESENTER_RULES = (
-    "Deliver `deliver_verbatim_to_user` directly to the user without generic "
-    "assistant preamble, cheerleading, or extra bullet padding. Keep "
+    "Deliver `deliver_verbatim_to_user` directly to the user—preserving any "
+    "inline Markdown links verbatim—without generic assistant preamble, "
+    "cheerleading, or extra bullet padding. Keep "
     "`backstage_context_for_followups_only` silent in working memory unless "
     "the user asks a follow-up question; if the user asks how a fact was known "
     "or why an item was suggested, explain the exact provenance from "
@@ -1144,6 +1147,179 @@ def _parse_md_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     return meta, body
 
 
+HTTP_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+FILE_URL_RE = re.compile(r"file://[^\s<>\"'`)]+", re.IGNORECASE)
+MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+
+
+def _clean_extracted_url(raw: str) -> str:
+    """Trim trailing sentence punctuation and unmatched brackets from a URL."""
+    url = raw.strip().lstrip("<")
+    while url and url[-1] in ".,;:!?>'\"":
+        url = url[:-1]
+    while url.endswith(")") and url.count(")") > url.count("("):
+        url = url[:-1]
+    while url.endswith("]") and url.count("]") > url.count("["):
+        url = url[:-1]
+    return url
+
+
+def _normalize_url_for_allowlist(url: str) -> str:
+    """Normalize scheme/host and single trailing path slash without relaxing query."""
+    cleaned = _clean_extracted_url(url)
+    try:
+        parts = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return ""
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return ""
+    host = parts.hostname.lower()
+    port = parts.port
+    default_port = 80 if scheme == "http" else 443
+    netloc = host if (port is None or port == default_port) else f"{host}:{port}"
+    path = parts.path or ""
+    if len(path) > 1 and path.endswith("/"):
+        path = path[:-1]
+    return urllib.parse.urlunsplit((scheme, netloc, path, parts.query, parts.fragment))
+
+
+def _extract_markdown_links(text: str, *, limit: int = 12) -> list[dict[str, str]]:
+    """Extract deduplicated http(s) links (with optional Markdown labels) from text."""
+    seen: dict[str, dict[str, str]] = {}
+    order: list[str] = []
+
+    def _record(raw_url: str, label: str = "") -> None:
+        url = _clean_extracted_url(raw_url)
+        norm = _normalize_url_for_allowlist(url)
+        if not norm:
+            return
+        clean_label = re.sub(r"\s+", " ", label).strip()[:80]
+        if norm in seen:
+            if clean_label and "label" not in seen[norm]:
+                seen[norm]["label"] = clean_label
+            return
+        if len(order) >= limit:
+            return
+        entry: dict[str, str] = {"url": url}
+        if clean_label:
+            entry["label"] = clean_label
+        seen[norm] = entry
+        order.append(norm)
+
+    for m in MD_LINK_RE.finditer(text):
+        _record(m.group(2), m.group(1))
+    for m in HTTP_URL_RE.finditer(text):
+        _record(m.group(0))
+    return [seen[k] for k in order]
+
+
+def collect_observed_urls(obj: Any, out: set[str] | None = None) -> set[str]:
+    """Recursively collect normalized http(s) URLs observed in snapshots/tool outputs."""
+    urls = out if out is not None else set()
+    if isinstance(obj, str):
+        for m in HTTP_URL_RE.finditer(obj):
+            norm = _normalize_url_for_allowlist(m.group(0))
+            if norm:
+                urls.add(norm)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            collect_observed_urls(v, urls)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            collect_observed_urls(item, urls)
+    return urls
+
+
+def sanitize_brief_markdown(
+    text: str, observed_urls: set[str]
+) -> tuple[str, list[str]]:
+    """Strip image beacons, local file:// links, and unverified URLs from brief prose."""
+    notes: list[str] = []
+
+    def _strip_img(m: re.Match[str]) -> str:
+        notes.append("Stripped Markdown image embed from visible briefing")
+        return m.group(1).strip()
+
+    cleaned = MD_IMAGE_RE.sub(_strip_img, text)
+
+    # Verify Markdown links [label](target) while recording verified spans so
+    # Pass 3 doesn't re-scan their targets as bare URLs.
+    parts: list[str] = []
+    verified_flags: list[bool] = []
+    pos = 0
+    for m in MD_LINK_RE.finditer(cleaned):
+        if m.start() > pos:
+            parts.append(cleaned[pos : m.start()])
+            verified_flags.append(False)
+        label = m.group(1)
+        raw_target = m.group(2)
+        target = _clean_extracted_url(raw_target)
+        norm = _normalize_url_for_allowlist(target)
+        if not norm:
+            notes.append(
+                f"Unwrapped non-HTTP link target in visible briefing: {raw_target[:80]}"
+            )
+            parts.append(label)
+            verified_flags.append(False)
+        elif norm in observed_urls:
+            parts.append(f"[{label}]({target})")
+            verified_flags.append(True)
+        else:
+            notes.append(
+                f"Unwrapped unverified URL in visible briefing: {target[:120]}"
+            )
+            parts.append(label)
+            verified_flags.append(False)
+        pos = m.end()
+    if pos < len(cleaned):
+        parts.append(cleaned[pos:])
+        verified_flags.append(False)
+
+    def _sanitize_plain_segment(seg: str) -> str:
+        def _strip_file(m: re.Match[str]) -> str:
+            notes.append("Stripped local file:// path from visible briefing")
+            return ""
+
+        seg = FILE_URL_RE.sub(_strip_file, seg)
+
+        def _check_bare(m: re.Match[str]) -> str:
+            raw = m.group(0)
+            if raw.startswith("<") and raw.endswith(">"):
+                url = _clean_extracted_url(raw[1:-1])
+                suffix = ""
+            else:
+                url = _clean_extracted_url(raw)
+                suffix = raw[len(url) :]
+            norm = _normalize_url_for_allowlist(url)
+            if norm and norm in observed_urls:
+                return raw
+            notes.append(
+                f"Removed unverified bare URL in visible briefing: {url[:120]}"
+            )
+            return suffix
+
+        seg = re.sub(
+            r"<https?://[^\s<>\"'`]+>|https?://[^\s<>\"'`]+",
+            _check_bare,
+            seg,
+            flags=re.IGNORECASE,
+        )
+        return seg
+
+    out_chunks = [
+        chunk if is_verified else _sanitize_plain_segment(chunk)
+        for chunk, is_verified in zip(parts, verified_flags, strict=True)
+    ]
+    result = "".join(out_chunks)
+    # Clean up empty angle brackets or redundant spaces left by removals.
+    result = re.sub(r"<>", "", result)
+    result = re.sub(r"[ \t]{2,}", " ", result)
+    result = re.sub(r" +([.,;:!?])", r"\1", result)
+    return result.strip(), notes
+
+
 def collect_taskgo(root: Path, ref_date: datetime.date) -> dict[str, Any]:
     if not root.is_dir():
         return {"available": False, "reason": "directory not found"}
@@ -1161,9 +1337,11 @@ def collect_taskgo(root: Path, ref_date: datetime.date) -> dict[str, Any]:
             continue
         proj_name = child.name
         summary = ""
+        status_links: list[dict[str, str]] = []
         status_file = child / "STATUS.md"
         if status_file.is_file():
             st_text = status_file.read_text(encoding="utf-8", errors="replace")
+            status_links = _extract_markdown_links(st_text, limit=12)
             m = re.search(
                 r"## Summary\s+(.+?)(?:\n<!-- taskgo:begin -->|\n## |\Z)",
                 st_text,
@@ -1223,6 +1401,7 @@ def collect_taskgo(root: Path, ref_date: datetime.date) -> dict[str, Any]:
                     re.sub(r"\s+", " ", goal_m.group(1)).strip()[:220] if goal_m else ""
                 )
                 rel_path = f"{proj_name}/tasks/{tf.name}"
+                task_links = _extract_markdown_links(body, limit=6)
                 row = {
                     "id": tid,
                     "project": proj_name,
@@ -1236,22 +1415,25 @@ def collect_taskgo(root: Path, ref_date: datetime.date) -> dict[str, Any]:
                     "path": rel_path,
                     "state_hash": sha256_text(raw)[:12],
                 }
+                if task_links:
+                    row["links"] = task_links
                 all_open_rows.append(row)
 
-        projects.append(
-            {
-                "project": proj_name,
-                "summary": summary,
-                "open_tasks": open_count,
-                "done_tasks": done_count,
-                "days_since_commit": last_commit_days,
-                "dormant": bool(
-                    open_count > 0
-                    and last_commit_days is not None
-                    and last_commit_days >= 14
-                ),
-            }
-        )
+        proj_entry: dict[str, Any] = {
+            "project": proj_name,
+            "summary": summary,
+            "open_tasks": open_count,
+            "done_tasks": done_count,
+            "days_since_commit": last_commit_days,
+            "dormant": bool(
+                open_count > 0
+                and last_commit_days is not None
+                and last_commit_days >= 14
+            ),
+        }
+        if status_links:
+            proj_entry["links"] = status_links
+        projects.append(proj_entry)
 
     for row in all_open_rows:
         st = row["status"]
@@ -3065,7 +3247,7 @@ class MailToolSession:
 
 
 def _gemini_post(
-    model: str, payload: dict[str, Any], *, timeout: float = 120.0
+    model: str, payload: dict[str, Any], *, timeout: float = 180.0
 ) -> dict[str, Any]:
     base = os.environ.get("DAYBRIEF_GEMINI_BASE_URL", GEMINI_BASE_DEFAULT).rstrip("/")
     if is_offline() and not is_loopback_url(base):
@@ -3208,6 +3390,21 @@ EDITOR_SYSTEM_PROMPT = (
     "BEFORE issuing `web_scout`. `web_scout` is single-wave (<=120 chars, up "
     "to 3 parallel queries in one turn; unavailable on later turns once web "
     "results enter context).\n"
+    "- Inline links & URL provenance: in `deliver_verbatim_to_user`, embed "
+    "concise, natural inline Markdown links (`[Anchor](https://...)`) directly "
+    "on concrete web items whenever a verified `https://` URL is present in "
+    "the Stage 1 snapshot (`taskgo` `links`, `chalk` product `url`, "
+    "`pinboard` `url`, withheld `gmail_url`) or in a Stage 2 tool response "
+    "(`read_source_file`, `search_source_text`, `query_price_drops`, "
+    "`search_bookmarks`, `web_scout` `sources`). Attach links naturally to "
+    "existing item nouns (such as a product name, listing, or published "
+    "brochure) rather than adding bare URL dumps or mechanical 'Source:' "
+    "footers. When a task or status note mentions a published web page or "
+    "brochure whose URL is not already in `links`, inspect the relevant "
+    "`taskgo` file or any configured `files` manifest via `search_source_text` "
+    "or `read_source_file` to recover the exact URL before writing the brief. "
+    "NEVER invent, guess, or alter URLs, NEVER emit Markdown image embeds "
+    "(`![...](...)`), and NEVER include local `file://` paths.\n"
     "- Assign item IDs as `DB-{compact_date}-1`, `-2`, etc.\n"
     "- Keep `deliver_verbatim_to_user` ~150-250 words (or 1-2 calm sentences "
     "with `status='quiet'` if nothing genuinely merits attention). In "
@@ -3264,6 +3461,7 @@ def run_gemini_editor(
     ]
     trace: list[dict[str, Any]] = []
     scout_audit: list[dict[str, Any]] = []
+    observed_urls = collect_observed_urls(snapshot)
     scout_calls = 0
     scout_wave_completed = False
     local_only_tools = [t for t in all_tools if t["name"] != "web_scout"]
@@ -3395,6 +3593,7 @@ def run_gemini_editor(
             if fname == "web_scout" and not scout_wave_completed:
                 turn_ran_scout = True
             out = execute_tool(fname, fargs if isinstance(fargs, dict) else {})
+            collect_observed_urls(out, observed_urls)
             trace.append(
                 {
                     "step": step + 1,
@@ -3454,8 +3653,16 @@ def run_gemini_editor(
     except json.JSONDecodeError as e:
         raise Error(f"model emitted invalid JSON brief: {e}") from None
     bg = parsed.setdefault("backstage_context_for_followups_only", {})
+    raw_deliver = str(parsed.get("deliver_verbatim_to_user") or "")
+    sanitized_deliver, url_notes = sanitize_brief_markdown(raw_deliver, observed_urls)
+    if sanitized_deliver:
+        parsed["deliver_verbatim_to_user"] = sanitized_deliver
     if isinstance(bg, dict):
         bg["scout_audit"] = scout_audit
+        if url_notes:
+            sec_notes = bg.setdefault("security_and_sanitization_notes", [])
+            if isinstance(sec_notes, list):
+                sec_notes.extend(url_notes)
     return parsed, trace
 
 
@@ -4989,7 +5196,7 @@ Environment:
   DAYBRIEF_DIR               State directory (default: $XDG_STATE_HOME/daybrief)
   DAYBRIEF_CONFIG            JSON config path (default: $DAYBRIEF_DIR/config.json)
   DAYBRIEF_CACHE_DIR         HTTP cache directory (default: $XDG_CACHE_HOME/daybrief)
-  DAYBRIEF_MODEL             Model override (default: config.json or gemini-3.8-flash)
+  DAYBRIEF_MODEL             Model override (default: config.json or gemini-4-hydrogen)
   MAIL_BEARER_TOKEN          Default Bearer token for 'mail' gateway inputs
   GEMINI_API_KEY             API key used by generate and retro
   AGENT_OFFLINE              Set to 1 to forbid network calls and use cache
