@@ -26,9 +26,10 @@ Run it as `daybrief` when `bin/` is on `PATH`, otherwise as
 When presenting a morning briefing or assisting in a Daybrief conversation:
 
 1. **Deliver Turn 1 faithfully.** Call `get_today_brief` (or `daybrief show`)
-   and render `deliver_verbatim_to_user` directly, without generic assistant
-   cheerleading, extra bullet padding, or obligation framing. When `status` is
-   `quiet`, deliver the short quiet-day note as-is (or stay brief).
+   and render `deliver_verbatim_to_user` directly—preserving any inline Markdown
+   links verbatim—without generic assistant cheerleading, extra bullet padding,
+   or obligation framing. When `status` is `quiet`, deliver the short quiet-day
+   note as-is (or stay brief).
 1. **Keep backstage context silent until asked.** Never dump
    `backstage_context_for_followups_only` into the initial message. Hold its
    paraphrased item dossiers, `why_generated_and_provenance`, figures, URLs,
@@ -79,7 +80,7 @@ Example `config.json` (`chmod 0600`):
 ```json
 {
   "timezone": "Europe/London",
-  "model": "gemini-3.8-flash",
+  "model": "gemini-4-hydrogen",
   "owner_emails": ["owner@example.test"],
   "inputs": [
     {
@@ -159,7 +160,8 @@ Example `config.json` (`chmod 0600`):
 configured `inputs[]` in `config.json` without calling a model:
 
 - **`taskgo`:** active, ready, blocked, due-soon, and dormant projects/tasks
-  plus recent commit activity (browsable by Stage 2 under its `id`).
+  (preserving `https://` links from `STATUS.md` and open tasks) plus recent
+  commit activity (browsable by Stage 2 under its `id`).
 - **`ics`:** local `.ics` files, public holiday/clock-change feeds, or private
   Secret `.ics` URLs (`0600` in `config.json`—never logged or included in
   snapshots). Supports `label` (with automatic `X-WR-CALNAME` fallback) and
@@ -207,9 +209,11 @@ Stage 2 Morning Editor (`list_source_files`, `search_source_text`,
 `read_source_file`, `search_bookmarks`, `query_price_drops`, optional
 `search_mail` / `query_mail_structured` / `read_mail_message` (`≤ 5` reads/run)
 / `extract_from_mail` (`≤ 2` calls/run) when `mail` is active, and single-wave
-`≤ 120`-character scrubbed `web_scout`—zero shell or write tools), validates
-constitutional integrity, and records the briefing, snapshot hashes, and
-cooldowns:
+`≤ 120`-character scrubbed `web_scout`—zero shell or write tools), verifies
+emitted inline Markdown links against URLs observed in the snapshot or tool
+responses (stripping Markdown image embeds, `file://` paths, and unverified
+URLs), validates constitutional integrity, and records the briefing, snapshot
+hashes, and cooldowns:
 
 ```bash
 daybrief collect --json
