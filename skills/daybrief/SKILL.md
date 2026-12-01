@@ -62,9 +62,10 @@ State lives in `--dir DIR`, else `$DAYBRIEF_DIR`, else
   audit records (`0600`).
 - `config.json`: unified input manifest (`0600`, or `--config FILE` /
   `$DAYBRIEF_CONFIG`). Each entry in `"inputs": [...]` pairs a small mechanical
-  adapter (`kind`: `ics`, `tripit_ics`, `taskgo`, `skills`, `files`, `pinboard`,
-  `chalk`, or `weather`) with a plain-English `"description"` passed to Stage 2
-  while keeping `url`, `path`, and `headers` strictly inside Stage 1.
+  adapter (`kind`: `ics`, `tripit_ics`, `mail`, `taskgo`, `skills`, `files`,
+  `pinboard`, `chalk`, or `weather`) with a plain-English `"description"` passed
+  to Stage 2 while keeping `url`, `path`, `headers`, and `token_env` strictly
+  inside Stage 1.
 
 Initialize a new store with:
 
@@ -103,6 +104,17 @@ Example `config.json` (`chmod 0600`):
       "label": "TripIt",
       "url": "https://travel.example.test/feed/private/secret/tripit.ics",
       "description": "Confirmed flight, train, and accommodation bookings (booking codes scrubbed)."
+    },
+    {
+      "id": "mail",
+      "kind": "mail",
+      "label": "Mail",
+      "url": "http://127.0.0.1:8794/mcp",
+      "headers": { "Host": "mail.example.com" },
+      "token_env": "MAIL_BEARER_TOKEN",
+      "tags": ["child", "home"],
+      "lookback_days": 7,
+      "description": "Prepared Mail Gateway: deliveries, invoices, travel changes, and school or home updates."
     },
     {
       "id": "taskgo",
@@ -160,6 +172,19 @@ configured `inputs[]` in `config.json` without calling a model:
   (`+365d`) and compact past trips (`-18m`), stripping PNRs/confirmation codes,
   13-digit e-ticket numbers, loyalty/KTN numbers, PINs, and URLs while
   preserving carriers, routes, terminals, times, and hotels.
+- **`mail`:** stateless Streamable HTTP client to Prepared Mail Gateway
+  (`POST /mcp`, authenticating via `headers` or `Authorization: Bearer` from
+  `token_env`, default `MAIL_BEARER_TOKEN`, over `lookback_days`, default `7`,
+  clamped `1..30`; skips non-loopback gateways when `AGENT_OFFLINE=1`). Stage 1
+  pulls `mail_status`, structured summaries (`orders`, `invoices`, `shipping`,
+  `travel`, `threads`), non-bulk `action_needed` and configured `tags` metadata,
+  and withheld `<30m` or `auth_or_secret` stubs (`message_id`, `gmail_url`,
+  `rfc822_message_id`) while consuming `0` message-read budget and tracking
+  `mail:<message_id>` deltas and cooldowns. Email is strictly an intersection
+  and timely-logistics source—never an unread count, unanswered-email queue, or
+  inbox-triage reminder. Third-party email facts are paraphrased (never quoted
+  verbatim), and withheld items note the gateway boundary with backstage deep
+  links (`gmail_url`, `rfc822_message_id`).
 - **`skills` & `files`:** read-only excerpts, sizing, and brand affinities from
   `personal-profile` and `home-manual`, plus any extra read-only Markdown/text
   reference directories (`kind: "files"`) browsable by Stage 2 under their `id`.
@@ -179,7 +204,9 @@ configured `inputs[]` in `config.json` without calling a model:
 
 `daybrief generate` runs Stage 1 collection followed by the multi-turn read-only
 Stage 2 Morning Editor (`list_source_files`, `search_source_text`,
-`read_source_file`, `search_bookmarks`, `query_price_drops`, and single-wave
+`read_source_file`, `search_bookmarks`, `query_price_drops`, optional
+`search_mail` / `query_mail_structured` / `read_mail_message` (`≤ 5` reads/run)
+/ `extract_from_mail` (`≤ 2` calls/run) when `mail` is active, and single-wave
 `≤ 120`-character scrubbed `web_scout`—zero shell or write tools), validates
 constitutional integrity, and records the briefing, snapshot hashes, and
 cooldowns:

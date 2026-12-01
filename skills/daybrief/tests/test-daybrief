@@ -36,6 +36,8 @@ HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent
 DAYBRIEF = SKILL / "scripts" / "daybrief"
 DAYBRIEF_MCP = SKILL / "scripts" / "daybrief-mcp"
+MAIL_GATEWAY = SKILL.parent / "mail-gateway" / "scripts" / "mail-gateway"
+MAIL_GATEWAY_MCP = SKILL.parent / "mail-gateway" / "scripts" / "mail-gateway-mcp"
 LOG_FORMAT = SKILL.parent / "agent-config" / "references" / "mcp-logs.md"
 
 TEAM = "team.example.test"
@@ -46,6 +48,7 @@ HTTP_CANARY = "CANARY_SECRET_HTTP_77219_NEVER_LOG"
 NUMBER = 0
 FAILED = 0
 _CLI_MOD: Any = None
+_MAIL_CORE_MOD: Any = None
 
 
 def bypass_proxy_for_loopback() -> None:
@@ -75,6 +78,7 @@ def script_python(script: Path) -> str:
 
 DAYBRIEF_PY = script_python(DAYBRIEF)
 DAYBRIEF_MCP_PY = script_python(DAYBRIEF_MCP)
+MAIL_GATEWAY_MCP_PY = script_python(MAIL_GATEWAY_MCP)
 UV_CACHE_DEFAULT = os.environ.get("UV_CACHE_DIR") or str(
     Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "uv"
 )
@@ -91,6 +95,19 @@ def load_cli() -> Any:
         loader.exec_module(module)
         _CLI_MOD = module
     return _CLI_MOD
+
+
+def load_mail_gateway_core() -> Any:
+    global _MAIL_CORE_MOD
+    if _MAIL_CORE_MOD is None:
+        loader = SourceFileLoader("mail_gateway_seed_core", str(MAIL_GATEWAY))
+        spec = importlib.util.spec_from_loader("mail_gateway_seed_core", loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["mail_gateway_seed_core"] = module
+        loader.exec_module(module)
+        _MAIL_CORE_MOD = module
+    return _MAIL_CORE_MOD
 
 
 def report(name: str, ok: bool, detail: str = "") -> None:
@@ -118,7 +135,7 @@ def clean_env(tmp: Path, **overrides: str) -> dict[str, str]:
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("DAYBRIEF_", "PINBOARD_", "GEMINI_"))
+        if not k.startswith(("DAYBRIEF_", "PINBOARD_", "GEMINI_", "MAIL_"))
     }
     env.update(
         {
@@ -3398,6 +3415,665 @@ def test_chalk_api_and_sqlite_crowding(tmp: Path) -> str:
     return "plain-table brands/sizing, SQLite grouping/crowding fix, and Chalk /api/products verified"
 
 
+def test_mail_gateway_integration_and_stage2_tools(tmp: Path) -> str:
+    import base64
+
+    cli = load_cli()
+    mg_core = load_mail_gateway_core()
+
+    today_date = datetime.datetime.now(datetime.UTC).date()
+    today_iso = today_date.isoformat()
+    compact_date = today_iso.replace("-", "")
+    now_ms = int(time.time() * 1000)
+    eligible_ms = now_ms - 2 * 3600 * 1000  # 2h old (>= 30m age floor)
+
+    def b64u(text: str) -> str:
+        return (
+            base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
+        )
+
+    def make_msg(
+        *,
+        mid: str,
+        sender: str,
+        subject: str,
+        body: str,
+        internal_ms: int = eligible_ms,
+        labels: list[str] | None = None,
+        rfc822_id: str | None = None,
+        list_unsub: str | None = None,
+    ) -> dict[str, Any]:
+        hdrs = [
+            {"name": "From", "value": sender},
+            {"name": "To", "value": "Owner <owner@example.com>"},
+            {"name": "Subject", "value": subject},
+            {"name": "Date", "value": "Mon, 30 Nov 2026 08:00:00 +0000"},
+        ]
+        if rfc822_id:
+            hdrs.append({"name": "Message-ID", "value": rfc822_id})
+        if list_unsub:
+            hdrs.append({"name": "List-Unsubscribe", "value": list_unsub})
+        return {
+            "id": mid,
+            "threadId": f"thr-{mid}",
+            "internalDate": str(internal_ms),
+            "labelIds": labels or ["INBOX"],
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": hdrs,
+                "body": {"data": b64u(body)},
+            },
+        }
+
+    def seed_classifier(parsed: dict[str, Any], _text: str) -> dict[str, Any]:
+        mid = parsed["message_id"]
+        if mid == "m-order-1":
+            return {
+                "category": "orders",
+                "is_auth_or_secret": False,
+                "vendor": "Veloce Components",
+                "order_number": "ORD-701",
+                "date": today_iso,
+                "amount": "68.00",
+                "currency": "GBP",
+                "status": "confirmed",
+                "items": ["Winter tyres"],
+                "summary": "Order ORD-701 confirmed",
+            }
+        if mid == "m-travel-1":
+            return {
+                "category": "travel",
+                "is_auth_or_secret": False,
+                "provider": "Eurostar",
+                "booking_ref": "TRV-884",
+                "travel_type": "train",
+                "start_date": (today_date + datetime.timedelta(days=5)).isoformat(),
+                "origin": "London St Pancras",
+                "destination": "Paris Nord",
+                "summary": "Train London St Pancras to Paris Nord",
+            }
+        if mid == "m-child-1":
+            return {
+                "category": "other",
+                "is_auth_or_secret": False,
+                "action_needed": True,
+                "tags": ["child"],
+                "summary": "Swimming gala warm-up moved to 08:15",
+            }
+        if mid == "m-bulk-1":
+            return {
+                "category": "other",
+                "is_auth_or_secret": False,
+                "action_needed": True,
+                "tags": ["home"],
+                "summary": "Flash warehouse clearance",
+            }
+        if mid == "m-invoice-2":
+            return {
+                "category": "invoices",
+                "is_auth_or_secret": False,
+                "vendor": "City Water",
+                "invoice_number": "INV-2026-88",
+                "due_date": (today_date + datetime.timedelta(days=6)).isoformat(),
+                "amount": "95.00",
+                "currency": "GBP",
+                "status": "due",
+                "summary": "Invoice INV-2026-88 due",
+            }
+        return {"category": "other", "is_auth_or_secret": False, "summary": mid}
+
+    mail_data_dir = tmp / "mail-gateway-data"
+    mail_data_dir.mkdir(parents=True)
+    (mail_data_dir / "config.toml").write_text(
+        'account_email = "owner@example.com"\n\n'
+        "[tags]\n"
+        'child = "School and club updates"\n'
+        'home = "Home maintenance updates"\n',
+        encoding="utf-8",
+    )
+    cfg_obj = mg_core.load_classifier_config(mail_data_dir)
+    mail_store = mg_core.MailStore(mail_data_dir, config=cfg_obj)
+    mail_store.init()
+
+    auth_secret_code = "739184"
+    auth_rfc822 = "<sec-auth-1@vault.example.com>"
+    for raw_msg in (
+        make_msg(
+            mid="m-order-1",
+            sender="Veloce <orders@veloce.example.com>",
+            subject="Order #ORD-701 confirmed",
+            body="Spoke nipples and rim tape included in parcel ORD-701.",
+        ),
+        make_msg(
+            mid="m-travel-1",
+            sender="Eurostar <bookings@rail.example.com>",
+            subject="Eurostar booking TRV-884",
+            body="Departing St Pancras for Paris Nord.",
+        ),
+        make_msg(
+            mid="m-child-1",
+            sender="Swim Club <coach@swimclub.example.com>",
+            subject="Saturday swimming gala warm-up moved to 08:15",
+            body="Please arrive by 08:05 poolside with goggles.",
+        ),
+        make_msg(
+            mid="m-bulk-1",
+            sender="Deals <deals@promo.example.com>",
+            subject="Flash warehouse clearance 50% off",
+            body="Unsubscribe anytime.",
+            labels=["CATEGORY_PROMOTIONS"],
+            list_unsub="<mailto:unsub@promo.example.com>",
+        ),
+        make_msg(
+            mid="m-auth-1",
+            sender="Vault Security <security@vault.example.com>",
+            subject=f"Your verification code is {auth_secret_code}",
+            body=f"Enter {auth_secret_code} to sign in.",
+            rfc822_id=auth_rfc822,
+        ),
+        make_msg(
+            mid="m-fresh-1",
+            sender="Courier <updates@courier.example.com>",
+            subject="Fresh parcel update under 30m floor",
+            body="Driver is 3 stops away.",
+            internal_ms=now_ms - 5 * 60 * 1000,
+        ),
+    ):
+        mail_store.ingest_message(raw_msg, classifier=seed_classifier)
+    mail_store.record_sync_meta(6)
+
+    # Mock Gemini server serving both Daybrief's Stage 2 Editor and mail-gateway's
+    # zero-tool map_messages endpoint over loopback.
+    recorded_tool_responses: list[list[dict[str, Any]]] = []
+    declared_tool_names: list[list[str]] = []
+    editor_runs = {"n": 0}
+
+    class MailGeminiHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            sys_text = (
+                (body.get("systemInstruction") or {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+            )
+            gen_cfg = body.get("generationConfig") or {}
+            contents = body.get("contents") or []
+
+            # Zero-tool map_messages subcall from mail-gateway-mcp
+            if "tools" not in body and "Morning Editor" not in sys_text:
+                resp = {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {"text": json.dumps({"includes_rim_tape": True})}
+                                ],
+                            }
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 20,
+                        "candidatesTokenCount": 5,
+                        "totalTokenCount": 25,
+                    },
+                }
+            elif gen_cfg.get("responseMimeType") == "application/json":
+                editor_runs["n"] += 1
+                idx = editor_runs["n"]
+                item_id = f"DB-{compact_date}-{idx}"
+                pkt = {
+                    "status": "ready",
+                    "deliver_verbatim_to_user": (
+                        f"Mail-integrated brief #{idx}: winter tyres parcel includes "
+                        "rim tape, and Saturday swim warm-up moved to 08:15."
+                    ),
+                    "items": [
+                        {
+                            "id": item_id,
+                            "title": f"Mail logistics highlight #{idx}",
+                            "kind": "intersection",
+                            "summary": "Paraphrased tyre order and swim club timing.",
+                            "why_now": "Timely logistics update.",
+                            "cooldown_key": (
+                                "mail:m-order-1" if idx == 1 else "mail:m-invoice-2"
+                            ),
+                            "source_hash": "",
+                            "provenance_refs": ["mail:m-order-1", "mail:m-child-1"],
+                        }
+                    ],
+                    "backstage_context_for_followups_only": {
+                        "item_dossiers": [
+                            {
+                                "item_id": item_id,
+                                "why_generated_and_provenance": (
+                                    "Connected ORD-701 and child tag mail with "
+                                    "withheld auth stub m-auth-1 noted in backstage."
+                                ),
+                                "backing_facts_and_figures": (
+                                    f"Withheld message m-auth-1 ({auth_rfc822})."
+                                ),
+                                "urls_and_paths": [
+                                    "https://mail.google.com/mail/?authuser=owner%40example.com#all/m-auth-1"
+                                ],
+                            }
+                        ],
+                        "checked_and_omitted": [],
+                        "assumptions_and_unknowns": [],
+                    },
+                }
+                resp = {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [{"text": json.dumps(pkt)}],
+                            }
+                        }
+                    ]
+                }
+            elif len(contents) == 1 and editor_runs["n"] == 0:
+                decls = (body.get("tools") or [{}])[0].get("functionDeclarations") or []
+                declared_tool_names.append([d["name"] for d in decls])
+                map_schema = {
+                    "type": "OBJECT",
+                    "properties": {"includes_rim_tape": {"type": "BOOLEAN"}},
+                    "required": ["includes_rim_tape"],
+                }
+                fcalls = [
+                    {"name": "search_mail", "args": {"tag": "child", "limit": 99}},
+                    {
+                        "name": "query_mail_structured",
+                        "args": {"table": "travel", "limit": 99},
+                    },
+                    {"name": "read_mail_message", "args": {"message_id": "m-auth-1"}},
+                    {"name": "read_mail_message", "args": {"message_id": "m-fresh-1"}},
+                    # 5 readable calls (hitting MAX_MAIL_READS_PER_RUN = 5) + 6th capped call
+                    *(
+                        [
+                            {
+                                "name": "read_mail_message",
+                                "args": {"message_id": "m-order-1"},
+                            }
+                            for _ in range(5)
+                        ]
+                    ),
+                    {"name": "read_mail_message", "args": {"message_id": "m-child-1"}},
+                    # 2 map calls (hitting MAX_MAIL_MAPS_PER_RUN = 2) + 3rd capped call
+                    {
+                        "name": "extract_from_mail",
+                        "args": {
+                            "task": "Check rim tape #1",
+                            "schema": map_schema,
+                            "message_ids": ["m-order-1"],
+                        },
+                    },
+                    {
+                        "name": "extract_from_mail",
+                        "args": {
+                            "task": "Check rim tape #2",
+                            "schema": map_schema,
+                            "message_ids": ["m-order-1"],
+                        },
+                    },
+                    {
+                        "name": "extract_from_mail",
+                        "args": {
+                            "task": "Check rim tape #3 over cap",
+                            "schema": map_schema,
+                            "message_ids": ["m-order-1"],
+                        },
+                    },
+                ]
+                resp = {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [{"functionCall": fc} for fc in fcalls],
+                            }
+                        }
+                    ]
+                }
+            else:
+                if len(contents) >= 3:
+                    recorded_tool_responses.append(
+                        [p["functionResponse"] for p in contents[-1]["parts"]]
+                    )
+                resp = {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [{"text": "Investigation complete."}],
+                            }
+                        }
+                    ]
+                }
+
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    gemini_srv = ThreadingHTTPServer(("127.0.0.1", 0), MailGeminiHandler)
+    gemini_port = gemini_srv.server_address[1]
+    gemini_thread = threading.Thread(target=gemini_srv.serve_forever, daemon=True)
+    gemini_thread.start()
+
+    mail_port = free_port()
+    mail_log = tmp / "mail-gateway-mcp.jsonl"
+    bearer_secret = "SECRET_MAIL_BEARER_TOKEN_4421"
+    # Note: mail-gateway-mcp runs with AGENT_OFFLINE unset so require_online allows
+    # serving the local SQLite store over loopback while daybrief runs AGENT_OFFLINE=1.
+    mg_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k != "AGENT_OFFLINE" and not k.startswith("MAIL_")
+    }
+    mg_env.update(
+        {
+            "UV_CACHE_DIR": UV_CACHE_DEFAULT,
+            "GEMINI_API_KEY": "test-key",
+            "MAIL_GATEWAY_GEMINI_URL": (
+                f"http://127.0.0.1:{gemini_port}/v1beta/models/{{model}}:generateContent"
+            ),
+            "MAIL_GATEWAY_HOURLY_READ_CAP": "20",
+            "MAIL_GATEWAY_DAILY_READ_CAP": "20",
+        }
+    )
+    mg_proc = subprocess.Popen(
+        [
+            MAIL_GATEWAY_MCP_PY,
+            str(MAIL_GATEWAY_MCP),
+            "--http",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(mail_port),
+            "--dir",
+            str(mail_data_dir),
+            "--allow-host",
+            "mail.example.com",
+            "--bearer-token",
+            f"daybrief:{bearer_secret}",
+            "--log",
+            str(mail_log),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=mg_env,
+    )
+    try:
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if mg_proc.poll() is not None:
+                err = mg_proc.stderr.read() if mg_proc.stderr else ""
+                raise AssertionError(
+                    f"mail-gateway-mcp exited early ({mg_proc.returncode}): {err}"
+                )
+            try:
+                st, _, data = raw_http_request(mail_port, "GET", "/up")
+                if st == 200 and json.loads(data)["status"] == "ok":
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise AssertionError("mail-gateway-mcp /up did not become ready")
+
+        store = tmp / "mail-daybrief-store"
+        paths = build_synthetic_sources(tmp / "mail-src", today_date)
+        # Configure bare base URL (no /mcp) to verify automatic /mcp suffixing.
+        write_store_config(
+            store,
+            [
+                *synthetic_inputs(paths),
+                {
+                    "id": "mail",
+                    "kind": "mail",
+                    "url": f"http://127.0.0.1:{mail_port}",
+                    "headers": {"Host": "mail.example.com"},
+                    "token_env": "MAIL_BEARER_TOKEN",
+                    "tags": ["child", "home"],
+                    "lookback_days": 7,
+                    "description": "Prepared Mail Gateway for logistics and club updates.",
+                },
+            ],
+            model="gemini-test-mail-editor",
+        )
+        run_cli(["--dir", str(store), "init"], env=clean_env(tmp))
+
+        db_env = clean_env(
+            tmp,
+            DAYBRIEF_DIR=str(store),
+            DAYBRIEF_GEMINI_BASE_URL=f"http://127.0.0.1:{gemini_port}/v1beta",
+            MAIL_BEARER_TOKEN=bearer_secret,
+            AGENT_OFFLINE="1",
+        )
+
+        # 1. daybrief doctor: PASS when loopback gateway reachable with valid token;
+        # WARN when remote token_env unset; graceful offline skip on non-loopback URL.
+        doc_ok = json.loads(
+            run_cli(["--dir", str(store), "doctor", "--json"], env=db_env).stdout
+        )
+        assert doc_ok["healthy"] is True, doc_ok
+        assert any(
+            f["level"] == "PASS" and "Input 'mail' (mail): Mail" in f["summary"]
+            for f in doc_ok["findings"]
+        ), doc_ok
+
+        remote_cfg = write_store_config(
+            tmp / "remote-mail-store",
+            [{"id": "mail", "kind": "mail", "url": "https://mail.example.com"}],
+        )
+        doc_unset = run_cli(
+            [
+                "--dir",
+                str(store),
+                "--config",
+                str(remote_cfg),
+                "doctor",
+                "--json",
+            ],
+            env=clean_env(tmp, MAIL_BEARER_TOKEN="", AGENT_OFFLINE="1"),
+            check=False,
+        )
+        assert doc_unset.returncode == 1
+        assert any(
+            f["level"] == "WARN" and "$MAIL_BEARER_TOKEN is not set" in f["summary"]
+            for f in json.loads(doc_unset.stdout)["findings"]
+        )
+
+        offline_remote = json.loads(
+            run_cli(
+                [
+                    "--dir",
+                    str(store),
+                    "--config",
+                    str(remote_cfg),
+                    "collect",
+                    "--date",
+                    today_iso,
+                    "--json",
+                ],
+                env=clean_env(tmp, MAIL_BEARER_TOKEN=bearer_secret, AGENT_OFFLINE="1"),
+            ).stdout
+        )
+        assert offline_remote["mail"]["status"] == "offline", offline_remote["mail"]
+
+        # 2. Stage 1 collect: 0 read budget consumed, secret/URL/header stripping,
+        # bulk excluded, structured + action_needed + tags + withheld_stubs captured.
+        collect1_proc = run_cli(
+            ["--dir", str(store), "collect", "--date", today_iso, "--json"],
+            env=db_env,
+        )
+        raw_snap1 = collect1_proc.stdout
+        for forbidden in (
+            bearer_secret,
+            f"127.0.0.1:{mail_port}",
+            "mail.example.com",
+            "MAIL_BEARER_TOKEN",
+            auth_secret_code,
+            "Flash warehouse clearance",
+            "Fresh parcel update under 30m floor",
+        ):
+            assert forbidden not in raw_snap1, f"leaked in snapshot: {forbidden!r}"
+
+        snap1 = json.loads(raw_snap1)
+        mail_inp = next(i for i in snap1["inputs"] if i["id"] == "mail")
+        assert mail_inp == {
+            "id": "mail",
+            "kind": "mail",
+            "label": "Mail",
+            "browsable_files": False,
+            "description": "Prepared Mail Gateway for logistics and club updates.",
+            "tags": ["child", "home"],
+        }, mail_inp
+        for stripped_key in ("url", "headers", "token_env", "lookback_days", "path"):
+            assert stripped_key not in mail_inp
+
+        m1 = snap1["mail"]
+        assert m1["status"] == "ok"
+        assert snap1["sources"]["mail"]["status"] == "ok"
+        assert m1["gateway_status"]["budget"]["hourly_used"] == 0, m1["gateway_status"]
+        assert m1["gateway_status"]["budget"]["daily_used"] == 0, m1["gateway_status"]
+        assert [r["order_number"] for r in m1["structured"]["orders"]] == ["ORD-701"]
+        assert [r["booking_ref"] for r in m1["structured"]["travel"]] == ["TRV-884"]
+        assert [r["message_id"] for r in m1["action_needed"]] == ["m-child-1"]
+        assert [r["message_id"] for r in m1["tagged"]["child"]] == ["m-child-1"]
+        assert m1["tagged"]["home"] == [], m1["tagged"]  # m-bulk-1 excluded!
+        stubs_by_id = {s["message_id"]: s for s in m1["withheld_stubs"]}
+        assert set(stubs_by_id) == {"m-auth-1", "m-fresh-1"}, stubs_by_id
+        assert stubs_by_id["m-auth-1"]["rfc822_message_id"] == auth_rfc822
+        assert stubs_by_id["m-auth-1"]["gmail_url"].endswith("#all/m-auth-1")
+        assert "owner%40example.com" in stubs_by_id["m-auth-1"]["gmail_url"]
+        assert stubs_by_id["m-fresh-1"]["reason"] == "age_floor"
+        assert stubs_by_id["m-fresh-1"]["gmail_url"].endswith("#all/m-fresh-1")
+
+        # Verify EDITOR_SYSTEM_PROMPT contains anti-inbox-guilt & paraphrase/withheld rules
+        assert "unread count" in cli.EDITOR_SYSTEM_PROMPT
+        assert "gmail_url" in cli.EDITOR_SYSTEM_PROMPT
+
+        # 3. Stage 2 Run 1: search_mail, query_mail_structured, read_mail_message
+        # (withheld deep link + MAX_MAIL_READS_PER_RUN=5 cap), extract_from_mail
+        # (MAX_MAIL_MAPS_PER_RUN=2 cap).
+        gen1 = json.loads(
+            run_cli(
+                ["--dir", str(store), "generate", "--date", today_iso, "--json"],
+                env=db_env,
+            ).stdout
+        )
+        assert {
+            "search_mail",
+            "query_mail_structured",
+            "read_mail_message",
+            "extract_from_mail",
+        } <= set(declared_tool_names[0]), declared_tool_names
+
+        resps = recorded_tool_responses[0]
+        assert len(resps) == 13, len(resps)
+        # search_mail(tag="child") -> m-child-1, bulk excluded
+        assert [m["message_id"] for m in resps[0]["response"]["items"]] == ["m-child-1"]
+        # query_mail_structured(table="travel") -> m-travel-1
+        assert [m["message_id"] for m in resps[1]["response"]["items"]] == [
+            "m-travel-1"
+        ]
+        # read_mail_message("m-auth-1") & ("m-fresh-1") -> withheld errors with gmail_url
+        withheld_resp = resps[2]["response"]
+        assert withheld_resp["reason"] == "otp_code", withheld_resp
+        assert withheld_resp["message_id"] == "m-auth-1"
+        assert withheld_resp["rfc822_message_id"] == auth_rfc822
+        assert withheld_resp["gmail_url"].endswith("#all/m-auth-1")
+        assert auth_secret_code not in json.dumps(withheld_resp)
+
+        fresh_resp = resps[3]["response"]
+        assert fresh_resp["reason"] == "age_floor", fresh_resp
+        assert fresh_resp["message_id"] == "m-fresh-1"
+        assert fresh_resp["gmail_url"].endswith("#all/m-fresh-1")
+
+        # 5 allowed read_mail_message("m-order-1") calls succeed; 6th hits MAX_MAIL_READS_PER_RUN
+        for idx in range(4, 9):
+            assert "rim tape included" in resps[idx]["response"]["normalized_text"]
+        assert "per-brief cap (5) exhausted" in resps[9]["response"]["error"]
+
+        # 2 allowed extract_from_mail calls succeed; 3rd hits MAX_MAIL_MAPS_PER_RUN
+        for idx in (10, 11):
+            assert (
+                resps[idx]["response"]["results"][0]["result"]["includes_rim_tape"]
+                is True
+            )
+        assert "per-brief cap (2) exhausted" in resps[12]["response"]["error"]
+
+        # 4. Seed a new structured email and verify delta_since_last_brief["new_or_updated_mail"]
+        # and active_cooldowns filtering on mail:<message_id> across Run 2!
+        mail_store.ingest_message(
+            make_msg(
+                mid="m-invoice-2",
+                sender="City Water <billing@utility.example.com>",
+                subject="Invoice #INV-2026-88 due",
+                body="Amount due: £95.00.",
+                internal_ms=now_ms - 45 * 60 * 1000,
+            ),
+            classifier=seed_classifier,
+        )
+        snap2 = json.loads(
+            run_cli(
+                ["--dir", str(store), "collect", "--date", today_iso, "--json"],
+                env=db_env,
+            ).stdout
+        )
+        # Verify gateway budget charged exactly 5 reads + 2 maps = 7 (6th read, 3rd map,
+        # withheld read, and Stage 1 collect2 all charged 0!).
+        assert snap2["mail"]["gateway_status"]["budget"]["daily_used"] == 7, snap2[
+            "mail"
+        ]["gateway_status"]
+
+        delta2 = snap2["changes"]["delta_since_last_brief"]
+        assert delta2["has_baseline"] is True
+        assert delta2["baseline_brief_id"] == gen1["brief_id"]
+        assert [m["id"] for m in delta2["new_or_updated_mail"]] == [
+            "mail:m-invoice-2"
+        ], delta2["new_or_updated_mail"]
+        assert delta2["new_or_updated_mail"][0]["change"] == "added"
+        assert delta2["new_or_updated_mail"][0]["category"] == "invoices"
+
+        recent_mail_ids = [
+            m["id"] for m in snap2["changes"]["recent_activity_7d"]["recent_mail_items"]
+        ]
+        assert "mail:m-invoice-2" in recent_mail_ids
+        assert "mail:m-order-1" not in recent_mail_ids  # suppressed by active_cooldowns
+
+        time.sleep(0.01)
+        gen2 = json.loads(
+            run_cli(
+                ["--dir", str(store), "generate", "--date", today_iso, "--json"],
+                env=db_env,
+            ).stdout
+        )
+        assert gen2["brief_id"] != gen1["brief_id"]
+
+        mg_proc.send_signal(signal.SIGTERM)
+        assert mg_proc.wait(timeout=10) == 0
+    finally:
+        if mg_proc.poll() is None:
+            mg_proc.kill()
+            mg_proc.wait()
+        if mg_proc.stderr:
+            mg_proc.stderr.close()
+        gemini_srv.shutdown()
+        gemini_srv.server_close()
+        gemini_thread.join(timeout=5)
+
+    return "mail-gateway HTTP MCP, 0-budget Stage 1, secret stripping, deltas/cooldowns, and Stage 2 caps/withholding verified"
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="daybrief-test."))
     populated: tuple[Path, str, str, str] | None = None
@@ -3471,6 +4147,10 @@ def main() -> int:
         case(
             "Chalk /api/products HTTP adapter, plain-table brands/sizing, and SQLite crowding fix",
             lambda: test_chalk_api_and_sqlite_crowding(tmp),
+        )
+        case(
+            "Prepared Mail Gateway HTTP MCP adapter, 0-budget Stage 1, mail deltas, and Stage 2 caps/withholding",
+            lambda: test_mail_gateway_integration_and_stage2_tools(tmp),
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
