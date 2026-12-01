@@ -1960,6 +1960,37 @@ def call_gemini_decisions(
 
 # --- Gmail Read-Only Client (stdlib urllib) ----------------------------------
 
+GMAIL_RETRYABLE_403_REASONS = frozenset(
+    {"rateLimitExceeded", "userRateLimitExceeded", "backendError"}
+)
+
+
+def _gmail_error_reason(exc: urllib.error.HTTPError) -> str:
+    """Extract the machine-readable Gmail API error reason from an HTTPError body."""
+    try:
+        raw = exc.read(4096).decode("utf-8", errors="replace")
+        payload = json.loads(raw)
+    except (OSError, ValueError):
+        return ""
+    err = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(err, dict):
+        return ""
+    errors = err.get("errors")
+    if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+        reason = str(errors[0].get("reason") or "").strip()
+        if reason:
+            return reason
+    return str(err.get("status") or "").strip()
+
+
+def _gmail_retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
+    """Compute a gentle backoff delay, honoring numeric Retry-After when present."""
+    if exc.headers is not None:
+        ra = (exc.headers.get("Retry-After") or "").strip()
+        if ra.isdigit():
+            return float(max(1, min(30, int(ra))))
+    return float(min(30, 2 ** (attempt + 1)))
+
 
 class GmailReadOnlyClient:
     """Minimal read-only Gmail REST API client using stdlib urllib."""
@@ -2049,13 +2080,18 @@ class GmailReadOnlyClient:
                     self._access_token = None
                     refreshed_on_401 = True
                     continue
-                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
-                    time.sleep(2**attempt)
+                reason = _gmail_error_reason(e)
+                retryable = e.code in (429, 500, 502, 503, 504) or (
+                    e.code == 403 and reason in GMAIL_RETRYABLE_403_REASONS
+                )
+                if retryable and attempt < 3:
+                    time.sleep(_gmail_retry_delay(e, attempt))
                     continue
-                raise SyncError(f"Gmail API HTTP {e.code} on {path}") from None
+                suffix = f" ({reason})" if reason else ""
+                raise SyncError(f"Gmail API HTTP {e.code}{suffix} on {path}") from None
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 if attempt < 3:
-                    time.sleep(2**attempt)
+                    time.sleep(2 ** (attempt + 1))
                     continue
                 raise SyncError(f"Gmail API network error on {path}: {e}") from None
         raise SyncError(f"Gmail API retries exhausted on {path}")
