@@ -1,175 +1,129 @@
 # taskgo Model
 
-Read this when you decide where a fact or file belongs, create or restructure a
-project, write a project README or an ADR, or set scheduling fields
+Read this when deciding where a file or fact belongs, creating or restructuring
+a project, writing a project `README.md` or ADR, or setting scheduling fields
 (`blocked_by`, `wait_for`, `due`, `stale_after`).
 
 ## Control and Artifact Repositories
 
-A **control repository** (also called the control repo or tracker) holds private
-task tracking, plans, decisions, and project working files for one or more
-external **artifact repositories**. Artifact repositories hold the product code,
-libraries, and their tests. Their commits never carry tracker metadata.
-Reference or fetch very large artifacts (cloned repositories, heavy binary test
-data) on demand rather than checking them into the control repository.
+A **control repository** (tracker) holds private tasks, plans, decisions, and
+working notes for one or more **artifact repositories**. Artifact repositories
+hold code, libraries, and tests; their commits never carry tracker metadata. Do
+not check large clones or heavy binaries into the control repository—link or
+fetch them on demand.
 
-A project grows only as far as it needs. A light project is `README.md`,
-`STATUS.md`, and `tasks/`; a long initiative adds `PLAN.md`, `decisions/`,
-`references/`, and so on. Over MCP or `taskgo apply`, create a new project with
-`create` (`kind: "project"`) before writing files or tasks into it; in a local
-checkout, create `<project>/README.md` and `STATUS.md` directly (or via
-`taskgo apply`).
+A **system project** tracks something you operate (machines, services, a
+household) instead of code. Its durable facts live in a **knowledge skill**,
+which plays the role of the artifact repository. Update that skill when a task
+changes the system, cite its commit in `--ref`, and name the skill in the
+project `README.md` instead of copying its facts.
+
+Projects start small (`README.md`, `STATUS.md`, `tasks/`) and add folders only
+when needed. To create a new project:
+
+- **Local checkout:** Create `<project>/README.md` and `STATUS.md` (or use
+  `taskgo apply`).
+- **MCP or `taskgo apply`:** Run `create` with `kind: "project"` before writing
+  files or creating tasks.
 
 ## Directory Layout
 
 ```text
-AGENTS.md          # taskgo-managed block plus this repo's local policy
-README.md          # optional landing page; frontmatter may set timezone:
+AGENTS.md          # taskgo-managed block plus repo-wide local policy
+README.md          # optional landing page (frontmatter may set timezone:)
 <project>/
   README.md        # identity, map, standing rules (frontmatter: skills, etc.)
-  STATUS.md        # current situation, generated task block, next actions
+  STATUS.md        # current state, generated task block, next actions
   PLAN.md          # intended route forward (optional)
-  tasks/           # one record per task
-  decisions/       # ADRs for private or cross-artifact decisions
-  references/      # compounding reference pages, playbooks, domain notes
-  scripts/         # repeatable project helpers (queries, audits, reports)
-  results/         # run logs, benchmark telemetry, audit outputs
-  docs/            # authored prose deliverables, specs, or guides
+  tasks/           # one file per task (completed tasks stay here)
+  decisions/       # Nygard-style ADRs for private or cross-repo decisions
+  references/      # durable topic notes, playbooks, domain syntheses
+  scripts/         # repeatable project helpers (no skill-packaging bar)
+  results/         # raw run logs, benchmark telemetry, audit outputs
+  docs/            # authored specs or guides (if not hosted elsewhere)
   reports/         # authored reports, bugreports/, or reviews/
 ```
 
-Other directories (`bugreports/`, `reviews/`, `data/`, `dist/`, and so on) are
-fine when a project needs them; name them in the project README's map.
-`PROJECT.md` is a legacy name for the project README; the CLI still reads it
-when `README.md` is absent.
-
-**`references/`** holds topic and entity pages that outlive single tasks: domain
-syntheses, capability matrices, playbooks, and catalogues of external resources.
-When a task uncovers durable facts or disproves an earlier claim, fold the
-result into the right page in place. Link sources; keep observations,
-interpretations, and untested proposals apart; date observations when their age
-matters. Revise maintained pages, but keep the historical meaning of task
-outcomes, captured evidence, and dated reports. Link every page from the README
-map, directly or through a short index.
-
-Reference files remain freeform Markdown with no required schema—existing plain
-files stay valid. When a reference page has a real shelf life, relies on
-uncheckable external sources, or is being retired, optional YAML frontmatter
-fields compatible with the
-[Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format)
-make that state scannable:
-
-- `status`: `draft`, `stable` (default when omitted), or `deprecated`.
-- `superseded_by`: relative path (or skill/URL) to the replacement when
-  `status: deprecated`. Update the superseded file itself (frontmatter plus a
-  short note at the top) and keep it in place so inbound links from closed tasks
-  and commits remain valid without misleading later readers.
-- `stale_after`: `YYYY-MM-DD` review cutoff when the content has a known shelf
-  life (live prices, time-bounded research, expiring options); omit rather than
-  inventing a date.
-- `sources`: list of `{ id, resource, title }` entries paired with `[^id]`
-  footnotes in the body when claims come from external or mined material that
-  cannot be checked directly against code or a live system.
-
-Movement across layers is judgment-based and slight drift is normal: fold
-durable findings out of a task's `## Findings` into `references/` once another
-task will need them (leaving a brief summary and link in the closed task);
-update an existing knowledge skill directly instead of staging durable system
-facts in `references/`; graduate code-level docs to the artifact repository; and
-promote material to a new skill only when other projects keep needing it.
-
-**`scripts/`** holds repeatable helpers so later sessions reuse them instead of
-rewriting them. They need not meet the packaging bar of skill scripts. Raw run
-evidence belongs in `results/`. Label material imported from elsewhere and kept
-for history as such in the README map.
-
-## Non-Code and System Projects
-
-Not every project has a code repository; some have nothing outside the tracker.
-A **system project** tracks work on something the user operates, such as
-machines, services, or a household. Its durable description lives in a
-**knowledge skill**: a private skill that records current facts about particular
-systems, accounts, people, or places. The knowledge skill plays the role of the
-artifact repository. A task changes the system and finishes by updating the
-skill to the new state, with the skill commit in a `Ref:` trailer. The project
-README names the skill in its map and its `skills:` frontmatter instead of
-copying its facts.
+Other folders (`bugreports/`, `reviews/`, `data/`, `dist/`) are fine—just list
+them in the project `README.md` map. (`PROJECT.md` is a legacy fallback for
+`README.md`.)
 
 ## Where Knowledge Lives
 
-Each fact has one owner; other places link to it. Choose the owner by who needs
-the fact and how often it changes:
+Each fact has **one owner**; everywhere else links to it. Pick the owner by who
+needs it and how often it changes (`README.md` over months, `PLAN.md` over
+weeks, `STATUS.md` nearly every commit):
 
-| Kind of fact                                                 | Owner                                                                                |
-| ------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
-| How the code works and is built; code-level rules and ADRs   | Artifact repository                                                                  |
-| What a system, account, person, or place is; how to reach it | Knowledge skill                                                                      |
-| Authored reports, specs, guides, bug reports, reviews        | External canonical copy, or `<project>/docs/`, `reports/`, `bugreports/`, `reviews/` |
-| Repeatable project queries, probes, report helpers           | `<project>/scripts/` (or a skill once promoted)                                      |
-| Why the project exists, scope, map, standing rules           | Project `README.md`                                                                  |
-| Reasoning behind a private or cross-artifact rule            | Project `decisions/`                                                                 |
-| Intended route                                               | `PLAN.md`                                                                            |
-| Current situation and next actions                           | `STATUS.md`                                                                          |
-| A unit of work, its outcome, and findings                    | `tasks/`                                                                             |
-| Domain notes, playbooks, syntheses across tasks              | Project `references/`, linked from the README                                        |
-| Run evidence and benchmark telemetry                         | Project `results/`                                                                   |
-| Repo-wide local policy (time zone, reports, environment)     | Root `AGENTS.md`, outside the managed block                                          |
-| What changed, when, and why                                  | Git history (commit prose, `Ref:`, `Conversation:`)                                  |
+| Kind of fact                                 | Owner                                               |
+| -------------------------------------------- | --------------------------------------------------- |
+| Code design, build steps, code-level ADRs    | Artifact repository                                 |
+| System, account, person, or place facts      | Knowledge skill                                     |
+| Authored reports, specs, guides, reviews     | External canonical copy, or `docs/` / `reports/`    |
+| Repeatable project scripts and queries       | `<project>/scripts/` (or a skill once shared)       |
+| Why the project exists, scope, map, rules    | Project `README.md`                                 |
+| Reasoning behind private or cross-repo rules | Project `decisions/`                                |
+| Intended direction                           | `PLAN.md`                                           |
+| Current situation and next actions           | `STATUS.md`                                         |
+| A unit of work, its outcome, and findings    | `tasks/`                                            |
+| Cross-task domain notes and playbooks        | `<project>/references/`, linked from `README.md`    |
+| Run evidence and benchmark outputs           | `<project>/results/`                                |
+| Repo-wide policy (timezone, reports, env)    | Root `AGENTS.md`, outside the managed block         |
+| What changed, when, and why                  | Git history (commit prose, `Ref:`, `Conversation:`) |
 
-The project files differ mainly in how often they change: `README.md` over
-months, `PLAN.md` over weeks, and `STATUS.md` nearly every commit.
+**Handling drift:**
 
-Layouts drift, and old layouts persist. Work with them rather than reorganising
-everything at once:
+- **Repair as you go:** When you edit a file, replace copied facts with links to
+  their owner.
+- **The artifact wins:** If a tracker note disagrees with live code or systems,
+  the note is wrong.
+- **Declare exceptions:** Keep an in-repo `TODO.md` or custom folder if it works
+  better—just document what is canonical in the project `README.md` map.
 
-1. **One owner per fact; everywhere else links.** Pointers go stale more slowly
-   than copies.
-1. **Repair as you go.** When you touch a file, replace a copied fact with a
-   link to its owner, or move misplaced content to where it belongs.
-1. **The artifact wins.** When a description disagrees with the code or system
-   it describes, the description is wrong.
-1. **Declare exceptions instead of forcing moves.** An in-repository `TODO.md`,
-   an imported planning document, or a project that departs from these defaults
-   can stay; the project README map says what it is and whether it is canonical.
+### Maintaining `references/`
 
-## Project README
+Fold durable findings out of a task's `## Findings` into `<project>/references/`
+once another task will need them, leaving a short summary and link in the closed
+task. Link every reference file from the `README.md` map. Keep observations,
+interpretations, and untested proposals separate, and date observations when age
+matters.
 
-The project `README.md` is the stable, private description of the project. An
-artifact repository's README describes the code to anyone who has it. The
-project README describes the user's stewardship of it: things that are true
-because this project exists, and that a stranger with only the code would not
-need or should not see. It has three roles:
+Reference files are plain Markdown by default. Add optional YAML frontmatter
+only when a page has a real shelf life, uncheckable external sources, or is
+being retired:
 
-- **Identity:** why the project exists, whom it serves, what success looks like,
-  and what is in and out of scope ("not the in-repository backlog", "no paid
-  APIs").
-- **Map:** where everything lives: checkouts, remotes and forks, deployments,
-  data, `references/` and `scripts/`, related projects, and the knowledge skills
-  for the systems it runs on. Give one-line summaries, and say which source is
-  canonical where several overlap.
-- **Standing rules:** constraints that outlast any task, especially private ones
-  such as data-safety rules, spending limits, and publication boundaries. State
-  each rule briefly and link the ADR that explains it, if there is one.
+- `status`: `draft`, `stable` (default), or `deprecated`.
+- `superseded_by`: relative path or URL when `status: deprecated`. Keep the old
+  file in place with a short top note so links from closed tasks stay valid.
+- `stale_after`: `YYYY-MM-DD` review date for time-bounded content (omit rather
+  than guessing).
+- `sources`: list of `{ id, resource, title }` paired with `[^id]` footnotes for
+  claims that cannot be verified against live code or systems.
 
-To test a sentence, ask whether it will still be true after the next five tasks
-finish. If not, it belongs in `STATUS.md`, `PLAN.md`, or a task. Code facts,
-system facts, the reasoning behind rules, and history belong to the owners in
-the table above; the README links to them.
+## Project `README.md`
 
-Optional frontmatter holds project configuration. `skills` lists the agent
-skills to use on the project, named as the `skill` CLI resolves them (a catalog
-short name, optionally `namespace:name`). `taskgo skills <project>` prints the
-list, `taskgo handoff` carries it, and `taskgo doctor` warns about unknown
-names. A `**Domain / Stakeholders:**` line anchors thematic grouping in
+A project `README.md` records your private stewardship—things true because this
+project exists, not public code docs. It covers three things:
+
+- **Identity:** Why the project exists, who it serves, and what is in or out of
+  scope.
+- **Map:** Where everything lives (repos, checkouts, deploys, `references/`,
+  `scripts/`, related projects, and knowledge skills) with one-line summaries
+  and which source is canonical.
+- **Standing rules:** Long-lived constraints (data safety, spend limits,
+  publication boundaries), linked to ADRs when present.
+
+*Litmus test:* If a sentence will not still be true after five more tasks, move
+it to `STATUS.md`, `PLAN.md`, or a task.
+
+Optional frontmatter: `skills:` lists catalog skill names (`taskgo skills`
+prints them, `handoff` carries them, `doctor` warns on unknown names). A
+`**Domain / Stakeholders:**` line helps group work in
 [activity reports](activity-reports.md).
-
-Suggested skeleton (existing headings such as `## Artifacts` or `## Boundaries`
-serve the map role and need not be renamed):
 
 ```markdown
 ---
 skills:
-  - <skill needed when working on this project>
+  - <skill needed for this project>
 ---
 
 # Project Name
@@ -182,54 +136,35 @@ In scope, and explicitly out of scope.
 
 ## Map
 
-- Repository: <https://github.com/owner/repo>; local checkout: `~/workspace/repo`
-- Deployment and host details: the `<knowledge-skill>` skill
-- Reference notes: [`references/topic.md`](references/topic.md) — one-line summary
-- Backlog: this tracker owns <X>; the in-repository `TODO.md` owns <Y>
-- Related projects: [other](../other/README.md) owns <Z>
+- Repository: <https://github.com/owner/repo>; checkout: `~/workspace/repo`
+- Host details: the `<knowledge-skill>` skill
+- Notes: [`references/topic.md`](references/topic.md) — one-line summary
+- Backlog: this tracker owns <X>; in-repo `TODO.md` owns <Y>
 
 ## Constraints
 
-- Standing rule, briefly ([ADR](decisions/001-rule.md)).
+- Standing rule ([ADR](decisions/001-rule.md)).
 ```
-
-## Task Records
-
-Completed tasks stay in `tasks/` as permanent records with `status: done`.
-`STATUS.md` keeps context bounded: its generated block lists only `In progress`,
-`Blocked`, `Due soon` (open tasks due within 7 days), and active `Decisions`,
-with state counts. `## Summary` says where the project stands now in a few
-sentences; it is rewritten whole, not appended to, and finished work leaves it
-(done tasks and Git history keep that). `## Next` is the next few concrete
-actions. If a record is ever removed from the working tree, `taskgo history`
-reads it from Git.
 
 ## ADR Lifecycle
 
-Projects with durable architectural rules keep Nygard-style ADRs in
-`<project>/decisions/NNN-slug.md`, with `## Status`, `## Context`,
-`## Decision`, and `## Consequences` sections (written directly as Markdown
-files on the CLI and committed with `commit` or `checkpoint --all`).
+Keep Nygard-style ADRs in `<project>/decisions/NNN-slug.md` with `## Status`,
+`## Context`, `## Decision`, and `## Consequences` (commit with `commit` or
+`checkpoint --all`).
 
-- **Superseding:** when a newer ADR replaces an older decision, record
-  `supersedes: [001-old-decision.md]` (filename, stem, or numeric prefix such as
-  `001`) in the *newer* ADR's frontmatter so `taskgo sync` and `taskgo doctor`
-  track the graph. Also update the *older* ADR's `## Status` section (for
-  example, `Superseded by [004-new-decision.md](004-new-decision.md)`) so a
-  reader landing directly on the old file sees immediately that it is no longer
-  active. Leave the older ADR's `Context`, `Decision`, and `Consequences` intact
-  (edit an accepted ADR in place only for typos, status updates, broken links,
-  or implementation notes, never to change its decision).
-- **Projection:** `taskgo sync` lists only active (not superseded) ADRs in the
-  `### Decisions` part of the generated `STATUS.md` block.
-- **Checks:** `taskgo doctor` checks `supersedes` targets and cycles. For active
-  ADRs it warns about citations of superseded ADRs and broken relative links. A
-  superseded ADR's old links are exempt.
+- **Do not rewrite history:** Edit an accepted ADR only for typos, status
+  updates, broken links, or implementation notes—never to change its decision.
+- **Superseding:** In the *new* ADR's frontmatter, add
+  `supersedes: [001-old-decision.md]` (filename, stem, or number). In the *old*
+  ADR's `## Status`, add `Superseded by [004-new.md](004-new.md)`.
+- **Sync and checks:** `taskgo sync` lists only active ADRs in `STATUS.md`.
+  `taskgo doctor` checks `supersedes` targets, cycles, broken links, and active
+  ADRs that cite superseded ones (old links inside superseded ADRs are exempt).
 
 ## Scheduling Fields
 
-Most tasks need none of these. Use them when something outside the task's own
-work decides when it can start or end:
+Most tasks need none of these. Use them only when something outside the task
+controls when it can start or finish:
 
 ```yaml
 blocked_by: [TASK-1627D]
@@ -238,41 +173,28 @@ due: 2026-10-15
 stale_after: 2026-11-01
 ```
 
-- **`blocked_by`:** other `TASK-XXXXX` IDs only. Record the edge on the task
-  that is *held*, never on the blocker. When `taskgo doctor` reports a resolved
-  blocker, remove it, or re-plan if the blocker was cancelled.
-- **`wait_for`:** external or time gates that keep a task off the ready list.
-  Use a typed gate where one fits: an ISO date (`YYYY-MM-DD`, resolved once
-  today reaches it), an issue reference (`issue/123`, `gh:owner/repo#12`), a
-  handle (`@reviewer`), or an `http(s)` URL. Otherwise write the condition as
-  one line of free text (`ShellCheck release with SC2337`). `taskgo triage`
-  resolves dates and polls `gh:` issues with the `gh` CLI; other typed
-  references are tracked but not polled. Those, handles, URLs, and free text
-  hold the task until someone removes them. The CLI refuses free text that
-  contains a task ID or a gate it would rather see as its own entry, and says
-  why.
-- **`due`:** a committed deadline. `taskgo triage` reports overdue and due-soon
-  (within 48 hours) tasks; `taskgo list --state ready` sorts near deadlines
-  first.
-- **`stale_after`:** a relevance cutoff. After it, `taskgo triage` surfaces the
-  task (or `<project>/references/*.md` file) so you re-scope, refresh, or close
-  it.
+- **`blocked_by`:** Other `TASK-XXXXX` IDs only. Put it on the task that is
+  *held*, never on the blocker. Remove it once `doctor` flags the blocker as
+  resolved (or re-plan if cancelled).
+- **`wait_for`:** External or time gates that keep a task off the ready list.
+  Use a typed gate when one fits: ISO date (`YYYY-MM-DD`), issue ref
+  (`issue/123`, `gh:owner/repo#12`), handle (`@reviewer`), or `http(s)` URL.
+  Otherwise write a single line of plain text. `taskgo triage` resolves dates
+  and polls `gh:` issues; remove other gates manually when cleared.
+- **`due`:** A committed deadline. `triage` flags overdue and due-soon (≤48 h)
+  tasks; `list --state ready` sorts near deadlines first.
+- **`stale_after`:** A relevance cutoff on a task or `references/*.md` file.
+  After this date, `triage` surfaces it for review.
 
-`status: blocked` needs no warning while `blocked_by` or `wait_for` has an
-unresolved entry. Run `taskgo triage [PROJECT]` to list only the open tasks and
-reference files whose dates have passed, deadlines are near, or upstream issues
-moved. `taskgo doctor` stays structural and time-independent, printing a single
-`[INFO]` count when `triage` items exist.
+Run `taskgo triage [PROJECT]` to see due, unblocked, or stale items (`doctor`
+stays time-independent and prints only an `[INFO]` count). A task with an
+unresolved `blocked_by` or `wait_for` stays off the ready list whether its
+status is `todo` or `blocked`. Use `--add-blocked-by`, `--remove-blocked-by`,
+`--add-wait-for`, `--remove-wait-for`, `--set-wait-for`, `--due`, and
+`--stale-after` on `create`/`update`. Run `taskgo schema` for the full field
+list.
 
-On `create` and `update`, `--add-blocked-by` and `--add-wait-for` add one entry;
-on `update`, `--remove-blocked-by` and `--remove-wait-for` remove one, and
-`--set-wait-for` replaces the whole `wait_for` list. Repeats and absent values
-are no-ops. `--due` and `--stale-after` set the dates. `update` refuses a
-blocker that is unknown, the task itself, or closes a cycle. `taskgo schema`
-lists every field and section.
-
-**Dates** are calendar days with no time zone. Only "today" depends on a zone:
-`TASKGO_TODAY=YYYY-MM-DD` wins, then an IANA `timezone:` (such as
-`Europe/London`) in the root `README.md` frontmatter, then the machine's local
-date. Set the repository zone so cloud sessions on UTC agree with local ones.
-`taskgo doctor` fails on an unknown zone.
+**Dates** are calendar days without a timezone. "Today" is resolved from:
+`TASKGO_TODAY=YYYY-MM-DD` → `timezone:` in root `README.md` frontmatter (e.g.,
+`Europe/London`) → machine local date. Set `timezone:` in root `README.md` so
+UTC cloud sessions match local ones.
