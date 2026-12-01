@@ -1,109 +1,77 @@
 # Activity Reports
 
-Read this when the user asks for a weekly, monthly, or quarterly summary of
-tracked work. An **activity report** turns the private tracker (`tasks/`, Git
-history, `STATUS.md`) into a short, outward-facing summary of what was achieved,
-why it matters to the reader, and what comes next.
+Read this when asked for a weekly, monthly, or quarterly summary of tracked
+work. An activity report turns private tracker records into a short,
+outward-facing summary of what was achieved, why it matters, and what comes
+next.
 
-A control repository may set its own audience, scope, grouping, and layout in
-the local-policy part of its root `AGENTS.md`. Follow that when it exists; the
-guidance below is the default.
+If root `AGENTS.md` sets a custom audience, scope, grouping, or layout, follow
+that first. Otherwise, use the defaults below.
 
-## Audience and Extraction
+## Extracting the Right Work
 
-A private tracker mixes **outward-facing outcomes** (work shipped, unblocked,
-discovered, or decided that matters to the report's readers) with **personal
-workbench upkeep** (maintaining private scripts or agent skills, tracker
-hygiene, local environment or account/access setup, and private admin or career
-notes). Know who the report is for before extracting work:
+A private tracker mixes **outward outcomes** (work shipped, unblocked, learned,
+or decided) with **personal upkeep** (private scripts, agent skills, tracker
+hygiene, account setup, admin notes).
 
-- **Filter for the Audience:** Unless the user asks for a personal log, include
-  tooling, query, or setup work only when the tool itself was shared with the
-  audience; otherwise report the downstream finding or deliverable it enabled
-  and drop the scaffolding.
-- **Read Task Outcomes:** Read `## Outcome` and `## Findings` in relevant `done`
-  and `cancelled` task records—do not summarize from task titles or `STATUS.md`
-  alone. Distinguish local findings from external actions: if a bug report,
-  review, or partner note was drafted or noticed locally (`todo`) rather than
-  filed or sent, do not phrase it as already reported.
-- **Check Live Blockers:** Before listing `blocked` work, check `wait_for` gates
-  (`taskgo check`, plus any external trackers `taskgo check` does not poll) so
-  items that already landed are reported as shipped or unblocked rather than
-  held.
-- **Strip Private and Sensitive Data:** Remove conversation and session URIs
-  (`<agent>://`, `conversation://`), `TASK-XXXXX` IDs, local branch names,
-  control-repository paths, credentials, API keys, and embargoed names.
-- **Keep Notes Outside the Report:** Leave the report itself ready to share. Put
-  any notes for the user—what was omitted, how themes were grouped, or which
-  tracker records have stale gates—in your chat reply unless asked otherwise.
+- **Filter for the audience:** Unless asked for a personal log, include tooling
+  or setup work only if the tool was shared. Otherwise report the outcome it
+  enabled and drop the scaffolding.
+- **Read task bodies, not just titles:** Check `## Outcome` and `## Findings` in
+  `done` and `cancelled` tasks. Never phrase a local draft or `todo` item as
+  already filed or sent.
+- **Verify live blockers:** Check `wait_for` gates (`taskgo triage` plus any
+  external trackers it does not poll) so already-landed items are reported as
+  shipped or unblocked.
+- **Strip private details:** Remove session URIs (`<agent>://`), `TASK-XXXXX`
+  IDs, local branch names, tracker paths, credentials, and embargoed names.
+- **Keep meta-notes in chat:** Leave the report ready to paste. Put notes about
+  omissions, grouping choices, or stale gates in your chat reply.
 
 ## Shaping the Report
 
-- **Plain English Over Internal Mechanics:** State what changed or was learned
-  and why it matters in plain, everyday English. Translate internal class names,
-  table schemas, and check codes into clear domain terms, and mention how
-  something was tested only when the method itself is the point (such as
-  hardware power measurement rather than unit-test assertion counts).
-- **Select, Don't Compress:** Treat each bullet as a signpost to the work, not
-  an abstract of every chart, edge case, or file inside it. Write 1–3 short,
-  easy-to-read sentences per bullet with at most one or two headline numbers,
-  and name one or two representative examples rather than full inventories
-  (*"shipped five doc fixes, including ..."* rather than listing all five). Aim
-  for a quick 1–2 minute scan overall (roughly 300–600 words for a weekly or
-  biweekly update, with `Next` trimmed to the few sharpest upcoming moves or
-  blockers), reaching that length by leaving out secondary sub-findings,
-  diagnostic backstory, and minor checks—never by packing more clauses or
-  parenthetical stats into each sentence.
-- **Impact Over Effort:** Roll all tasks for one initiative into a single
-  primary bullet (dropping routine plumbing and dead ends), and track a bug's
-  whole progression in one bullet naming the furthest state it reached
-  (reported, acknowledged, fix in progress, shipped).
-- **Honest, Optional Links:** Link an external artifact (PR, issue, published
-  doc, or dashboard) only when the reader can open it and it represents what the
-  author produced, changed, or is tracking as a real product or upstream
-  dependency—at most one canonical URL per deliverable. Leave unlinked work
-  unlinked rather than attaching an input reference document the author read, a
-  personal repository outside the audience's scope, or an administrative/access
-  ticket.
-- **Group by Domain or Stakeholder:** Group by problem domain or stakeholder
-  rather than repository folders, using the project README's
-  `**Domain / Stakeholders:**` line where present. Scale detail to the horizon:
-  tactical milestones and active blockers for weekly or biweekly reports;
-  consolidated milestones for monthly reports; systemic outcomes (dropping
-  individual bug fixes) for quarterly reports.
-- **Non-Terminal Work:** Keep `in-progress` milestones and genuinely unresolved
-  `blocked` dependencies brief under a forward-looking section; include a
-  `cancelled` task only when its conclusive finding saves the audience future
-  effort.
+- **Use Plain English:** Explain what changed and why it matters in everyday
+  words. Replace internal class names, schemas, and check codes with clear
+  domain terms. Mention test methods only when the method itself is the story.
+- **Select, do not compress:** Each bullet is a signpost, not an inventory.
+  Write 1–3 short sentences per bullet with at most 1–2 headline numbers and 1–2
+  representative examples. Aim for a 1–2 minute read (~300–600 words for a
+  weekly or biweekly update). Hit that target by cutting minor findings and
+  backstory—never by cramming clauses into dense sentences.
+- **Lead with impact:** Roll related tasks into one bullet (drop dead ends and
+  routine plumbing). Track a bug's whole arc in one bullet naming its furthest
+  state (reported, acknowledged, fix in flight, shipped).
+- **Link only real outputs:** Add at most one canonical `https://` URL per
+  deliverable—and only if the reader can open it and it is an output you built
+  or an upstream bug you are tracking. Do not link input reading material,
+  personal repos, or admin tickets.
+- **Group by domain or stakeholder:** Group by topic or stakeholder (using the
+  project README's `**Domain / Stakeholders:**` line if present), not by folder
+  names. Scale detail to the horizon: milestones and active blockers (weekly),
+  consolidated milestones (monthly), systemic outcomes (quarterly).
+- **Keep non-terminal work brief:** Put active milestones and real blockers in
+  `Next`. Mention a `cancelled` task only if its finding saves the audience
+  future work.
 
 ## Coherence Pass
 
-Bottom-up extraction across many projects—especially when split across parallel
-subagents or workers—creates local tunnel vision and orphaned fragments. Once
-the draft is assembled and stripped of private identifiers, **step back from the
-tracker files** (or run a fresh reader pass given only the draft report and
-target audience, without the intermediate extraction notes) and read the whole
-report cold:
+Extracting across many projects creates tunnel vision and stray fragments. After
+assembling and stripping the draft, read it cold (or ask a fresh subagent to
+review only the draft and target audience):
 
-1. **Reader relevance (*"Why am I reading this?"*):** Drop bullets that survived
-   only because a project folder had commits—especially enabling queries,
-   scripts, or setup left behind after the substantive study they supported was
-   merged into another bullet.
-1. **Readability and length:** If the draft runs past ~600 words or any bullet
-   stacks more than two numbers, inline lists, or long multi-clause sentences,
-   delete secondary sub-findings, backstory, and minor checks until every
-   sentence reads effortlessly—never compress prose into dense telegraphese to
-   keep extra facts.
-1. **Precision and attribution:** Check that stripped wording does not overstate
-   blast radius or phrase `todo` follow-ups as already sent, and spot-check
-   cited links and issue IDs against their underlying tasks to confirm each is
-   an audience-relevant output or upstream bug rather than input reading
-   material or administrative plumbing.
+1. **Relevance:** Drop any bullet that survived only because a folder had
+   commits—especially setup or query work whose main finding was already merged
+   into another bullet.
+1. **Length and flow:** If the draft exceeds ~600 words, or any bullet stacks
+   more than two numbers or long clauses, cut secondary details until every
+   sentence reads easily.
+1. **Accuracy:** Check that stripped text does not overstate impact or turn
+   `todo` items into sent actions. Spot-check links against the underlying tasks
+   to confirm each is an audience-facing deliverable or upstream issue.
 
 ## Example Layout
 
-One possible layout for a team snippet grouped by domain and stakeholder. Adapt
-the structure and length to fit the audience and `AGENTS.md`:
+Adapt structure and length to the audience and root `AGENTS.md`:
 
 ```markdown
 - [Author Name / Handle]

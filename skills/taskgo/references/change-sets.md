@@ -1,14 +1,13 @@
 # Change Sets
 
-Read this when you write a change-set file for `taskgo apply`, need the exact
-rules behind `taskgo edit`, or call the MCP write tools. Ordinary task work
-needs only `create`, `update`, and `edit`.
+Read this when writing JSON for `taskgo apply`, troubleshooting `taskgo edit`,
+or calling the MCP write tools (`create`, `apply_changes`, `edit_file`).
+Everyday CLI work needs only `create`, `update`, and `edit`.
 
-A change set is the unit of a typed write: a list of operations applied in
-order, all or none. `taskgo apply CHANGES.json` applies one to the working tree
-without committing, so the MCP server's write semantics can be tried offline.
-`taskgo edit` is a change set of one `edit_file`. The file is a JSON object with
-one key, `changes`:
+A **change set** is a list of operations applied in order—all succeed, or
+nothing is written. `taskgo apply CHANGES.json` runs one on the local working
+tree without committing; `taskgo edit` is a single-operation `edit_file` change
+set.
 
 ```json
 {"changes": [
@@ -24,101 +23,72 @@ one key, `changes`:
 
 ## Operations
 
-| Operation         | Keys                                                                                                 | Precondition                          |
-| ----------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------- |
-| `create`          | `kind` (`task`, `decision`, or `project`), `project`, `ref`, `slug`, `fields` (optional), `sections` | none; IDs and numbers are allocated   |
-| `set`             | `record`, `field`, `value`, `expected` (optional)                                                    | `expected`, when given                |
-| `add`, `remove`   | `record`, `field`, `values`                                                                          | none; repeats and absences are no-ops |
-| `replace_section` | `record`, `section`, `text`, `expected_hash`                                                         | the section's hash                    |
-| `write_file`      | `path`, `content`, `expected_blob` (optional), `executable` (optional)                               | absent, or the file's Git blob SHA    |
-| `delete_file`     | `path`, `expected_blob`                                                                              | the file's Git blob SHA               |
-| `edit_file`       | `path`, `old_string`, `new_string`, `replace_all` (optional), `expected_blob` (optional)             | `old_string` occurs; `expected_blob`  |
+| `op`              | Keys                                                                                    | Precondition                                   |
+| ----------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `create`          | `kind` (`task`, `decision`, `project`), `project`, `ref`, `slug`, `fields`?, `sections` | None; IDs/numbers allocated                    |
+| `set`             | `record`, `field`, `value`, `expected`?                                                 | `expected`, if given                           |
+| `add`, `remove`   | `record`, `field`, `values`                                                             | None (repeats/absences are no-ops)             |
+| `replace_section` | `record`, `section`, `text`, `expected_hash`                                            | Section hash matches (or `null` if absent)     |
+| `write_file`      | `path`, `content`, `expected_blob`?, `executable`?                                      | File is new, or matches Git blob SHA           |
+| `delete_file`     | `path`, `expected_blob`                                                                 | File matches Git blob SHA                      |
+| `edit_file`       | `path`, `old_string`, `new_string`, `replace_all`?, `expected_blob`?                    | `old_string` matches; `expected_blob` if given |
 
-## Keys
+## Operation Rules
 
-- **Projects:** `create` with `kind` `project` names a new top-level directory
-  in `project`. It takes `sections` `{"title": ...}` (the README heading),
-  optionally `fields` `{"skills": [...]}`, and no `ref` or `slug`. It writes
-  `README.md` and, unless one with content is there, `STATUS.md`. A directory
-  without a README that holds `STATUS.md` or `tasks/`, which `doctor` warns
-  about, becomes a project this way. An existing project, any other existing
-  directory, and an invalid name are refused. Because `write_file` refuses paths
-  outside an existing project, put `create` (`kind` `project`) first in a change
-  set before writing project files (`write_file` for new files, or `edit_file`
-  to expand the generated `README.md`) or creating its tasks.
-- **Records:** A task ID, a decision path, a project's `STATUS.md`, or `$name`
-  for a record an earlier `create` named with `ref`. `$name` also works in
-  `blocked_by` and `supersedes` values, so one set can create a task and the
-  task it blocks.
-- **Fields:** `set` takes a task's `status`, `due`, `stale_after`, or `title`,
-  and a decision's `status`; null clears an optional one. `add` and `remove`
-  take the set fields of the [schema](command-index.md#schema). Conversations
-  need an explicit `<agent>://<id>`.
-- **Sections:** `replace_section` takes a task section other than the title, or
-  `STATUS.md` Summary or Next. `expected_hash` is the hash `get_task` or
-  `get_project_status` reports, or null when the section is absent. A null
-  `text` removes an optional section. A new section goes where the schema orders
-  it. Supply the section body only: a leading own `## Heading` or `**Label:**`
-  is dropped with a note. Text that duplicates a section or adds or removes any
-  other section is refused. The result's `sections` list gives the current hash
-  of every section of each modified task and `STATUS.md` (`record`, `section`,
-  `hash`; null when absent), ready for the next `replace_section`.
-- **Files:** `write_file` writes project assets: any file in an existing project
-  outside `tasks/`, `decisions/`, and `STATUS.md`. It refuses `.git*` paths,
-  `..`, symbolic links, more than 256 KiB, non-UTF-8 content, and a `README.md`
-  whose frontmatter does not parse. Without `expected_blob` (or with null) the
-  file must be new. A file that exists is refused with its blob, which
-  `expected_blob` must name to overwrite it, so a write never loses a change
-  made since the caller read the file. `content` must be a string. `delete_file`
-  deletes a file whose blob is `expected_blob`, under the same path rules,
-  except a project's `README.md`. A rewritten file keeps its mode and a new one
-  is not executable, unless `executable` is `true` or `false`, which sets the
-  mode (100755 or 100644). Markdown is formatted, so the result reports each
-  written file's new blob SHA.
-- **Edits:** `edit_file` replaces exact text in an existing file, as Caxton's
-  `search_and_replace` does: `old_string` must occur exactly once, or
-  `replace_all` must be true. It edits the assets `write_file` writes and the
-  records too: tasks, decisions, and a project's `STATUS.md` outside its
-  generated block. Bytes match verbatim. Only when nothing matches, the file has
-  CRLF line endings, and `old_string` has bare `\n` ones, are both strings
-  retried with CRLF. Assets are written exactly as replaced and keep their mode.
-  A record must stay valid: its frontmatter parses, a task keeps its `id` and a
-  known status, no section appears twice that did not before, and entries added
-  to `blocked_by` or `supersedes` are checked as `add` checks them. Records are
-  formatted once the whole set has applied, so several edits of one record each
-  match the text the one before it left. Files and results are limited to 256
-  KiB. A miss is a precondition failure, with a unified diff against the closest
-  lines; several matches without `replace_all` are invalid.
-- **Edit results:** The result's `edits` list gives each edit's
-  `occurrences_replaced`, the `start_line` and `end_line` of its first
-  replacement (lines end at `\n`), and the file's `total_lines` and `blob` after
-  the set. Formatting can rewrap a record's edited lines, so the text there may
-  differ from `new_string`: `reformatted` says whether it does, and then `text`
-  holds those lines as they now stand, or, past 1 KiB, `text_omitted` is true
-  and the caller reads them back. A later edit of the same lines quotes that
-  text. With `replace_all`, the returned `text` and line numbers cover the first
-  replacement only. `reformatted` is judged after the whole set, so a later edit
-  of the same lines in the set also makes it true; `text` is still what to
-  quote.
+- **Creating a project (`create` with `kind: "project"`):** Creates
+  `<project>/README.md` and `STATUS.md` (takes `sections: {"title": ...}`,
+  optional `fields: {"skills": [...]}`; no `ref` or `slug`). Put this first in
+  the change set before any `write_file`, `edit_file`, or task creation in that
+  project.
+- **Referring to records:** Pass a task ID, decision path,
+  `<project>/STATUS.md`, or `$ref` for a record created earlier in the same
+  change set (`$ref` also works in `blocked_by` and `supersedes`).
+- **Fields (`set`, `add`, `remove`):** `set` updates task `status`, `due`,
+  `stale_after`, or `title`, and decision `status` (`null` clears optional
+  fields). `add`/`remove` update set fields listed in `taskgo schema`.
+  `conversations` entries must be `<agent>://<id>` URIs.
+- **Sections (`replace_section`):** Targets any task section except `title`, or
+  `STATUS.md` `Summary`/`Next`. Get `expected_hash` from `get_task` or
+  `get_project_status` (`null` if absent). Pass `text: null` to delete an
+  optional section.
+  - Send the **body text only** (a leading own heading/label is stripped with a
+    note).
+  - Never include `##` subheadings or text that adds/removes another section—use
+    `###` instead.
+  - Use the updated hashes in the response's `sections` list for any follow-up
+    call.
+- **Assets (`write_file`, `delete_file`):** Allowed for any UTF-8 file ≤256 KiB
+  inside an existing project *outside* `tasks/`, `decisions/`, and `STATUS.md`
+  (no `.git*`, `..`, or symlinks; `delete_file` cannot delete `README.md`). Omit
+  `expected_blob` for new files; pass the current blob SHA to overwrite.
+  Markdown files are formatted on write, so read the returned `blob` SHA for
+  later edits. Set `executable: true|false` to change mode (`100755`/`100644`).
+- **Exact edits (`edit_file`):** Works on both project assets and controlled
+  records (tasks, decisions, and `STATUS.md` outside its generated block), up to
+  256 KiB. `old_string` must match verbatim once (unless `replace_all: true`);
+  CRLF files fall back to CRLF matching if bare `\n` misses.
+  - Records must stay valid (frontmatter parses, task keeps `id` and valid
+    `status`, no duplicate sections, valid `blocked_by`/`supersedes`).
+  - Records are formatted once the whole set finishes. If formatting rewraps
+    your edit, the response sets `reformatted: true` and returns the new `text`
+    (or `text_omitted: true` if >1 KiB)—quote that returned text on any later
+    edit.
 
-## Validation and Refusals
+## Validation, Side Effects, and Refusals
 
-Each precondition is checked when its change applies, against the state the
-changes before it left. Validation then runs on the state after the whole set:
+Preconditions run step-by-step against the state left by earlier changes in the
+set. After all changes apply, whole-set validation checks:
 
-- added blockers and superseded decisions exist;
-- no `blocked_by` or `supersedes` cycle passes through a changed record;
-- task IDs stay unique;
-- a task that becomes done, or whose Outcome changes while done, has a non-empty
-  Outcome.
+- Every added blocker or superseded decision exists, with no cycles.
+- Task IDs remain unique.
+- Any `done` task (or edited `done` Outcome) has a non-empty `Outcome`.
 
-Last, `STATUS.md` is regenerated for each project with a changed task, decision,
-or `STATUS.md`, and for each project with a task that a changed task blocks. A
-snapshot block shows only direct blockers, so no further project can change.
-Other projects' date-driven refreshes stay with `taskgo sync`.
+Finally, `STATUS.md` is regenerated for every touched project and any project
+with a task blocked by a changed task.
 
-A refusal names the change and its kind: `invalid` (malformed or disallowed),
-`precondition` (an expected value, hash, or blob that no longer holds), or
-`validation` (the whole set's result breaks a rule). Nothing is written. To read
-section hashes offline, use `taskgo status TASK_ID --json`,
-`taskgo handoff PROJECT|TASK_ID --json`, or `taskgo mcp --stdio --no-fetch`.
+If anything fails, **nothing is written** and the refusal names the change and
+kind: `invalid` (malformed/disallowed), `precondition` (stale value, hash, or
+blob, with a closest-line diff for `edit_file` misses), or `validation` (breaks
+a whole-set rule). To inspect hashes offline, run
+`taskgo status TASK_ID --json`, `taskgo handoff PROJECT|TASK_ID --json`, or
+`taskgo mcp --stdio --no-fetch`.
