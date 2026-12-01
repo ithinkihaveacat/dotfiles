@@ -51,6 +51,7 @@ Environment:
   DAYBRIEF_CONFIG            JSON config path (default: $DAYBRIEF_DIR/config.json)
   DAYBRIEF_CACHE_DIR         HTTP cache directory (default: $XDG_CACHE_HOME/daybrief)
   DAYBRIEF_MODEL             Model override (default: config.json or gemini-3.8-flash)
+  MAIL_BEARER_TOKEN          Default Bearer token for 'mail' gateway inputs
   GEMINI_API_KEY             API key used by generate and retro
   AGENT_OFFLINE              Set to 1 to forbid network calls and use cache
 
