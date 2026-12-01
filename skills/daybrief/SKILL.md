@@ -215,7 +215,7 @@ daybrief retro --rollback
 ## MCP Server
 
 `daybrief mcp` serves the operational store over stdio, or with `--http` over
-Streamable HTTP at `/mcp` (port `8794` by default):
+Streamable HTTP at `/mcp` (port `8795` by default):
 
 ```bash
 claude mcp add daybrief -- daybrief mcp
@@ -231,11 +231,14 @@ daybrief mcp --http
   `instructions` so scheduled cloud tasks (Gemini Scheduled Actions, ChatGPT
   Scheduled Tasks, Claude Routines) follow the presenter rules even without a
   local `SKILL.md` file.
-- **Access & logging:** `--access-team` and `--access-aud` require a valid
-  `Cf-Access-Jwt-Assertion` header on every HTTP path except unauthenticated
-  `GET /up`. Without them `--http` binds loopback only. Request records (never
-  briefing or feedback prose) are written to
-  `$XDG_STATE_HOME/daybrief/mcp.jsonl` and read by `mcp logs`.
+- **Access, Bearer auth & logging:** `--bearer-token`
+  (`DAYBRIEF_MCP_BEARER_TOKEN` / `MCP_BEARER_TOKEN`, supporting comma-separated
+  `label:token` pairs) and/or `--access-team` + `--access-aud` require either a
+  valid `Authorization: Bearer` token or `Cf-Access-Jwt-Assertion` JWT on every
+  HTTP path except unauthenticated `GET /up`. Without either configured,
+  `--http` binds loopback only. Request records (never briefing or feedback
+  prose) are written to `$XDG_STATE_HOME/daybrief/mcp.jsonl` and read by
+  `mcp logs`.
 
 ## Reference
 

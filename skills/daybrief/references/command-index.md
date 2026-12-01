@@ -206,25 +206,27 @@ Options:
 
 ```text
 Usage: daybrief mcp [-h] [--dir DIR] [--http] [--host HOST] [--port PORT]
-                    [--allow-host HOST] [--access-team HOST]
-                    [--access-aud AUD] [--log FILE]
+                    [--allow-host HOST] [--bearer-token TOKEN]
+                    [--access-team HOST] [--access-aud AUD] [--log FILE]
 
 Serve stored Daybrief morning briefings and Producer's Packets over MCP, and record explicit owner feedback.
 
 Options:
-  -h, --help          Display this help message and exit
-  --dir DIR           State directory (default: $DAYBRIEF_DIR, else
-                      ~/.local/state/daybrief)
-  --http              Serve HTTP at /mcp, not stdio
-  --host HOST         HTTP address
-  --port PORT         HTTP port (default: 8794)
-  --allow-host HOST   Also accept requests addressed to HOST, such as a
-                      tunnel's hostname
-  --access-team HOST  Cloudflare Access team domain (default:
-                      DAYBRIEF_MCP_ACCESS_TEAM)
-  --access-aud AUD    Cloudflare Access application audience tag (default:
-                      DAYBRIEF_MCP_ACCESS_AUD)
-  --log FILE          Request log (default: $DAYBRIEF_MCP_LOG)
+  -h, --help            Display this help message and exit
+  --dir DIR             State directory (default: $DAYBRIEF_DIR, else
+                        ~/.local/state/daybrief)
+  --http                Serve HTTP at /mcp, not stdio
+  --host HOST           HTTP address
+  --port PORT           HTTP port (default: 8795)
+  --allow-host HOST     Also accept requests addressed to HOST, such as a
+                        tunnel's hostname
+  --bearer-token TOKEN  Bearer token or comma-separated label:token list
+                        (default: $DAYBRIEF_MCP_BEARER_TOKEN)
+  --access-team HOST    Cloudflare Access team domain (default:
+                        DAYBRIEF_MCP_ACCESS_TEAM)
+  --access-aud AUD      Cloudflare Access application audience tag (default:
+                        DAYBRIEF_MCP_ACCESS_AUD)
+  --log FILE            Request log (default: $DAYBRIEF_MCP_LOG)
 
 Tools:
   get_today_brief   latest (or dated) briefing with silent Producer's Packet
@@ -235,6 +237,7 @@ Tools:
 Environment:
   DAYBRIEF_DIR                  State directory (default: ~/.local/state/daybrief)
   DAYBRIEF_MCP_LOG              Request log (default: $XDG_STATE_HOME/daybrief/mcp.jsonl)
+  DAYBRIEF_MCP_BEARER_TOKEN     Bearer token or comma-separated label:token pairs
   DAYBRIEF_MCP_ACCESS_TEAM      Cloudflare Access team domain
   DAYBRIEF_MCP_ACCESS_AUD       Cloudflare Access application audience tag
   DAYBRIEF_MCP_ACCESS_CERTS_URL Team certificate URL, for testing
@@ -246,9 +249,10 @@ Examples:
     --access-team example.cloudflareaccess.com --access-aud AUD
   mcp logs --server daybrief --since 1d
 
-GET /up is open for a proxy health check and is not logged. With both Access
-flags, every other HTTP request must carry a valid Cf-Access-Jwt-Assertion
-token; without them --http binds loopback only.
+GET /up is open for a proxy health check and is not logged. With Bearer and/or
+Access configured, every other HTTP request must carry a valid Authorization:
+Bearer token or Cf-Access-Jwt-Assertion header; without them --http binds
+loopback only.
 ```
 
 <!-- /generated -->

@@ -1828,11 +1828,13 @@ def test_mcp_http_access_and_logs(tmp: Path, store: Path, brief_id: str) -> str:
 
     port = free_port()
     log_path = tmp / "http-mcp.jsonl"
+    bearer_secret = "SUPER_SECRET_BEARER_TOKEN_77"
     env = clean_env(
         tmp,
         DAYBRIEF_DIR=str(store),
         DAYBRIEF_MCP_LOG=str(log_path),
         DAYBRIEF_MCP_ACCESS_CERTS_URL=f"http://127.0.0.1:{jwks_port}/certs",
+        DAYBRIEF_MCP_BEARER_TOKEN=f"bil:{bearer_secret}",
     )
     proc = subprocess.Popen(
         [
@@ -1898,7 +1900,7 @@ def test_mcp_http_access_and_logs(tmp: Path, store: Path, brief_id: str) -> str:
         )
         assert st_host == 421, st_host
 
-        # 3. Missing / expired / wrong-aud / wrong-iss / wrong-key JWT -> 401 refused
+        # 3. Missing / expired / wrong-aud / wrong-iss / wrong-key JWT / wrong Bearer -> 401 refused
         for label, bad_tok in (
             ("missing", None),
             ("expired", tokens["expired"]),
@@ -1913,6 +1915,47 @@ def test_mcp_http_access_and_logs(tmp: Path, store: Path, brief_id: str) -> str:
                 port, "POST", "/mcp", body=ping_body, headers=hdrs
             )
             assert st_bad == 401, (label, st_bad)
+
+        st_bad_bearer, _, _ = raw_http_request(
+            port,
+            "POST",
+            "/mcp",
+            body=ping_body,
+            headers={
+                **mcp_headers,
+                "Host": "daybrief.example.test",
+                "Authorization": "Bearer wrong-token-value",
+            },
+        )
+        assert st_bad_bearer == 401, st_bad_bearer
+
+        # Valid Authorization: Bearer token succeeds without Cf-Access-Jwt-Assertion
+        st_bearer_ok, _, bearer_raw = raw_http_request(
+            port,
+            "POST",
+            "/mcp",
+            body=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "list_briefs", "arguments": {"limit": 5}},
+                }
+            ).encode(),
+            headers={
+                **mcp_headers,
+                "Host": "daybrief.example.test",
+                "Authorization": f"Bearer {bearer_secret}",
+                "User-Agent": "daybrief-bearer-test/1",
+            },
+        )
+        assert st_bearer_ok == 200, (st_bearer_ok, bearer_raw)
+        assert (
+            json.loads(bearer_raw)["result"]["structuredContent"]["briefs"][0][
+                "brief_id"
+            ]
+            == brief_id
+        )
 
         authed_headers = {
             **mcp_headers,
@@ -2019,6 +2062,7 @@ def test_mcp_http_access_and_logs(tmp: Path, store: Path, brief_id: str) -> str:
             HTTP_CANARY,
             STDIO_CANARY,
             tokens["valid"],
+            bearer_secret,
             "alice@example.test",
             "Atlas winter wheelset",
         ),
@@ -2036,7 +2080,10 @@ def test_mcp_http_access_and_logs(tmp: Path, store: Path, brief_id: str) -> str:
         for r in records
         if r["outcome"] == "refused" and r.get("reason") == "unauthorized"
     ]
-    assert unauth_statuses == [401, 401, 401, 401, 401], unauth_statuses
+    assert unauth_statuses == [401, 401, 401, 401, 401, 401], unauth_statuses
+
+    bearer_log = next(r for r in records if r.get("tool") == "list_briefs")
+    assert re.fullmatch(r"[0-9a-f]{10}", bearer_log["caller"]), bearer_log
 
     probe_refusal = next(r for r in records if r.get("status") == 405)
     assert (probe_refusal["outcome"], probe_refusal["reason"]) == (

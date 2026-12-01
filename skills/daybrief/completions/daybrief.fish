@@ -99,6 +99,7 @@ complete -f -c daybrief -n '__fish_daybrief_using_command mcp' -l http -d 'Serve
 complete -c daybrief -n '__fish_daybrief_using_command mcp' -l host -x -d 'HTTP address'
 complete -c daybrief -n '__fish_daybrief_using_command mcp' -l port -x -d 'HTTP port'
 complete -f -c daybrief -n '__fish_daybrief_using_command mcp' -l allow-host -x -d 'Also accept this host'
+complete -f -c daybrief -n '__fish_daybrief_using_command mcp' -l bearer-token -x -d 'Bearer token or label:token list'
 complete -f -c daybrief -n '__fish_daybrief_using_command mcp' -l access-team -x -d 'Cloudflare Access team domain'
 complete -f -c daybrief -n '__fish_daybrief_using_command mcp' -l access-aud -x -d 'Cloudflare Access audience tag'
 complete -c daybrief -n '__fish_daybrief_using_command mcp' -l log -r -F -d 'Request log'

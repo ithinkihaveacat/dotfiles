@@ -26,6 +26,7 @@ import contextlib
 import contextvars
 import datetime
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
@@ -41,15 +42,17 @@ from typing import Any, NoReturn
 
 PROG = "daybrief mcp"
 VERSION = "1"
-DEFAULT_PORT = 8794
+DEFAULT_PORT = 8795
 MCP_PATH = "/mcp"
 MAX_REQUEST_BYTES = 1 * 1024 * 1024
 CERTS_TTL = 3600
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 ACCESS_HEADER = "cf-access-jwt-assertion"
+AUTH_HEADER = "authorization"
 CALLER_CLAIMS = ("sub", "email", "client_id", "azp")
 DIR_ENV = "DAYBRIEF_DIR"
 LOG_ENV = "DAYBRIEF_MCP_LOG"
+BEARER_ENV = "DAYBRIEF_MCP_BEARER_TOKEN"
 LOG_ARGS = (
     "date",
     "id_or_date",
@@ -368,6 +371,38 @@ class AccessVerifier:
             raise AccessError(f"Access token refused: {e}") from None
 
 
+class BearerVerifier:
+    """Validate Authorization: Bearer tokens in constant time (supports label:token)."""
+
+    def __init__(self, raw_spec: str):
+        self.tokens: list[tuple[str, bytes, str]] = []
+        for idx, part in enumerate(raw_spec.split(",")):
+            item = part.strip()
+            if not item:
+                continue
+            if ":" in item:
+                label, secret = item.split(":", 1)
+                label, secret = label.strip(), secret.strip()
+            else:
+                label, secret = f"bearer-{idx}", item
+            if secret:
+                self.tokens.append(
+                    (
+                        label,
+                        secret.encode("utf-8"),
+                        caller_key("bearer", label, secret),
+                    )
+                )
+
+    def verify(self, presented: str) -> str | None:
+        presented_bytes = presented.encode("utf-8", errors="surrogatepass")
+        matched: str | None = None
+        for _label, secret_bytes, key in self.tokens:
+            if hmac.compare_digest(presented_bytes, secret_bytes):
+                matched = key
+        return matched
+
+
 async def reply(
     send: Any,
     status: int,
@@ -403,7 +438,7 @@ def host_allowed(value: str, allowed: list[str]) -> bool:
 
 
 class Gate:
-    """ASGI wrapper: /up health check, Host allowlist, Access JWT, and logging."""
+    """ASGI wrapper: /up health check, Host allowlist, Bearer/Access auth, and logging."""
 
     def __init__(
         self,
@@ -411,8 +446,10 @@ class Gate:
         verifier: AccessVerifier | None,
         log: RequestLog,
         allowed_hosts: list[str],
+        bearer: BearerVerifier | None = None,
     ):
         self.app, self.verifier, self.log = app, verifier, log
+        self.bearer = bearer
         self.allowed_hosts = allowed_hosts
         health = {"status": "ok", "version": VERSION, "commit": source_commit()}
         self.health = json.dumps(health).encode()
@@ -447,19 +484,25 @@ class Gate:
                 return
             allowed, allow = method_allowed(path, method)
             refusal: tuple[int, str, Any] | None = None
-            if self.verifier is not None:
-                presented = headers.get(ACCESS_HEADER, "").strip()
-                if not presented:
+            if self.bearer is not None or self.verifier is not None:
+                authed_caller: str | None = None
+                auth_hdr = headers.get(AUTH_HEADER, "").strip()
+                if self.bearer is not None and auth_hdr.lower().startswith("bearer "):
+                    cand = auth_hdr[7:].strip()
+                    if cand:
+                        authed_caller = self.bearer.verify(cand)
+                if authed_caller is None and self.verifier is not None:
+                    presented = headers.get(ACCESS_HEADER, "").strip()
+                    if presented:
+                        with contextlib.suppress(AccessError):
+                            claims = self.verifier.verify(presented)
+                            authed_caller = caller_key(
+                                *(claims.get(c) for c in CALLER_CLAIMS)
+                            )
+                if authed_caller is None:
                     refusal = 401, "unauthorized", ()
                 else:
-                    try:
-                        claims = self.verifier.verify(presented)
-                    except AccessError:
-                        refusal = 401, "unauthorized", ()
-                    else:
-                        event.caller = caller_key(
-                            *(claims.get(c) for c in CALLER_CLAIMS)
-                        )
+                    event.caller = authed_caller
             if refusal is None and not allowed:
                 refusal = 405, "method not allowed", (("allow", allow),)
 
@@ -785,6 +828,7 @@ def build_app(
     verifier: AccessVerifier | None,
     log: RequestLog,
     allow_hosts: list[str],
+    bearer: BearerVerifier | None = None,
 ) -> Any:
     from mcp.server.transport_security import TransportSecuritySettings
     from starlette.applications import Starlette
@@ -820,7 +864,7 @@ def build_app(
 
     routes = [Route("/up", health, methods=["GET", "HEAD"]), *mcp_app.routes]
     app = Starlette(routes=routes, lifespan=lifespan)
-    return Gate(app, verifier, log, hosts)
+    return Gate(app, verifier, log, hosts, bearer=bearer)
 
 
 def serve_http(
@@ -830,15 +874,21 @@ def serve_http(
     verifier: AccessVerifier | None,
     log: RequestLog,
     allow_hosts: list[str],
+    bearer: BearerVerifier | None = None,
 ) -> None:
     import uvicorn
 
-    auth = f"Access {verifier.team}" if verifier else "no authentication"
+    modes: list[str] = []
+    if bearer:
+        modes.append("Bearer")
+    if verifier:
+        modes.append(f"Access {verifier.team}")
+    auth = " + ".join(modes) if modes else "no authentication"
     log_line(
         f"serving {MCP_PATH} on http://{host}:{port} ({auth}); request log {log.path}"
     )
     uvicorn.run(
-        build_app(store, verifier, log, allow_hosts),
+        build_app(store, verifier, log, allow_hosts, bearer=bearer),
         host=host,
         port=port,
         log_level="warning",
@@ -886,6 +936,7 @@ Tools:
 Environment:
   DAYBRIEF_DIR                  State directory (default: ~/.local/state/daybrief)
   DAYBRIEF_MCP_LOG              Request log (default: $XDG_STATE_HOME/daybrief/mcp.jsonl)
+  DAYBRIEF_MCP_BEARER_TOKEN     Bearer token or comma-separated label:token pairs
   DAYBRIEF_MCP_ACCESS_TEAM      Cloudflare Access team domain
   DAYBRIEF_MCP_ACCESS_AUD       Cloudflare Access application audience tag
   DAYBRIEF_MCP_ACCESS_CERTS_URL Team certificate URL, for testing
@@ -897,9 +948,10 @@ Examples:
     --access-team example.cloudflareaccess.com --access-aud AUD
   mcp logs --server daybrief --since 1d
 
-GET /up is open for a proxy health check and is not logged. With both Access
-flags, every other HTTP request must carry a valid Cf-Access-Jwt-Assertion
-token; without them --http binds loopback only."""
+GET /up is open for a proxy health check and is not logged. With Bearer and/or
+Access configured, every other HTTP request must carry a valid Authorization:
+Bearer token or Cf-Access-Jwt-Assertion header; without them --http binds
+loopback only."""
 
 
 class Parser(argparse.ArgumentParser):
@@ -958,6 +1010,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also accept requests addressed to HOST, such as a tunnel's hostname",
     )
     parser.add_argument(
+        "--bearer-token",
+        metavar="TOKEN",
+        help=f"Bearer token or comma-separated label:token list (default: ${BEARER_ENV})",
+    )
+    parser.add_argument(
         "--access-team",
         metavar="HOST",
         help="Cloudflare Access team domain (default: DAYBRIEF_MCP_ACCESS_TEAM)",
@@ -985,24 +1042,44 @@ def main() -> int:
             "Access needs both --access-team and --access-aud "
             "(or DAYBRIEF_MCP_ACCESS_TEAM and DAYBRIEF_MCP_ACCESS_AUD)"
         )
-    verifier = None
+    raw_bearer = (
+        args.bearer_token
+        if args.bearer_token is not None
+        else (os.environ.get(BEARER_ENV) or os.environ.get("MCP_BEARER_TOKEN") or "")
+    )
+    bearer: BearerVerifier | None = None
+    verifier: AccessVerifier | None = None
     if args.http:
+        if raw_bearer.strip():
+            cand_bearer = BearerVerifier(raw_bearer)
+            if cand_bearer.tokens:
+                bearer = cand_bearer
         if team and audience:
             verifier = AccessVerifier(
                 team,
                 audience,
                 os.environ.get("DAYBRIEF_MCP_ACCESS_CERTS_URL") or None,
             )
-        elif args.host not in LOOPBACK:
-            die(f"--http without Access serves loopback only, not {args.host}")
-    elif args.access_team or args.access_aud:
-        die("--access-team and --access-aud apply only to --http")
+        if bearer is None and verifier is None and args.host not in LOOPBACK:
+            die(
+                f"--http without Bearer or Access serves loopback only, not {args.host}"
+            )
+    elif args.access_team or args.access_aud or args.bearer_token:
+        die("--bearer-token, --access-team, and --access-aud apply only to --http")
 
     path = args.dir or os.environ.get(DIR_ENV) or cli.default_dir()
     store = cli.Store(path)
     store.ensure()
     if args.http:
-        serve_http(store, args.host, args.port, verifier, log, args.allow_host)
+        serve_http(
+            store,
+            args.host,
+            args.port,
+            verifier,
+            log,
+            args.allow_host,
+            bearer=bearer,
+        )
     else:
         serve_stdio(store, log)
     return 0
