@@ -4,13 +4,14 @@ description: >-
   Looks up AndroidX, Jetpack, Google Maven (Play Services, Play Billing, ML Kit,
   Firebase), and Maven Central library facts that change between releases:
   current artifact versions (ALPHA, BETA, RC, STABLE, SNAPSHOT, build IDs),
-  Maven coordinates for top-level and nested classes, direct dependencies,
-  published source code (-sources.jar), and Javadoc API reference HTML
-  (-javadoc.jar) for closed-source SDKs. Use when looking up Android or JVM
-  library versions, finding Maven coordinates, downloading source or Javadoc
-  JARs, inspecting class implementations or API contracts, or resolving library
-  dependencies. Do not use for general Android tutorials or platform framework
-  APIs where no Maven lookup is required.
+  Maven coordinates for top-level/nested classes and Kotlin top-level or
+  extension functions, direct dependencies, published source code
+  (-sources.jar), and Javadoc API reference HTML (-javadoc.jar) for
+  closed-source SDKs. Use when looking up Android or JVM library versions,
+  finding Maven coordinates, downloading source or Javadoc JARs, inspecting
+  class or Compose function implementations or API contracts, or resolving
+  library dependencies. Do not use for general Android tutorials or platform
+  framework APIs where no Maven lookup is required.
 compatibility: >-
   Requires curl, xmllint (libxml2-utils), jar (JDK), jq, perl. Needs network
   access to dl.google.com, repo1.maven.org, and androidx.dev, or a cache left
@@ -27,13 +28,16 @@ and published Javadoc HTML. References to `scripts/...` in this skill are
 relative to this skill directory. The script handles complex resolution logic
 that manual queries miss:
 
-- Class-to-coordinate lookup in the cached GMaven class index (including nested
-  `Outer.Inner` and `Outer$Inner` classes)
-- Class-name search over that same index
+- Symbol-to-coordinate lookup in the cached GMaven index (including nested
+  `Outer.Inner` / `Outer$Inner` classes and Kotlin top-level, Compose, and
+  extension functions from `ktlfns`)
+- Artifact, class, and Kotlin function search over that same index
 - Automatic Google Maven → Maven Central (`https://repo1.maven.org/maven2`)
   fallback for coordinate-addressed commands when no `REPO_URL` is supplied
 - Version type filtering (ALPHA, BETA, STABLE, SNAPSHOT)
-- Kotlin Multiplatform platform-specific source detection
+- Kotlin Multiplatform platform-specific source detection and declaration-based
+  source file lookup when a `.kt` filename does not match the symbol name
+- Zip Slip path validation before extracting downloaded JAR archives
 - Raw `-javadoc.jar` HTML extraction (`javadoc`) and automatic `inspect`
   fallback for closed-source SDKs that do not publish `-sources.jar`
 - Build ID resolution for pinned snapshots
@@ -110,21 +114,25 @@ re-run where there is network; it is never a reason to answer from memory.
 
 ### `resolve`
 
-- **Purpose**: Convert an Android class to its Maven coordinate.
-- **Usage**: `scripts/jetpack resolve CLASS_NAME`
+- **Purpose**: Convert an Android class or Kotlin function to its Maven
+  coordinate.
+- **Usage**: `scripts/jetpack resolve SYMBOL_NAME`
 - **Note**: Resolves top-level and nested classes (`Outer.Inner` or
-  `Outer$Inner`) whose enclosing top-level class is in the cached Google Maven
-  index (`androidx.*`, `com.google.android.*`, `com.android.billingclient.*`,
-  etc.); use `search` for packages and Kotlin top-level functions. Maven Central
-  libraries are not in the class index — pass their `GROUP:ARTIFACT` coordinate
-  directly to `version`, `list`, `source`, `javadoc`, or `inspect`.
+  `Outer$Inner`) plus indexed Kotlin top-level, Compose, and extension functions
+  (`pkg.Func`, `pkg.FacadeKt.Func`, or `pkg.Receiver.func`) in the cached Google
+  Maven index (`androidx.*`, `com.google.android.*`,
+  `com.android.billingclient.*`, etc.); use `search` for packages or unindexed
+  (e.g. `inline`) functions. Maven Central libraries are not in the index — pass
+  their `GROUP:ARTIFACT` coordinate directly to `version`, `list`, `source`,
+  `javadoc`, or `inspect`.
 
 ### `search`
 
-- **Purpose**: Search for artifacts by package, artifact, or class name.
+- **Purpose**: Search for artifacts by package, artifact, class, or Kotlin
+  function name.
 - **Usage**: `scripts/jetpack search [OPTIONS] QUERY`
 - **Options**: `--force` (rebuild cache).
-- **Note**: Searches the cached Google Maven class index only; for Maven Central
+- **Note**: Searches the cached Google Maven index only; for Maven Central
   artifacts pass `GROUP:ARTIFACT` directly to coordinate commands.
 
 ### `source`
@@ -132,9 +140,11 @@ re-run where there is network; it is never a reason to answer from memory.
 - **Purpose**: Download and extract compilable `-sources.jar` archives.
 - **Usage**: `scripts/jetpack source [OPTIONS] PACKAGE... [VERSION] [REPO]`
 - **Options**: `-o`/`--output DIR` to specify destination, `--find PATTERN` to
-  locate specific files.
+  locate specific files (matches filenames first, then falls back to scanning
+  `.kt`/`.java` declarations when a symbol lives in a differently named file).
 - **Note**: Strictly fetches `-sources.jar`; on HTTP 404 it prints a hint
-  pointing to `scripts/jetpack javadoc`.
+  pointing to `scripts/jetpack javadoc`. Validates archive paths against Zip
+  Slip before extraction.
 
 ### `javadoc`
 
@@ -144,25 +154,29 @@ re-run where there is network; it is never a reason to answer from memory.
 - **Usage**: `scripts/jetpack javadoc [OPTIONS] PACKAGE... [VERSION] [REPO]`
 - **Options**: `-o`/`--output DIR` to specify destination, `--find PATTERN` to
   locate matching class HTML pages (including `Outer.Inner` / `Outer$Inner`).
-- **Note**: Rejects empty placeholder `-javadoc.jar` archives with a non-zero
-  exit status. When `--find` resolves to a single `.html` file `≤ 64 KiB`, its
-  contents are printed to stdout; larger pages print the extracted file path to
-  stdout (with a size note on stderr) so callers can search or read targeted
-  line ranges.
+- **Note**: Validates archive paths against Zip Slip before extraction and
+  rejects empty placeholder `-javadoc.jar` archives with a non-zero exit status.
+  When `--find` resolves to a single `.html` file `≤ 64 KiB`, its contents are
+  printed to stdout; larger pages print the extracted file path to stdout (with
+  a size note on stderr) so callers can search or read targeted line ranges.
 
 ### `inspect`
 
 - **Purpose**: Convenience wrapper combining `search`/`resolve` + `source` with
   automatic fallback to `javadoc` when `-sources.jar` is not published.
 - **Usage**:
-  `scripts/jetpack inspect [OPTIONS] CLASS_NAME|GROUP:ARTIFACT [VERSION] [REPO]`
+  `scripts/jetpack inspect [OPTIONS] SYMBOL_NAME|GROUP:ARTIFACT [VERSION] [REPO]`
 - **Options**: `-o`/`--output DIR` to specify destination.
-- **Note**: Resolves top-level and nested (`Outer.Inner` / `Outer$Inner`) class
-  names; falls back to an index search if direct resolution fails, and falls
-  back to `-javadoc.jar` (logging an `info:` provenance notice on stderr) when
-  `-sources.jar` returns HTTP 404. For Maven Central libraries (which are not in
-  the Google Maven class index), pass `GROUP:ARTIFACT` directly (or use
-  `scripts/jetpack source --find <Class> GROUP:ARTIFACT` /
+- **Note**: Resolves top-level and nested (`Outer.Inner` / `Outer$Inner`)
+  classes plus indexed Kotlin top-level, Compose, and extension functions (both
+  fully qualified and short names like `BasicAlertDialog` or
+  `View.findViewTreeViewModelStoreOwner`); falls back to an index search if
+  direct resolution fails, scans package `.kt`/`.java` declarations when a
+  symbol's filename does not match, and falls back to `-javadoc.jar` (logging an
+  `info:` provenance notice on stderr) when `-sources.jar` returns HTTP 404. For
+  Maven Central libraries (which are not in the Google Maven index), pass
+  `GROUP:ARTIFACT` directly (or use
+  `scripts/jetpack source --find <Symbol> GROUP:ARTIFACT` /
   `scripts/jetpack javadoc --find <Class> GROUP:ARTIFACT`).
 
 ### `list dependencies`

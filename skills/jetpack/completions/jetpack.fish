@@ -9,11 +9,11 @@ complete -c jetpack -s h -l help -d 'Display help'
 # Subcommands
 complete -c jetpack -n __fish_use_subcommand -a version -d 'Get version for a package'
 complete -c jetpack -n __fish_use_subcommand -a list -d 'List versions or dependencies'
-complete -c jetpack -n __fish_use_subcommand -a resolve -d 'Convert package name to Maven coordinate'
+complete -c jetpack -n __fish_use_subcommand -a resolve -d 'Convert class or Kotlin function to Maven coordinate'
 complete -c jetpack -n __fish_use_subcommand -a source -d 'Download and extract source JARs'
 complete -c jetpack -n __fish_use_subcommand -a javadoc -d 'Download and extract Javadoc HTML JARs'
-complete -c jetpack -n __fish_use_subcommand -a inspect -d 'Resolve class name and download source or Javadoc'
-complete -c jetpack -n __fish_use_subcommand -a search -d 'Search for artifacts by package or class name'
+complete -c jetpack -n __fish_use_subcommand -a inspect -d 'Resolve symbol and download source or Javadoc'
+complete -c jetpack -n __fish_use_subcommand -a search -d 'Search for artifacts by package, class, or Kotlin function'
 complete -c jetpack -n __fish_use_subcommand -a doctor -d 'Report dependencies, offline mode, and cache state'
 
 # version subcommand
