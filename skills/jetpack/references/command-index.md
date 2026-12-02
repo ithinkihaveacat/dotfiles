@@ -42,13 +42,13 @@ Commands:
                       List all versions for a given Maven artifact.
   list dependencies <artifact> [version]
                       List direct Maven dependencies for a given Maven artifact.
-  resolve <class>     Convert a fully qualified class name (including nested
-                      Outer.Inner or Outer$Inner) to its Maven artifact
-                      (GROUP_ID:ARTIFACT_ID), from the cached class index.
-                      For a package or function, use 'search'.
+  resolve <symbol>    Convert a fully qualified class name (including nested
+                      Outer.Inner or Outer$Inner) or Kotlin top-level/extension
+                      function to its Maven artifact (GROUP_ID:ARTIFACT_ID),
+                      from the cached GMaven index. For packages, use 'search'.
   search <query> [--force]
-                      Search for artifacts by package, artifact, or class name
-                      (using the cached GMaven index).
+                      Search for artifacts by package, artifact, class, or
+                      Kotlin function name (using the cached GMaven index).
                       Use --force to rebuild the local package index.
   source <artifact>... [version] [repo]
                       Download and extract source JARs for one or more Maven artifacts.
@@ -60,8 +60,9 @@ Commands:
                       one or more Maven artifacts (e.g. closed-source SDKs).
                       Options: -o/--output <dir>, --find <pattern>
   inspect <name> [version] [repo]
-                      Convenience wrapper that resolves a class name to an artifact
-                      and downloads its source (falling back to javadoc if needed).
+                      Convenience wrapper that resolves a class or Kotlin
+                      function to an artifact and downloads its source (falling
+                      back to javadoc if needed).
                       Options: -o/--output <dir>
   doctor              Report dependencies, offline mode, and cache state.
                       Exits non-zero if anything needs attention.
@@ -180,30 +181,35 @@ xmllint --xpath "//version/text()" - | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[
 
 ## resolve
 
-- **Purpose**: Convert Android class name (including nested `Outer.Inner` or
-  `Outer$Inner`) to Maven coordinate.
-- **Synopsis**: `scripts/jetpack resolve CLASS_NAME`
+- **Purpose**: Convert an Android class (including nested `Outer.Inner` or
+  `Outer$Inner`) or indexed Kotlin function to its Maven coordinate.
+- **Synopsis**: `scripts/jetpack resolve SYMBOL_NAME`
 
 **Arguments**:
 
-- `CLASS_NAME`: Fully qualified class name (top-level or nested).
+- `SYMBOL_NAME`: Fully qualified class name (top-level or nested), Kotlin
+  top-level/Compose function (`pkg.Func` or `pkg.FacadeKt.Func`), or
+  receiver-qualified extension function (`pkg.Receiver.func`).
 
 **Examples**:
 
 - `scripts/jetpack resolve androidx.lifecycle.ViewModel`
 - `scripts/jetpack resolve com.google.android.gms.wearable.NodeClient.OnNodeMigratedListener`
+- `scripts/jetpack resolve androidx.compose.material3.BasicAlertDialog`
+- `scripts/jetpack resolve android.view.View.findViewTreeViewModelStoreOwner`
 
-**Raw Commands**: N/A (logic is the script's class matching over the cached
-GMaven index).
+**Raw Commands**: N/A (logic is the script's class and `ktlfns` matching over
+the cached GMaven index).
 
 ## search
 
-- **Purpose**: Search for artifacts by package or class name.
+- **Purpose**: Search for artifacts by package, class, or Kotlin function name.
 - **Synopsis**: `scripts/jetpack search [OPTIONS] QUERY`
 
 **Arguments**:
 
-- `QUERY`: Substring to search for (e.g., `androidx.wear` or `RemoteImage`).
+- `QUERY`: Substring to search for (e.g., `androidx.wear`, `RemoteImage`, or
+  `BasicAlertDialog`).
 
 **Options**:
 
@@ -213,9 +219,10 @@ GMaven index).
 
 - `scripts/jetpack search androidx.wear.compose`
 - `scripts/jetpack search RemoteImage`
+- `scripts/jetpack search BasicAlertDialog`
 - `scripts/jetpack search --force androidx.wear`
 
-**Raw Commands**: N/A (the cached GMaven class index, refreshed with `--force`).
+**Raw Commands**: N/A (the cached GMaven index, refreshed with `--force`).
 
 ## source
 
@@ -232,14 +239,16 @@ GMaven index).
 **Options**:
 
 - `-o`, `--output DIR`: Directory to extract to (default: temp dir).
-- `--find PATTERN`: Locate files matching PATTERN in the source and print their
-  contents (single match) or paths (multiple matches).
+- `--find PATTERN`: Locate matching file(s) (by filename first, then by scanning
+  `.kt`/`.java` declarations when no filename matches); prints file contents
+  when one match is found, or matching paths when several are found.
 
 **Examples**:
 
 - `scripts/jetpack source androidx.wear.tiles:tiles`
 - `scripts/jetpack source --output src_dir androidx.core:core 1.6.0`
 - `scripts/jetpack source --find "TileService.java" androidx.wear.tiles:tiles`
+- `scripts/jetpack source --find BasicAlertDialog androidx.compose.material3:material3`
 
 **Raw Commands**:
 
@@ -293,11 +302,12 @@ jar xf javadoc.jar
 - **Purpose**: Convenience wrapper combining `search`/`resolve` + `source` (with
   automatic fallback to `javadoc` when `-sources.jar` is absent).
 - **Synopsis**:
-  `scripts/jetpack inspect [OPTIONS] CLASS_NAME [VERSION] [REPO_URL]`
+  `scripts/jetpack inspect [OPTIONS] SYMBOL_NAME [VERSION] [REPO_URL]`
 
 **Arguments**:
 
-- `CLASS_NAME`: Class name (top-level or nested, resolved to coordinate) OR
+- `SYMBOL_NAME`: Class name (top-level or nested), Kotlin top-level/Compose or
+  extension function (fully qualified or short name), package name, OR Maven
   coordinate.
 - `VERSION`: Version specifier.
 - `REPO_URL`: Custom Maven repo URL.
@@ -309,6 +319,7 @@ jar xf javadoc.jar
 **Examples**:
 
 - `scripts/jetpack inspect androidx.core.splashscreen.SplashScreen`
+- `scripts/jetpack inspect androidx.compose.material3.BasicAlertDialog`
 - `scripts/jetpack inspect com.google.android.gms.wearable.NodeClient.OnNodeMigratedListener`
 - `scripts/jetpack inspect RemoteImage SNAPSHOT`
 

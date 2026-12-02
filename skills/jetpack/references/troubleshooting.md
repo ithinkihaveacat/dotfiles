@@ -76,13 +76,14 @@ ______________________________________________________________________
 
 - **Symptom**: `no artifact declares 'X'` or
   `could not resolve or find artifact for 'X'`.
-- **Cause**: `resolve` and `search` query the cached Google Maven class index
+- **Cause**: `resolve` and `search` query the cached Google Maven index
   (`classes-v0.1.json.gz`), which only indexes Google Maven (`androidx.*`,
-  `com.google.android.*`, etc.) and lists top-level classes. Nested classes
+  `com.google.android.*`, etc.) and lists top-level classes (`fqcns`) plus
+  non-inline Kotlin top-level and extension functions (`ktlfns`). Nested classes
   (`pkg.Outer.Inner` or `pkg.Outer$Inner`) automatically resolve via their
-  enclosing top-level class, whereas a package name, a Kotlin top-level
-  function, or a library hosted on Maven Central (such as Horologist, Koin,
-  Ktor, or Coil 3) will not match `resolve`.
+  enclosing top-level class, whereas a package name, an `inline` or deprecated
+  Kotlin function omitted by the GMaven indexer, or a library hosted on Maven
+  Central (such as Horologist, Koin, Ktor, or Coil 3) will not match `resolve`.
 - **Solution**:
   1. Search the package on Google Maven, then pick a coordinate:
      `scripts/jetpack search androidx.compose.foundation.layout`.

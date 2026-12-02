@@ -37,6 +37,10 @@ MAX_AGE_SECONDS=$((24 * 3600)) # 24 hours
 # their extracted file path instead so callers can read targeted ranges.
 JAVADOC_MAX_CAT_BYTES=65536
 
+# Strict KMP platform target suffixes for client-side redirection to the base
+# artifact (never stripping distinct modules like -ktx, -compiler, -testing).
+KMP_SUFFIX_REGEX='-(jvm|jvmstubs|android|desktop|ios[a-z0-9]+|macos[a-z0-9]+|linux[a-z0-9]+|tvos[a-z0-9]+|watchos[a-z0-9]+|js|wasmjs|wasmwasi|mingw[a-z0-9]+)$'
+
 # =============================================================================
 # SHARED HELPERS
 # =============================================================================
@@ -46,6 +50,100 @@ require() {
     echo >&2 "$(basename "$0"): $1 not found"
     exit 127
   }
+}
+
+# extract_jar_safely JAR_PATH DEST_DIR -- validate archive entries against Zip
+# Slip (absolute paths or `..` path-traversal segments, including backslash
+# separators) before extracting into DEST_DIR.
+#
+# Exit codes:
+#   0  extracted cleanly
+#   1  corrupt archive or jar failure
+#   2  unsafe archive path rejected (error already printed to stderr)
+extract_jar_safely() {
+  local jar_path="$1" dest_dir="$2"
+  local abs_jar_path entries bad_entry
+
+  abs_jar_path="$(cd "$(dirname "$jar_path")" && pwd)/$(basename "$jar_path")" || return 1
+  if ! entries=$(jar tf "$abs_jar_path" 2>/dev/null); then
+    return 1
+  fi
+
+  bad_entry=$(perl -ne '
+    s/\r?\n\z//;
+    my $norm = $_;
+    $norm =~ s{\\}{/}g;
+    if (!defined $bad && ($norm =~ m{^(?:[A-Za-z]:|/)} || $norm =~ m{(?:^|/)\.\.(?:/|$)})) {
+      $bad = $_;
+    }
+    END { print "$bad\n" if defined $bad; }
+  ' <<<"$entries")
+
+  if [[ -n "$bad_entry" ]]; then
+    echo "$SCRIPT_NAME: refusing to extract $(basename "$jar_path"): unsafe archive path '$bad_entry'" >&2
+    return 2
+  fi
+
+  (cd "$dest_dir" && jar xf "$abs_jar_path")
+}
+
+# find_declaring_sources BUILD_DIR SYMBOL [PKG_PATH] [FILENAME_GLOB] --
+# Scan .kt and .java files under BUILD_DIR for a declaration of SYMBOL
+# (Kotlin fun/class/interface/object/typealias/val/var, or Java
+# class/interface/enum/record/@interface). When PKG_PATH (slash-separated,
+# e.g. androidx/compose/material3) is set, only files directly inside a
+# matching package directory (*/PKG_PATH/*) are scanned. When FILENAME_GLOB
+# is set (e.g. AlertDialog), only files named <glob>.kt or <glob>.*.kt are
+# scanned. Prints sorted matching paths NUL-delimited on stdout.
+find_declaring_sources() {
+  local build_dir="$1"
+  local sym="$2"
+  local pkg_path="${3:-}"
+  local file_stem="${4:-}"
+
+  find "$build_dir" -type f \( -name '*.kt' -o -name '*.java' \) -print0 |
+    SYM="$sym" PKG_PATH="$pkg_path" FILE_STEM="$file_stem" perl -0ne '
+      chomp;
+      my $file = $_;
+      next if $file eq "";
+      my $sym = $ENV{"SYM"};
+      my $pkg = $ENV{"PKG_PATH"};
+      my $stem = $ENV{"FILE_STEM"};
+      if ($pkg ne "") {
+        my ($dir) = $file =~ m{^(.*)/[^/]+$};
+        next unless defined $dir && $dir =~ m{/\Q$pkg\E\z};
+      }
+      if ($stem ne "") {
+        my ($base) = $file =~ m{([^/]+)$};
+        next unless defined $base && $base =~ m{^\Q$stem\E(?:\.[^/]+)?\.kt\z};
+      }
+      open my $fh, "<", $file or next;
+      local $/;
+      my $src = <$fh>;
+      close $fh;
+      next unless defined $src && $src =~ /\b\Q$sym\E\b/;
+      # Strip block and line comments so KDoc/Javadoc mentions do not false-match.
+      $src =~ s{/\*.*?\*/}{ }gs;
+      $src =~ s{(?<!:)//[^\n]*}{}g;
+      my $matched = 0;
+      if ($file =~ /\.kt\z/i) {
+        if ($src =~ /(?:^|[^\w.])fun\s+(?:[^={};()]{0,200}[\s.])?\Q$sym\E\s*\(/s) {
+          $matched = 1;
+        } elsif ($src =~ /(?:^|\n)[ \t]*(?:(?:public|internal|protected|private|expect|actual|override|open|final|abstract|sealed|data|value|inline|enum|annotation|inner|const|lateinit|external)\s+)*(?:(?:class|interface|object|typealias)\s+\Q$sym\E\b|(?:val|var)\s+(?:[^={};()]{0,120}\.)?\Q$sym\E\b)/) {
+          $matched = 1;
+        }
+      } else {
+        if ($src =~ /(?:^|\n)[ \t]*(?:(?:public|protected|private|abstract|final|static|strictfp|sealed|non-sealed)\s+)*(?:class|interface|enum|record|\@interface)\s+\Q$sym\E\b/) {
+          $matched = 1;
+        }
+      }
+      push @found, $file if $matched;
+      END {
+        for my $f (sort @found) {
+          print "$f\0";
+        }
+      }
+    '
 }
 
 # make_temp [-d] [DIR] -- create a temporary file (or directory, with -d) under
@@ -663,13 +761,13 @@ Commands:
                       List all versions for a given Maven artifact.
   list dependencies <artifact> [version]
                       List direct Maven dependencies for a given Maven artifact.
-  resolve <class>     Convert a fully qualified class name (including nested
-                      Outer.Inner or Outer\$Inner) to its Maven artifact
-                      (GROUP_ID:ARTIFACT_ID), from the cached class index.
-                      For a package or function, use 'search'.
+  resolve <symbol>    Convert a fully qualified class name (including nested
+                      Outer.Inner or Outer\$Inner) or Kotlin top-level/extension
+                      function to its Maven artifact (GROUP_ID:ARTIFACT_ID),
+                      from the cached GMaven index. For packages, use 'search'.
   search <query> [--force]
-                      Search for artifacts by package, artifact, or class name
-                      (using the cached GMaven index).
+                      Search for artifacts by package, artifact, class, or
+                      Kotlin function name (using the cached GMaven index).
                       Use --force to rebuild the local package index.
   source <artifact>... [version] [repo]
                       Download and extract source JARs for one or more Maven artifacts.
@@ -681,8 +779,9 @@ Commands:
                       one or more Maven artifacts (e.g. closed-source SDKs).
                       Options: -o/--output <dir>, --find <pattern>
   inspect <name> [version] [repo]
-                      Convenience wrapper that resolves a class name to an artifact
-                      and downloads its source (falling back to javadoc if needed).
+                      Convenience wrapper that resolves a class or Kotlin
+                      function to an artifact and downloads its source (falling
+                      back to javadoc if needed).
                       Options: -o/--output <dir>
   doctor              Report dependencies, offline mode, and cache state.
                       Exits non-zero if anything needs attention.
@@ -747,10 +846,12 @@ usage_search() {
   cat <<EOF
 Usage: $SCRIPT_NAME search [OPTIONS] QUERY
 
-Search for AndroidX artifacts by package name or class name.
+Search for AndroidX and Google Maven artifacts by package, class, or Kotlin
+function name.
 
 Arguments:
-  QUERY       Search term (substring match on package, artifact, or class name)
+  QUERY       Search term (substring match on package, artifact, class, or
+              Kotlin top-level/extension function name)
 
 Options:
   --force     Force cache rebuild (ignore existing index)
@@ -759,6 +860,7 @@ Options:
 Examples:
   $SCRIPT_NAME search androidx.wear.compose
   $SCRIPT_NAME search RemoteImage
+  $SCRIPT_NAME search BasicAlertDialog
   $SCRIPT_NAME search --force androidx.wear  # Rebuild index
 EOF
   exit "${1:-0}"
@@ -922,25 +1024,34 @@ search_index() {
   # a lookup dictionary ($artifact_lookup) of all coordinates at the start.
   # This keeps the search running in O(N + M) time, ensuring instant CLI responses
   # even for highly generic queries.
-  jq -r --arg q "$query" '
-    # 1. Bind DRY regex with exhaustive standard KMP targets (including wasmwasi and Windows mingw)
-    "-(jvm|android|desktop|ios[a-z0-9]+|macos[a-z0-9]+|linux[a-z0-9]+|tvos[a-z0-9]+|watchos[a-z0-9]+|js|wasmjs|wasmwasi|mingw[a-z0-9]+)$" as $kmp_regex |
-    
-    # 2. Normalize query to lowercase for forgiving, case-insensitive searches
+  jq -r --arg q "$query" --arg kmp_regex "$KMP_SUFFIX_REGEX" '
+    # Normalize query to lowercase for forgiving, case-insensitive searches
     ($q | ascii_downcase) as $query_lower |
-    
+    ($query_lower | contains(".")) as $has_dot |
+
     .Index as $index |
     ($index | map({key: "\(.groupId):\(.artifactId)", value: true}) | from_entries) as $artifact_lookup |
-    
+
     $index[] | select(
-      (.groupId | ascii_downcase | contains($query_lower)) or 
-      (.artifactId | ascii_downcase | contains($query_lower)) or 
-      (any(.fqcns[]?; ascii_downcase | contains($query_lower)))
+      (.groupId | ascii_downcase | contains($query_lower)) or
+      (.artifactId | ascii_downcase | contains($query_lower)) or
+      (any(.fqcns[]?; ascii_downcase | contains($query_lower))) or
+      (any(.ktlfns[]?;
+        (.fqn // .xfqn // "") as $raw |
+        ($raw | ascii_downcase | contains($query_lower)) or
+        ($has_dot and (
+          ($raw | split(".")) as $p |
+          (($p | length) >= 3 and ((($p[:-2] | join(".")) + "." + $p[-1]) | ascii_downcase | contains($query_lower))) or
+          (.rcvr != null and ($p | length) >= 1 and
+            ((.rcvr + "." + $p[-1]) | ascii_downcase | contains($query_lower)) and
+            ((.rcvr | ascii_downcase | contains($query_lower)) | not))
+        ))
+      ))
     ) |
     .groupId as $group |
     .artifactId as $artifact |
-    
-    # 3. Apply the DRY regex to both test and sub
+
+    # Redirect KMP platform targets back to their base artifact when present
     if ($artifact | test($kmp_regex; "i")) then
       ($artifact | sub($kmp_regex; ""; "i")) as $base_artifact |
       if ($artifact_lookup["\($group):\($base_artifact)"]) then
@@ -1304,14 +1415,16 @@ parse_class_target() {
 
 usage_resolve() {
   cat <<EOF
-Usage: $SCRIPT_NAME resolve CLASS_NAME
+Usage: $SCRIPT_NAME resolve SYMBOL_NAME
 
-Convert a fully qualified Android class name to its Maven artifact.
+Convert a fully qualified Android class or Kotlin function name to its Maven
+artifact.
 
 Arguments:
-  CLASS_NAME    Fully qualified class name, including nested classes
-                (e.g., androidx.core.splashscreen.SplashScreen or
-                com.google.android.gms.wearable.NodeClient.OnNodeMigratedListener)
+  SYMBOL_NAME   Fully qualified class name (including nested Outer.Inner or
+                Outer\$Inner), Kotlin top-level/Compose function
+                (pkg.Func or pkg.FacadeKt.Func), or receiver-qualified
+                extension function (pkg.Receiver.func)
 
 Options:
   -h, --help    Display this help message
@@ -1320,15 +1433,274 @@ Examples:
   $SCRIPT_NAME resolve androidx.core.splashscreen.SplashScreen
   $SCRIPT_NAME resolve androidx.wear.ambient.AmbientLifecycleObserver
   $SCRIPT_NAME resolve com.google.android.gms.wearable.NodeClient.OnNodeMigratedListener
+  $SCRIPT_NAME resolve androidx.compose.material3.BasicAlertDialog
+  $SCRIPT_NAME resolve android.view.View.findViewTreeViewModelStoreOwner
 
-The enclosing top-level class must appear in the cached Google Maven class
-index. Nested classes (Outer.Inner or Outer\$Inner) resolve to their enclosing
-class's artifact. For a package or a Kotlin top-level function, search for the
-package and pick a coordinate:
+The class (or enclosing top-level class) or Kotlin function must appear in the
+cached Google Maven index. For a package name or an inline/unindexed function,
+search for the package and pick a coordinate:
   $SCRIPT_NAME search androidx.compose.foundation.layout
 Output format is GROUP_ID:ARTIFACT_ID (e.g., androidx.core:core-splashscreen).
 EOF
   exit "${1:-0}"
+}
+
+# Resolved symbol metadata populated by resolve_index_entry and
+# resolve_short_symbol for cmd_resolve and cmd_inspect.
+RESOLVED_COORD=""
+RESOLVED_KIND=""
+RESOLVED_PKG=""
+RESOLVED_FACADE=""
+RESOLVED_SYMBOL=""
+RESOLVED_SHORT_COUNT=0
+
+# Resolve a fully qualified class, nested class, Kotlin top-level function,
+# JVM facade function, or receiver-qualified extension function in the cached
+# GMaven index. Returns 0 when matched, 1 when absent, 2 when index refresh
+# failed.
+resolve_index_entry() {
+  local input="$1"
+  RESOLVED_COORD=""
+  RESOLVED_KIND=""
+  RESOLVED_PKG=""
+  RESOLVED_FACADE=""
+  RESOLVED_SYMBOL=""
+
+  if ! is_index_fresh; then
+    update_index >&2 || return 2
+  fi
+
+  if [[ ! -f "$INDEX_FILE" ]]; then
+    echo "$SCRIPT_NAME resolve: index file not found and update failed" >&2
+    return 2
+  fi
+
+  note_index_age
+  parse_class_target "$input"
+
+  local entry_line
+  entry_line=$(jq -r --arg q "$input" --arg top "$PARSED_TOP_FQCN" --arg kmp_regex "$KMP_SUFFIX_REGEX" '
+    .Index as $index |
+    ($index | map({key: "\(.groupId):\(.artifactId)", value: true}) | from_entries) as $lookup |
+    def redirect_coord($g; $a):
+      if ($a | test($kmp_regex; "i")) then
+        ($a | sub($kmp_regex; ""; "i")) as $base |
+        if $lookup["\($g):\($base)"] then "\($g):\($base)" else "\($g):\($a)" end
+      else
+        "\($g):\($a)"
+      end;
+    def own_score($g; $pkg):
+      if $g == $pkg then 0
+      elif ($pkg | startswith($g + ".")) then 1
+      else 2 end;
+    [
+      $index[] |
+      .groupId as $g |
+      .artifactId as $a |
+      redirect_coord($g; $a) as $coord |
+      (
+        (.fqcns[]? |
+          if . == $q then
+            (split(".")) as $p |
+            ($p[:-1] | join(".")) as $pkg |
+            {
+              coord: $coord,
+              rank: 0,
+              own: own_score($g; $pkg),
+              kind: "fqcn",
+              pkg: $pkg,
+              facade: "",
+              sym: $p[-1]
+            }
+          elif ($top != "" and . == $top) then
+            ($top | split(".") | .[:-1] | join(".")) as $pkg |
+            {
+              coord: $coord,
+              rank: 3,
+              own: own_score($g; $pkg),
+              kind: "nested",
+              pkg: $pkg,
+              facade: "",
+              sym: ""
+            }
+          else empty end
+        ),
+        (.ktlfns[]? |
+          (.fqn // .xfqn // "") as $raw |
+          ($raw | split(".")) as $p |
+          select(($p | length) >= 3) |
+          ($p[:-2] | join(".")) as $fn_pkg |
+          $p[-2] as $facade |
+          $p[-1] as $fn_name |
+          ($fn_pkg + "." + $fn_name) as $kfqn |
+          (if .rcvr then (.rcvr + "." + $fn_name) else "" end) as $rfqn |
+          if $raw == $q then
+            {
+              coord: $coord,
+              rank: 1,
+              own: own_score($g; $fn_pkg),
+              kind: "ktlfn",
+              pkg: $fn_pkg,
+              facade: $facade,
+              sym: $fn_name
+            }
+          elif ($kfqn == $q or ($rfqn != "" and $rfqn == $q)) then
+            {
+              coord: $coord,
+              rank: 2,
+              own: own_score($g; $fn_pkg),
+              kind: "ktlfn",
+              pkg: $fn_pkg,
+              facade: $facade,
+              sym: $fn_name
+            }
+          else empty end
+        )
+      )
+    ] |
+    group_by(.coord) |
+    map(sort_by(.rank, .own) | .[0]) |
+    sort_by(.rank, .own, (.coord | length)) |
+    .[0] // empty |
+    "\(.coord)|\(.kind)|\(.pkg)|\(.facade)|\(.sym)"
+  ' "$INDEX_FILE")
+
+  if [[ -z "$entry_line" ]]; then
+    return 1
+  fi
+
+  IFS='|' read -r RESOLVED_COORD RESOLVED_KIND RESOLVED_PKG RESOLVED_FACADE RESOLVED_SYMBOL <<<"$entry_line"
+  return 0
+}
+
+# Resolve an unqualified simple symbol name (e.g. LazyColumn, BasicAlertDialog,
+# TileService) or 2-segment Facade.func / Receiver.func shorthand (e.g.
+# AlertDialogKt.BasicAlertDialog, View.findViewTreeViewModelStoreOwner) to an
+# exact symbol match in the cached GMaven index. Ignores lowercase package paths.
+resolve_short_symbol() {
+  local input="$1"
+  RESOLVED_COORD=""
+  RESOLVED_KIND=""
+  RESOLVED_PKG=""
+  RESOLVED_FACADE=""
+  RESOLVED_SYMBOL=""
+  RESOLVED_SHORT_COUNT=0
+
+  # Accept either a bare identifier (no dots) or a 2-segment Head.member where
+  # Head starts with an uppercase letter (Facade.func or Receiver.func).
+  if [[ "$input" == *.* ]]; then
+    if [[ ! "$input" =~ ^[A-Z][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      return 1
+    fi
+  elif [[ ! "$input" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    return 1
+  fi
+
+  if ! is_index_fresh; then
+    update_index >&2 || return 2
+  fi
+
+  if [[ ! -f "$INDEX_FILE" ]]; then
+    return 2
+  fi
+
+  note_index_age
+
+  local entry_line
+  entry_line=$(jq -r --arg q "$input" --arg kmp_regex "$KMP_SUFFIX_REGEX" '
+    .Index as $index |
+    ($index | map({key: "\(.groupId):\(.artifactId)", value: true}) | from_entries) as $lookup |
+    def redirect_coord($g; $a):
+      if ($a | test($kmp_regex; "i")) then
+        ($a | sub($kmp_regex; ""; "i")) as $base |
+        if $lookup["\($g):\($base)"] then "\($g):\($base)" else "\($g):\($a)" end
+      else
+        "\($g):\($a)"
+      end;
+    def own_score($g; $pkg):
+      if $g == $pkg then 0
+      elif ($pkg | startswith($g + ".")) then 1
+      else 2 end;
+    ($q | contains(".")) as $is_pair |
+    [
+      $index[] |
+      .groupId as $g |
+      .artifactId as $a |
+      redirect_coord($g; $a) as $coord |
+      (
+        (if $is_pair then empty else
+          .fqcns[]? |
+          (split(".")) as $p |
+          select(($p | length) >= 2 and $p[-1] == $q) |
+          ($p[:-1] | join(".")) as $pkg |
+          {
+            coord: $coord,
+            rank: 0,
+            own: own_score($g; $pkg),
+            kind: "fqcn",
+            pkg: $pkg,
+            facade: "",
+            sym: $p[-1]
+          }
+        end),
+        (.ktlfns[]? |
+          (.fqn // .xfqn // "") as $raw |
+          ($raw | split(".")) as $p |
+          select(($p | length) >= 3) |
+          ($p[:-2] | join(".")) as $fn_pkg |
+          $p[-2] as $facade |
+          $p[-1] as $fn_name |
+          (if .rcvr then ((.rcvr | split(".") | .[-1]) + "." + $fn_name) else "" end) as $short_rcvr |
+          if $is_pair then
+            if ($facade + "." + $fn_name) == $q then
+              {
+                coord: $coord,
+                rank: 0,
+                own: own_score($g; $fn_pkg),
+                kind: "ktlfn",
+                pkg: $fn_pkg,
+                facade: $facade,
+                sym: $fn_name
+              }
+            elif ($short_rcvr != "" and $short_rcvr == $q) then
+              {
+                coord: $coord,
+                rank: 1,
+                own: own_score($g; $fn_pkg),
+                kind: "ktlfn",
+                pkg: $fn_pkg,
+                facade: $facade,
+                sym: $fn_name
+              }
+            else empty end
+          elif $fn_name == $q then
+            {
+              coord: $coord,
+              rank: 1,
+              own: own_score($g; $fn_pkg),
+              kind: "ktlfn",
+              pkg: $fn_pkg,
+              facade: $facade,
+              sym: $fn_name
+            }
+          else empty end
+        )
+      )
+    ] |
+    group_by(.coord) |
+    map(sort_by(.rank, .own) | .[0]) |
+    sort_by(.rank, .own, (.coord | length), .coord) |
+    if length == 0 then empty
+    else "\(length)|\(.[0].coord)|\(.[0].kind)|\(.[0].pkg)|\(.[0].facade)|\(.[0].sym)"
+    end
+  ' "$INDEX_FILE")
+
+  if [[ -z "$entry_line" ]]; then
+    return 1
+  fi
+
+  IFS='|' read -r RESOLVED_SHORT_COUNT RESOLVED_COORD RESOLVED_KIND RESOLVED_PKG RESOLVED_FACADE RESOLVED_SYMBOL <<<"$entry_line"
+  return 0
 }
 
 cmd_resolve() {
@@ -1348,55 +1720,19 @@ cmd_resolve() {
     return 0
   fi
 
-  if ! is_index_fresh; then
-    update_index >&2 || return 1
-  fi
-
-  if [[ ! -f "$INDEX_FILE" ]]; then
-    echo "$SCRIPT_NAME resolve: index file not found and update failed" >&2
+  local status=0
+  resolve_index_entry "$input" || status=$?
+  if [[ $status -eq 2 ]]; then
     return 1
   fi
 
-  note_index_age
-
-  parse_class_target "$input"
-
-  # The index states which artifacts declare a top-level class, so a fully
-  # qualified class name (or nested Outer.Inner / Outer$Inner normalized to its
-  # enclosing top-level class) needs no scoring or prefix guessing. Package
-  # names and Kotlin functions are not classes: 'search' lists candidates.
-  local results
-  results=$(jq -r --arg q "$input" --arg top "$PARSED_TOP_FQCN" '
-    "-(jvm|android|desktop|ios[a-z0-9]+|macos[a-z0-9]+|linux[a-z0-9]+|tvos[a-z0-9]+|watchos[a-z0-9]+|js|wasmjs|wasmwasi|mingw[a-z0-9]+)$" as $kmp_regex |
-    .Index as $index |
-    ($index | map({key: "\(.groupId):\(.artifactId)", value: true}) | from_entries) as $lookup |
-    (if $top != "" then ($top | split(".") | .[:-1] | join("."))
-     else ($q | split(".") | .[:-1] | join(".")) end) as $pkg |
-    [ $index[] | select(any(.fqcns[]?; . == $q or ($top != "" and . == $top))) |
-      .groupId as $g | .artifactId as $a |
-      # When several artifacts declare the class, prefer the group that is the
-      # class package itself, then a parent group, then anything else; the
-      # shorter coordinate breaks ties. The KMP base artifact is usually the
-      # shorter one.
-      { coord:
-          (if ($a | test($kmp_regex; "i")) then
-             ($a | sub($kmp_regex; ""; "i")) as $base |
-             if $lookup["\($g):\($base)"] then "\($g):\($base)" else "\($g):\($a)" end
-           else "\($g):\($a)" end),
-        exact: (if any(.fqcns[]?; . == $q) then 0 else 1 end),
-        own: (if $g == $pkg then 0
-              elif ($pkg | startswith($g + ".")) then 1
-              else 2 end) }
-    ] | group_by(.coord) | map(.[0]) | sort_by(.exact, .own, (.coord | length)) | .[0].coord // empty
-  ' "$INDEX_FILE")
-
-  if [[ -z "$results" ]]; then
-    echo "$SCRIPT_NAME resolve: no artifact declares '$input'; for a package or function use '$SCRIPT_NAME search'" >&2
+  if [[ $status -ne 0 || -z "$RESOLVED_COORD" ]]; then
+    echo "$SCRIPT_NAME resolve: no artifact declares '$input'; for a package or unindexed symbol use '$SCRIPT_NAME search'" >&2
     echo "$SCRIPT_NAME resolve: note: the class index only covers Google Maven; for Maven Central libraries pass GROUP:ARTIFACT directly to 'version', 'source', 'javadoc', or 'inspect'" >&2
     return 1
   fi
 
-  echo "$results"
+  echo "$RESOLVED_COORD"
 }
 
 # =============================================================================
@@ -1468,6 +1804,11 @@ EOF
   exit "${1:-0}"
 }
 
+# Optional symbol-lookup hints passed from `cmd_inspect` into `_source_impl`
+# (reset on entry so nothing leaks across calls).
+SOURCE_FIND_PKG=""
+SOURCE_FIND_FACADE=""
+
 # Internal implementation shared by `cmd_source` (probe_sources=0) and
 # `cmd_inspect` (probe_sources=1). When probe_sources=1:
 #   - returns 10 when -sources.jar is genuinely absent (HTTP 404/410 online, or
@@ -1477,6 +1818,11 @@ EOF
 _source_impl() {
   local probe_sources="$1"
   shift
+
+  local find_pkg="${SOURCE_FIND_PKG:-}"
+  local find_facade="${SOURCE_FIND_FACADE:-}"
+  SOURCE_FIND_PKG=""
+  SOURCE_FIND_FACADE=""
 
   local output_dir=""
   local find_pattern=""
@@ -1731,14 +2077,14 @@ _source_impl() {
       return 1
     fi
 
-    if ! (
-      cd "${build_dir}" &&
-        jar xf "${source_jar_filename}" &&
-        rm -f "${source_jar_filename}"
-    ); then
-      rm -f "${build_dir}/${source_jar_filename}"
+    local extract_status=0
+    extract_jar_safely "${build_dir}/${source_jar_filename}" "${build_dir}" || extract_status=$?
+    rm -f "${build_dir}/${source_jar_filename}"
+    if [[ $extract_status -ne 0 ]]; then
       [[ $created_build_dir -eq 1 ]] && rm -rf "$build_dir"
-      echo "$SCRIPT_NAME source: failed to extract ${source_jar_filename}" >&2
+      if [[ $extract_status -ne 2 ]]; then
+        echo "$SCRIPT_NAME source: failed to extract ${source_jar_filename}" >&2
+      fi
       return 1
     fi
 
@@ -1796,14 +2142,14 @@ _source_impl() {
 
           if http_get "${platform_source_jar_url}" "${build_dir}/${platform_source_jar_filename}" 2>/dev/null; then
             echo "info: Downloaded ${platform_artifact} platform sources" >&2
-            if ! (
-              cd "${build_dir}" &&
-                jar xf "${platform_source_jar_filename}" &&
-                rm -f "${platform_source_jar_filename}"
-            ); then
-              rm -f "${build_dir}/${platform_source_jar_filename}"
+            local platform_extract_status=0
+            extract_jar_safely "${build_dir}/${platform_source_jar_filename}" "${build_dir}" || platform_extract_status=$?
+            rm -f "${build_dir}/${platform_source_jar_filename}"
+            if [[ $platform_extract_status -ne 0 ]]; then
               [[ $created_build_dir -eq 1 ]] && rm -rf "$build_dir"
-              echo "$SCRIPT_NAME source: failed to extract ${platform_source_jar_filename}" >&2
+              if [[ $platform_extract_status -ne 2 ]]; then
+                echo "$SCRIPT_NAME source: failed to extract ${platform_source_jar_filename}" >&2
+              fi
               return 1
             fi
           else
@@ -1826,21 +2172,99 @@ _source_impl() {
 
   if [[ -n "$find_pattern" ]]; then
     local -a matches=()
-    local match
-    # Deliberately simulating `mapfile` (bash 4+) with a read loop so this
-    # script runs unmodified under macOS's default bash (3.2).
-    while IFS= read -r -d '' match; do
-      matches+=("$match")
-    done < <(find "$build_dir" -name "*$find_pattern*" -type f -print0)
+    local match pkg_path="${find_pkg//.//}"
 
-    # In Java/Kotlin sources, nested classes (Outer.Inner or Outer$Inner) live
-    # inside the enclosing Outer.kt / Outer.*.kt / Outer.java source file
-    # rather than a separate Outer.Inner.kt file.
-    if [[ ${#matches[@]} -eq 0 && "$find_pattern" =~ ^[A-Z][A-Za-z0-9_]*([.\$][A-Z][A-Za-z0-9_]*)+$ ]]; then
-      local outer_pattern="${find_pattern%%[.\$]*}"
+    if [[ -n "$find_facade" ]]; then
+      # Resolved Kotlin top-level/extension function: prefer the JVM facade
+      # source file (<Facade>.kt / <Facade>.*.kt) in the target package when it
+      # declares the symbol, then fall back to scanning the package directory
+      # (handling @file:JvmName and @file:JvmMultifileClass).
+      local facade_stem="${find_facade%Kt}"
+      local -a facade_files=()
+      if [[ -n "$facade_stem" ]]; then
+        while IFS= read -r -d '' match; do
+          if [[ -z "$pkg_path" || "$(dirname "$match")" == *"/$pkg_path" ]]; then
+            facade_files+=("$match")
+          fi
+        done < <(find "$build_dir" \( -name "${facade_stem}.kt" -o -name "${facade_stem}.*.kt" \) -type f -print0)
+      fi
+
+      if [[ ${#facade_files[@]} -gt 0 ]]; then
+        while IFS= read -r -d '' match; do
+          matches+=("$match")
+        done < <(find_declaring_sources "$build_dir" "$find_pattern" "$pkg_path" "$facade_stem")
+      fi
+
+      if [[ ${#matches[@]} -eq 0 ]]; then
+        while IFS= read -r -d '' match; do
+          matches+=("$match")
+        done < <(find_declaring_sources "$build_dir" "$find_pattern" "$pkg_path")
+      fi
+
+      if [[ ${#matches[@]} -eq 0 && ${#facade_files[@]} -gt 0 ]]; then
+        matches=("${facade_files[@]}")
+      fi
+    else
+      # Deliberately simulating `mapfile` (bash 4+) with a read loop so this
+      # script runs unmodified under macOS's default bash (3.2).
       while IFS= read -r -d '' match; do
         matches+=("$match")
-      done < <(find "$build_dir" \( -name "${outer_pattern}.kt" -o -name "${outer_pattern}.*.kt" -o -name "${outer_pattern}.java" \) -type f -print0)
+      done < <(find "$build_dir" -name "*$find_pattern*" -type f -print0)
+
+      # In Java/Kotlin sources, nested classes (Outer.Inner or Outer$Inner) live
+      # inside the enclosing Outer.kt / Outer.*.kt / Outer.java source file
+      # rather than a separate Outer.Inner.kt file.
+      if [[ ${#matches[@]} -eq 0 && "$find_pattern" =~ ^[A-Z][A-Za-z0-9_]*([.\$][A-Z][A-Za-z0-9_]*)+$ ]]; then
+        local outer_pattern="${find_pattern%%[.\$]*}"
+        while IFS= read -r -d '' match; do
+          matches+=("$match")
+        done < <(find "$build_dir" \( -name "${outer_pattern}.kt" -o -name "${outer_pattern}.*.kt" -o -name "${outer_pattern}.java" \) -type f -print0)
+      fi
+
+      # Fallback for symbols whose .kt/.java filename does not match the
+      # declaration name (Kotlin top-level/Compose functions, multi-class
+      # .kt files, @file:JvmName facades).
+      if [[ ${#matches[@]} -eq 0 ]]; then
+        local decl_sym="" decl_pkg="$pkg_path" decl_facade=""
+        if [[ "$find_pattern" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+          decl_sym="$find_pattern"
+        elif [[ "$find_pattern" =~ ^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$ ]]; then
+          local last_seg="${find_pattern##*.}"
+          case "$last_seg" in
+            kt | java | xml | html | json | txt | md | kts | pro | gradle | properties) ;;
+            *)
+              decl_sym="$last_seg"
+              local prefix="${find_pattern%.*}"
+              local prev_seg="${prefix##*.}"
+              if [[ "$prev_seg" =~ ^[A-Z] ]]; then
+                decl_facade="$prev_seg"
+                if [[ "$prefix" == *.* ]]; then
+                  local before_facade="${prefix%.*}"
+                  decl_pkg="${before_facade//.//}"
+                fi
+              else
+                decl_pkg="${prefix//.//}"
+              fi
+              ;;
+          esac
+        fi
+
+        if [[ -n "$decl_sym" ]]; then
+          if [[ -n "$decl_facade" ]]; then
+            local decl_stem="${decl_facade%Kt}"
+            if [[ -n "$decl_stem" ]]; then
+              while IFS= read -r -d '' match; do
+                matches+=("$match")
+              done < <(find_declaring_sources "$build_dir" "$decl_sym" "$decl_pkg" "$decl_stem")
+            fi
+          fi
+          if [[ ${#matches[@]} -eq 0 ]]; then
+            while IFS= read -r -d '' match; do
+              matches+=("$match")
+            done < <(find_declaring_sources "$build_dir" "$decl_sym" "$decl_pkg")
+          fi
+        fi
+      fi
     fi
 
     if [[ ${#matches[@]} -eq 0 ]]; then
@@ -2168,14 +2592,15 @@ cmd_javadoc() {
       return 1
     }
 
-    if ! (
-      cd "${stage_dir}" &&
-        jar xf "${abs_build_dir}/${javadoc_jar_filename}"
-    ); then
+    local javadoc_extract_status=0
+    extract_jar_safely "${abs_build_dir}/${javadoc_jar_filename}" "${stage_dir}" || javadoc_extract_status=$?
+    if [[ $javadoc_extract_status -ne 0 ]]; then
       rm -f "${abs_build_dir}/${javadoc_jar_filename}"
       rm -rf "${stage_dir}"
       [[ $created_build_dir -eq 1 ]] && rm -rf "$build_dir"
-      echo "$SCRIPT_NAME javadoc: failed to extract ${javadoc_jar_filename}" >&2
+      if [[ $javadoc_extract_status -ne 2 ]]; then
+        echo "$SCRIPT_NAME javadoc: failed to extract ${javadoc_jar_filename}" >&2
+      fi
       return 1
     fi
     rm -f "${abs_build_dir}/${javadoc_jar_filename}"
@@ -2328,20 +2753,23 @@ cmd_javadoc() {
 
 usage_inspect() {
   cat <<EOF
-Usage: $SCRIPT_NAME inspect [OPTIONS] CLASS_NAME [VERSION] [REPO_URL]
+Usage: $SCRIPT_NAME inspect [OPTIONS] SYMBOL_NAME [VERSION] [REPO_URL]
 
 Download and inspect source code (or Javadoc HTML when -sources.jar is not
-published) for an AndroidX, Google Maven, or Maven Central class or package.
+published) for an AndroidX, Google Maven, or Maven Central class, Kotlin
+function, or package.
 
 This is a convenience wrapper that combines resolve, source, and automatic
-javadoc fallback to map from a package/class name directly to source or API
-reference documentation.
+javadoc fallback to map from a class, Kotlin top-level/extension function, or
+package name directly to source or API reference documentation.
 
 Arguments:
-  CLASS_NAME  Fully qualified package/class name, including nested classes
-              (e.g., androidx.core.splashscreen.SplashScreen or
-              com.google.android.gms.wearable.NodeClient.OnNodeMigratedListener)
-              OR Maven coordinate (e.g., androidx.wear.tiles:tiles)
+  SYMBOL_NAME Fully qualified class name (including nested Outer.Inner or
+              Outer\$Inner), Kotlin top-level/Compose/extension function
+              (e.g., androidx.compose.material3.BasicAlertDialog,
+              androidx.compose.material3.AlertDialogKt.BasicAlertDialog,
+              android.view.View.findViewTreeViewModelStoreOwner, or LazyColumn),
+              package name, OR Maven coordinate (e.g., androidx.wear.tiles:tiles)
   VERSION     Version specifier (optional, defaults to STABLE). See below.
   REPO_URL    Maven repository URL (optional; defaults to Google Maven with
               automatic fallback to Maven Central when omitted).
@@ -2376,6 +2804,7 @@ Options:
 Examples:
   # Symbolic (floating) versions
   $SCRIPT_NAME inspect androidx.core.splashscreen.SplashScreen
+  $SCRIPT_NAME inspect androidx.compose.material3.BasicAlertDialog
   $SCRIPT_NAME inspect com.google.android.gms.wearable.NodeClient.OnNodeMigratedListener
   $SCRIPT_NAME inspect androidx.wear.tiles:tiles
   $SCRIPT_NAME inspect androidx.wear.ambient.AmbientLifecycleObserver ALPHA
@@ -2445,6 +2874,8 @@ cmd_inspect() {
 
   local artifact=""
   local find_target=""
+  local find_pkg=""
+  local find_facade=""
 
   if [[ "$input" == *:* ]]; then
     # Input is already a coordinate
@@ -2454,31 +2885,66 @@ cmd_inspect() {
     find_target="$PARSED_FIND_TARGET"
     local search_query="$PARSED_SEARCH_QUERY"
 
-    # Try to resolve or search
+    local meta_check_dir=""
+    if [[ -n "$output_dir" ]]; then
+      mkdir -p "$output_dir" || return 1
+      meta_check_dir="$output_dir"
+    fi
+
+    # Try exact index resolution first (classes, nested classes, Kotlin
+    # top-level/extension functions) for dotted inputs.
     if [[ "$input" =~ \. ]]; then
-      # It looks like a FQCN or package
-      local resolved
-      if resolved=$(cmd_resolve "$input" 2>/dev/null); then
-        local gid="${resolved%%:*}"
-        local aid="${resolved##*:}"
+      local resolve_status=0
+      resolve_index_entry "$input" || resolve_status=$?
+      if [[ $resolve_status -eq 2 ]]; then
+        return 1
+      fi
+      if [[ $resolve_status -eq 0 && -n "$RESOLVED_COORD" ]]; then
+        local gid="${RESOLVED_COORD%%:*}"
+        local aid="${RESOLVED_COORD##*:}"
         local check_repo="${repo_url:-$GOOGLE_MAVEN_URL}"
-        local meta_check_dir="" meta_status=0
-        if [[ -n "$output_dir" ]]; then
-          mkdir -p "$output_dir" || return 1
-          meta_check_dir="$output_dir"
-        fi
+        local meta_status=0
         # Only fall through to substring search on a genuine 404/410 (status 1);
         # preserve the resolved coordinate on success or offline/network errors
         # so `_source_impl` reports the exact cold-cache or transport failure.
         resolve_maven_metadata "$check_repo" "$gid" "$aid" 0 "$meta_check_dir" >/dev/null 2>&1 || meta_status=$?
         release_body
         if [[ $meta_status -ne 1 ]]; then
-          artifact="$resolved"
+          artifact="$RESOLVED_COORD"
+          find_pkg="$RESOLVED_PKG"
+          if [[ "$RESOLVED_KIND" == "ktlfn" ]]; then
+            find_facade="$RESOLVED_FACADE"
+            find_target="$RESOLVED_SYMBOL"
+          fi
         fi
       fi
     fi
 
-    # If resolve failed, didn't apply, or genuinely 404'd, try search
+    # For unqualified symbol names (e.g. LazyColumn, BasicAlertDialog) or
+    # Facade.func / Receiver.func shorthand, prefer an exact symbol match in
+    # the index over raw substring search.
+    if [[ -z "$artifact" ]]; then
+      local short_status=0
+      resolve_short_symbol "$input" || short_status=$?
+      if [[ $short_status -eq 2 ]]; then
+        return 1
+      fi
+      if [[ $short_status -eq 0 && -n "$RESOLVED_COORD" ]]; then
+        if [[ "$RESOLVED_SHORT_COUNT" -gt 1 ]]; then
+          echo "info: multiple artifacts match '$input'; using $RESOLVED_COORD (run '$SCRIPT_NAME search $input' to see all)" >&2
+        fi
+        artifact="$RESOLVED_COORD"
+        find_pkg="$RESOLVED_PKG"
+        if [[ "$RESOLVED_KIND" == "ktlfn" ]]; then
+          find_facade="$RESOLVED_FACADE"
+          find_target="$RESOLVED_SYMBOL"
+        elif [[ -z "$find_target" ]]; then
+          find_target="$RESOLVED_SYMBOL"
+        fi
+      fi
+    fi
+
+    # If exact resolution failed, didn't apply, or genuinely 404'd, try search
     if [[ -z "$artifact" ]]; then
       local search_results
       if search_results=$(cmd_search "$search_query"); then
@@ -2512,6 +2978,8 @@ cmd_inspect() {
 
   local status=0 fell_back_to_javadoc=0
   if [[ -n "$find_target" ]]; then
+    SOURCE_FIND_PKG="$find_pkg"
+    SOURCE_FIND_FACADE="$find_facade"
     _source_impl 1 "${source_args[@]}" || status=$?
     if [[ $status -eq 10 ]]; then
       fell_back_to_javadoc=1
