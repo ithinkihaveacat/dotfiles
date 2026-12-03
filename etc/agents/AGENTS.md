@@ -109,6 +109,15 @@ timeout 30s find ./skills -name "zipline"
 rg --files ./skills | grep zipline
 ```
 
+## Shell Commands for the User
+
+When giving the user commands to copy and paste into their terminal:
+
+- **Fish-compatible**: Write local commands in Fish-compatible syntax (match the
+  remote shell inside `ssh host '...'`).
+- **One at a time**: For multi-step or fallible sequences, give one command at a
+  time with a brief explanation, and invite the user to paste the output back.
+
 ## Git Workflow and Publishing
 
 Repository instructions (`AGENTS.md`, `CLAUDE.md`) override this section.
