@@ -113,18 +113,10 @@ rg --files ./skills | grep zipline
 
 When giving the user commands to copy and paste into their terminal:
 
-- **Use Fish-compatible syntax**: The user's interactive shell is Fish. Write
-  local copy-and-paste snippets in Fish-compatible syntax (label fenced blocks
-  `fish`, and avoid Bash-only forms such as `export`, `[[ ... ]]`,
-  `${var:-default}`, heredocs `<<EOF`, `for ...; do ...; done`, or `$?` instead
-  of `$status`). Quoted remote commands inside `ssh host '...'` should still
-  match the remote host's shell (typically POSIX `sh` or `bash`).
-- **Step through multi-command sequences one at a time**: When a procedure needs
-  multiple commands—especially a longer sequence or any step that might
-  fail—give **one command at a time** with a brief explanation of what it does,
-  and invite the user to paste the output back before sending the next step.
-  Only combine commands into a single snippet when the sequence is short,
-  self-contained, and unlikely to fail mid-way.
+- **Fish-compatible**: Write local commands in Fish-compatible syntax (match the
+  remote shell inside `ssh host '...'`).
+- **One at a time**: For multi-step or fallible sequences, give one command at a
+  time with a brief explanation, and invite the user to paste the output back.
 
 ## Git Workflow and Publishing
 
