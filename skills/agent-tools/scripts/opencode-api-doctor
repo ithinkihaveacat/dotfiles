@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+GO_ENDPOINT="https://opencode.ai/inference/go/google"
+CONSOLE_ENDPOINT="https://opencode.ai/inference/google"
+DEFAULT_MODELS=("glm-5.3-flash" "glm-5.4" "minimax-m4")
+
+usage() {
+  cat <<'EOF'
+Usage: opencode-api-doctor [OPTIONS] [MODELS...]
+
+Ping OpenCode Console/Go models through OpenCode's Gemini-compatible inference
+API to test API key validity and endpoint responsiveness. Wraps
+gemini-api-doctor with OpenCode endpoint and Bearer auth headers.
+
+Takes API key from OPENCODE_API_KEY environment variable or stdin.
+
+Options:
+  --go            Use the OpenCode Go endpoint (default:
+                  https://opencode.ai/inference/go/google)
+  --console       Use the OpenCode Console pay-as-you-go endpoint
+                  (https://opencode.ai/inference/google)
+  --endpoint URL  Override the Gemini-compatible base URL
+                  (or set $OPENCODE_API_ENDPOINT)
+  --model MODEL   Ping a single model (equivalent to positional argument)
+  -h, --help      Show this help message and exit
+
+Arguments:
+  MODELS          Models to ping. If omitted, uses $OPENCODE_MODEL if set,
+                  else defaults (glm-5.3-flash, glm-5.4, minimax-m4).
+
+Environment:
+  OPENCODE_API_KEY       Optional. Used if set, otherwise reads from stdin.
+  OPENCODE_MODEL         Optional. Default model when no MODELS are passed.
+  OPENCODE_API_ENDPOINT  Optional. Override endpoint URL.
+
+Examples:
+  envsecret OPENCODE_API_KEY -- opencode-api-doctor
+  envsecret OPENCODE_API_KEY -- opencode-api-doctor --console gemini-4-argon
+  envsecret OPENCODE_API_KEY -- opencode-api-doctor glm-5.3-flash
+EOF
+}
+
+resolve_script_dir() {
+  local src="${BASH_SOURCE[0]}"
+  local dir
+  while [[ -L "$src" ]]; do
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+  done
+  cd -P "$(dirname "$src")" && pwd
+}
+
+endpoint="${OPENCODE_API_ENDPOINT:-$GO_ENDPOINT}"
+models=()
+
+if [[ $# -gt 0 && "$1" == "help" ]]; then
+  usage
+  exit 0
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --go)
+      endpoint="$GO_ENDPOINT"
+      shift
+      ;;
+    --console)
+      endpoint="$CONSOLE_ENDPOINT"
+      shift
+      ;;
+    --endpoint)
+      if [[ $# -lt 2 ]]; then
+        echo "opencode-api-doctor: --endpoint requires a URL" >&2
+        exit 1
+      fi
+      endpoint="$2"
+      shift 2
+      ;;
+    --endpoint=*)
+      endpoint="${1#--endpoint=}"
+      shift
+      ;;
+    --model)
+      if [[ $# -lt 2 ]]; then
+        echo "opencode-api-doctor: --model requires a model name" >&2
+        exit 1
+      fi
+      models+=("$2")
+      shift 2
+      ;;
+    --model=*)
+      models+=("${1#--model=}")
+      shift
+      ;;
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        models+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      echo "opencode-api-doctor: unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      models+=("$1")
+      shift
+      ;;
+  esac
+done
+
+api_key="${OPENCODE_API_KEY:-}"
+if [[ -z "$api_key" ]]; then
+  if [[ -t 0 ]]; then
+    read -r -s -p "Enter OpenCode API Key: " api_key
+    echo >&2
+  else
+    IFS= read -r api_key || true
+    api_key="${api_key%$'\r'}"
+  fi
+  if [[ -z "$api_key" ]]; then
+    echo "opencode-api-doctor: API Key cannot be empty" >&2
+    exit 1
+  fi
+fi
+
+if [[ ${#models[@]} -eq 0 ]]; then
+  if [[ -n "${OPENCODE_MODEL:-}" ]]; then
+    models=("$OPENCODE_MODEL")
+  else
+    models=("${DEFAULT_MODELS[@]}")
+  fi
+fi
+
+script_dir="$(resolve_script_dir)"
+doctor_bin="$script_dir/gemini-api-doctor"
+if [[ ! -x "$doctor_bin" ]]; then
+  echo "opencode-api-doctor: missing sibling script: $doctor_bin" >&2
+  exit 127
+fi
+
+exec env \
+  GEMINI_API_KEY="$api_key" \
+  API_DOCTOR_NAME="opencode-api-doctor" \
+  "$doctor_bin" \
+  --endpoint "$endpoint" \
+  --bearer \
+  -H "User-Agent: opencode-api-doctor/1.0" \
+  -H "x-opencode-session: opencode-api-doctor-$$" \
+  "${models[@]}"
