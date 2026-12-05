@@ -1,0 +1,187 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "anthropic",
+# ]
+# ///
+
+import argparse
+import asyncio
+import getpass
+import os
+import signal
+import sys
+import time
+
+import anthropic
+
+DEFAULT_MODELS = [
+    "claude-haiku-5-5",
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+]
+
+
+def get_client():
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        print(
+            "Error: ANTHROPIC_API_KEY environment variable not set",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return anthropic.AsyncAnthropic(api_key=key)
+
+
+async def ping_model(client, model):
+    start_time = time.perf_counter()
+    try:
+        response = await asyncio.wait_for(
+            client.messages.create(
+                model=model,
+                max_tokens=1,
+                messages=[{"role": "user", "content": "Ping"}],
+            ),
+            timeout=60.0,
+        )
+        duration = time.perf_counter() - start_time
+        resolved = response.model or "unknown"
+        return model, True, f"OK (resolved: {resolved})", duration
+    except asyncio.TimeoutError:
+        duration = time.perf_counter() - start_time
+        return model, False, "FAILED: Timeout after 60 seconds", duration
+    except anthropic.APIStatusError as e:
+        duration = time.perf_counter() - start_time
+        msg = e.message
+        if isinstance(e.body, dict):
+            err = e.body.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                msg = err["message"]
+        return model, False, f"FAILED (HTTP {e.status_code}): {msg}", duration
+    except anthropic.APIError as e:
+        duration = time.perf_counter() - start_time
+        return model, False, f"FAILED: {e.message}", duration
+    except Exception as e:
+        duration = time.perf_counter() - start_time
+        return model, False, f"FAILED: {e!s}", duration
+
+
+_signal_received = False
+
+
+async def main_async():
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+
+    def shutdown_handler():
+        global _signal_received
+        _signal_received = True
+        main_task.cancel()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, shutdown_handler)
+        except NotImplementedError:
+            pass
+
+    try:
+        parser = argparse.ArgumentParser(
+            description="Ping Anthropic models to test API key validity. Takes API key from ANTHROPIC_API_KEY environment variable or stdin.",
+            add_help=False,
+        )
+        parser.add_argument(
+            "-h", "--help", action="store_true", help="Show this help message and exit"
+        )
+        parser.add_argument(
+            "--model",
+            metavar="MODEL",
+            help="Ping a single model (equivalent to passing it as a positional argument)",
+        )
+        parser.add_argument(
+            "models",
+            nargs="*",
+            help="Models to ping. If omitted, uses $ANTHROPIC_MODEL if set, else defaults.",
+        )
+
+        if len(sys.argv) > 1 and sys.argv[1] == "help":
+            parser.print_help()
+            sys.exit(0)
+
+        args = parser.parse_args()
+
+        if args.help:
+            parser.print_help()
+            sys.exit(0)
+
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            if sys.stdin.isatty():
+                key = getpass.getpass("Enter Anthropic API Key: ")
+            else:
+                key = sys.stdin.read().strip()
+
+            if not key:
+                print("Error: API Key cannot be empty", file=sys.stderr)
+                sys.exit(1)
+            os.environ["ANTHROPIC_API_KEY"] = key
+
+        models_to_ping = list(args.models)
+        if args.model:
+            models_to_ping.append(args.model)
+        if not models_to_ping:
+            env_model = os.environ.get("ANTHROPIC_MODEL")
+            models_to_ping = [env_model] if env_model else DEFAULT_MODELS
+
+        print(
+            f"anthropic-api-doctor: pinging {len(models_to_ping)} models in parallel (60s timeout)...",
+            file=sys.stderr,
+        )
+
+        exit_code = 0
+        async with get_client() as client:
+            tasks = [ping_model(client, model) for model in models_to_ping]
+
+            for coro in asyncio.as_completed(tasks):
+                model, success, message, duration = await coro
+                if success:
+                    print(f"anthropic-api-doctor: {model}: {message} ({duration:.2f}s)")
+                else:
+                    print(
+                        f"anthropic-api-doctor: {model}: {message} ({duration:.2f}s)",
+                        file=sys.stderr,
+                    )
+                    exit_code = 1
+
+        sys.exit(exit_code)
+    finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.remove_signal_handler(sig)
+            except Exception:
+                pass
+
+
+def main():
+    try:
+        asyncio.run(main_async())
+    except asyncio.CancelledError:
+        if _signal_received:
+            try:
+                sys.stderr.write("\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
+            sys.exit(130)
+        else:
+            sys.exit(1)
+    except KeyboardInterrupt:
+        try:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

@@ -884,6 +884,35 @@ stdin)
 
 **Exit codes:** 0 success, 1 error
 
+### anthropic-api-doctor
+
+Ping Anthropic models to test API key validity and endpoint responsiveness. Runs
+checks in parallel and enforces a 60-second timeout. Each success line reports
+the concrete model the server resolved (`response.model`).
+
+```bash
+scripts/anthropic-api-doctor [MODELS...]
+```
+
+**Input:**
+
+- stdin: API Key (if not set in environment).
+
+**Environment:** `ANTHROPIC_API_KEY` (Optional. Used if set, otherwise reads
+from stdin), `ANTHROPIC_MODEL` (Optional. Default model to ping if none passed)
+
+**Options:**
+
+- `--model MODEL`: Ping a single model.
+- `--help`: Display help message.
+
+**Examples:**
+
+- `envsecret ANTHROPIC_API_KEY -- scripts/anthropic-api-doctor`
+- `scripts/anthropic-api-doctor claude-haiku-5-5`
+
+**Exit codes:** 0 success, 1 error
+
 ### popper
 
 Interact with Android UIs using an AI agent powered by `uiautomator2` and

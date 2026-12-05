@@ -24,6 +24,8 @@
 - [gh-markdown](#gh-markdown) - Format GitHub PRs/Issues/Runs as Markdown
 - [gemini-api-doctor](#gemini-api-doctor) - Ping Gemini models to test the API
   key
+- [anthropic-api-doctor](#anthropic-api-doctor) - Ping Anthropic models to test
+  the API key
 - [markdown-clean](#markdown-clean) - Sanitize Markdown by stripping bloat and
   citations
 - [markdown-embed-images](#markdown-embed-images) - Embed local Markdown images
@@ -1253,6 +1255,43 @@ environment variable or stdin.
 positional arguments:
   models         Models to ping. If omitted, uses $GEMINI_MODEL if set, else
                  defaults.
+
+options:
+  -h, --help     Show this help message and exit
+  --model MODEL  Ping a single model (equivalent to passing it as a positional
+                 argument)
+```
+
+<!-- /generated -->
+
+### Exit Codes
+
+| Code | Description                 |
+| ---- | --------------------------- |
+| 0    | All pinged models responded |
+| 1    | At least one model failed   |
+
+______________________________________________________________________
+
+## anthropic-api-doctor
+
+Ping Anthropic models to test API key validity and endpoint responsiveness. Runs
+checks in parallel with a 60-second timeout; successes go to stdout, failures to
+stderr.
+
+### Help
+
+<!-- generated: ../scripts/anthropic-api-doctor --help -->
+
+```text
+usage: anthropic-api-doctor [-h] [--model MODEL] [models ...]
+
+Ping Anthropic models to test API key validity. Takes API key from
+ANTHROPIC_API_KEY environment variable or stdin.
+
+positional arguments:
+  models         Models to ping. If omitted, uses $ANTHROPIC_MODEL if set,
+                 else defaults.
 
 options:
   -h, --help     Show this help message and exit
