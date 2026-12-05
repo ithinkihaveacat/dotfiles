@@ -1247,7 +1247,7 @@ stderr.
 <!-- generated: ../scripts/gemini-api-doctor --help -->
 
 ```text
-usage: gemini-api-doctor [-h] [--model MODEL] [--endpoint URL] [--bearer]
+usage: gemini-api-doctor [-h] [--model MODEL] [--base-url URL] [--bearer]
                          [-H NAME:VALUE]
                          [models ...]
 
@@ -1262,8 +1262,8 @@ options:
   -h, --help            Show this help message and exit
   --model MODEL         Ping a single model (equivalent to passing it as a
                         positional argument)
-  --endpoint URL        Base URL for a Gemini-compatible API endpoint (or set
-                        $GEMINI_API_ENDPOINT)
+  --base-url URL        Base URL for a Gemini-compatible API endpoint (or set
+                        $GEMINI_BASE_URL)
   --bearer              Send the API key in an Authorization: Bearer header
                         (for OpenCode/proxies)
   -H, --header NAME:VALUE
@@ -1284,9 +1284,8 @@ ______________________________________________________________________
 
 ## opencode-api-doctor
 
-Ping OpenCode Console/Go models through OpenCode's Gemini-compatible inference
-API. Wraps `gemini-api-doctor` with `--endpoint`, `--bearer`, and OpenCode
-headers.
+Ping OpenCode models through OpenCode's Gemini-compatible inference API. Wraps
+`gemini-api-doctor` with `--base-url`, `--bearer`, and OpenCode headers.
 
 ### Help
 
@@ -1295,19 +1294,16 @@ headers.
 ```text
 Usage: opencode-api-doctor [OPTIONS] [MODELS...]
 
-Ping OpenCode Console/Go models through OpenCode's Gemini-compatible inference
-API to test API key validity and endpoint responsiveness. Wraps
-gemini-api-doctor with OpenCode endpoint and Bearer auth headers.
+Ping OpenCode models through OpenCode's Gemini-compatible inference API to test
+API key validity and endpoint responsiveness. Wraps gemini-api-doctor with
+OpenCode's base URL, Bearer auth, and required headers.
 
 Takes API key from OPENCODE_API_KEY environment variable or stdin.
 
 Options:
-  --go            Use the OpenCode Go endpoint (default:
-                  https://opencode.ai/inference/go/google)
-  --console       Use the OpenCode Console pay-as-you-go endpoint
-                  (https://opencode.ai/inference/google)
-  --endpoint URL  Override the Gemini-compatible base URL
-                  (or set $OPENCODE_API_ENDPOINT)
+  --base-url URL  Override the Gemini-compatible base URL (default:
+                  https://opencode.ai/inference/go/google, or
+                  $OPENCODE_BASE_URL)
   --model MODEL   Ping a single model (equivalent to positional argument)
   -h, --help      Show this help message and exit
 
@@ -1316,14 +1312,14 @@ Arguments:
                   else defaults (glm-5.3-flash, glm-5.4, minimax-m4).
 
 Environment:
-  OPENCODE_API_KEY       Optional. Used if set, otherwise reads from stdin.
-  OPENCODE_MODEL         Optional. Default model when no MODELS are passed.
-  OPENCODE_API_ENDPOINT  Optional. Override endpoint URL.
+  OPENCODE_API_KEY   Optional. Used if set, otherwise reads from stdin.
+  OPENCODE_MODEL     Optional. Default model when no MODELS are passed.
+  OPENCODE_BASE_URL  Optional. Override base URL.
 
 Examples:
   envsecret OPENCODE_API_KEY -- opencode-api-doctor
-  envsecret OPENCODE_API_KEY -- opencode-api-doctor --console gemini-4-argon
   envsecret OPENCODE_API_KEY -- opencode-api-doctor glm-5.3-flash
+  envsecret OPENCODE_API_KEY -- opencode-api-doctor --base-url https://opencode.ai/inference/google gemini-4-argon
 ```
 
 <!-- /generated -->

@@ -876,8 +876,8 @@ stdin)
 **Options:**
 
 - `--model MODEL`: Ping a single model.
-- `--endpoint URL`: Base URL for a Gemini-compatible API endpoint (or
-  `$GEMINI_API_ENDPOINT`).
+- `--base-url URL`: Base URL for a Gemini-compatible API endpoint (or
+  `$GEMINI_BASE_URL`).
 - `--bearer`: Send the API key in an `Authorization: Bearer` header.
 - `-H, --header NAME:VALUE`: Extra HTTP header to send (repeatable).
 - `--help`: Display help message.
@@ -891,13 +891,13 @@ stdin)
 
 ### opencode-api-doctor
 
-Ping OpenCode Console or Go models through OpenCode's Gemini-compatible
-inference endpoint (`https://opencode.ai/inference/go/google` by default) to
-test API key validity and endpoint responsiveness. Wraps `gemini-api-doctor`
-with Bearer auth and OpenCode Go headers.
+Ping OpenCode models through OpenCode's Gemini-compatible inference endpoint
+(`https://opencode.ai/inference/go/google` by default) to test API key validity
+and endpoint responsiveness. Wraps `gemini-api-doctor` with Bearer auth and
+OpenCode headers.
 
 ```bash
-scripts/opencode-api-doctor [--go | --console | --endpoint URL] [MODELS...]
+scripts/opencode-api-doctor [--base-url URL] [MODELS...]
 ```
 
 **Input:**
@@ -905,20 +905,18 @@ scripts/opencode-api-doctor [--go | --console | --endpoint URL] [MODELS...]
 - stdin: API Key (if not set in environment).
 
 **Environment:** `OPENCODE_API_KEY` (Optional. Used if set, otherwise reads from
-stdin), `OPENCODE_MODEL` (Optional), `OPENCODE_API_ENDPOINT` (Optional)
+stdin), `OPENCODE_MODEL` (Optional), `OPENCODE_BASE_URL` (Optional)
 
 **Options:**
 
-- `--go`: Use the OpenCode Go endpoint (default).
-- `--console`: Use the OpenCode Console pay-as-you-go endpoint.
-- `--endpoint URL`: Override the Gemini-compatible base URL.
+- `--base-url URL`: Override the Gemini-compatible base URL.
 - `--model MODEL`: Ping a single model.
 - `--help`: Display help message.
 
 **Examples:**
 
 - `envsecret OPENCODE_API_KEY -- scripts/opencode-api-doctor`
-- `envsecret OPENCODE_API_KEY -- scripts/opencode-api-doctor --console gemini-4-argon`
+- `envsecret OPENCODE_API_KEY -- scripts/opencode-api-doctor --base-url https://opencode.ai/inference/google gemini-4-argon`
 
 **Exit codes:** 0 success, 1 error, 127 missing dependency
 
