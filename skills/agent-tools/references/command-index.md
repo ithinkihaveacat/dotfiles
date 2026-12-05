@@ -24,6 +24,8 @@
 - [gh-markdown](#gh-markdown) - Format GitHub PRs/Issues/Runs as Markdown
 - [gemini-api-doctor](#gemini-api-doctor) - Ping Gemini models to test the API
   key
+- [opencode-api-doctor](#opencode-api-doctor) - Ping OpenCode models through the
+  Gemini-compatible inference API
 - [markdown-clean](#markdown-clean) - Sanitize Markdown by stripping bloat and
   citations
 - [markdown-embed-images](#markdown-embed-images) - Embed local Markdown images
@@ -1245,19 +1247,28 @@ stderr.
 <!-- generated: ../scripts/gemini-api-doctor --help -->
 
 ```text
-usage: gemini-api-doctor [-h] [--model MODEL] [models ...]
+usage: gemini-api-doctor [-h] [--model MODEL] [--base-url URL] [--bearer]
+                         [-H NAME:VALUE]
+                         [models ...]
 
-Ping Gemini models to test API key validity. Takes API key from GEMINI_API_KEY
-environment variable or stdin.
+Ping Gemini-compatible models to test API key validity. Takes API key from
+GEMINI_API_KEY environment variable or stdin.
 
 positional arguments:
-  models         Models to ping. If omitted, uses $GEMINI_MODEL if set, else
-                 defaults.
+  models                Models to ping. If omitted, uses $GEMINI_MODEL if set,
+                        else defaults.
 
 options:
-  -h, --help     Show this help message and exit
-  --model MODEL  Ping a single model (equivalent to passing it as a positional
-                 argument)
+  -h, --help            Show this help message and exit
+  --model MODEL         Ping a single model (equivalent to passing it as a
+                        positional argument)
+  --base-url URL        Base URL for a Gemini-compatible API endpoint (or set
+                        $GEMINI_BASE_URL)
+  --bearer              Send the API key in an Authorization: Bearer header
+                        (for OpenCode/proxies)
+  -H, --header NAME:VALUE
+                        Extra HTTP header to send with each request
+                        (repeatable)
 ```
 
 <!-- /generated -->
@@ -1268,6 +1279,58 @@ options:
 | ---- | --------------------------- |
 | 0    | All pinged models responded |
 | 1    | At least one model failed   |
+
+______________________________________________________________________
+
+## opencode-api-doctor
+
+Ping OpenCode models through OpenCode's Gemini-compatible inference API. Wraps
+`gemini-api-doctor` with `--base-url`, `--bearer`, and OpenCode headers.
+
+### Help
+
+<!-- generated: ../scripts/opencode-api-doctor --help -->
+
+```text
+Usage: opencode-api-doctor [OPTIONS] [MODELS...]
+
+Ping OpenCode models through OpenCode's Gemini-compatible inference API to test
+API key validity and endpoint responsiveness. Wraps gemini-api-doctor with
+OpenCode's base URL, Bearer auth, and required headers.
+
+Takes API key from OPENCODE_API_KEY environment variable or stdin.
+
+Options:
+  --base-url URL  Override the Gemini-compatible base URL (default:
+                  https://opencode.ai/inference/go/google, or
+                  $OPENCODE_BASE_URL)
+  --model MODEL   Ping a single model (equivalent to positional argument)
+  -h, --help      Show this help message and exit
+
+Arguments:
+  MODELS          Models to ping. If omitted, uses $OPENCODE_MODEL if set,
+                  else defaults (glm-5.3-flash, glm-5.4, minimax-m4).
+
+Environment:
+  OPENCODE_API_KEY   Optional. Used if set, otherwise reads from stdin.
+  OPENCODE_MODEL     Optional. Default model when no MODELS are passed.
+  OPENCODE_BASE_URL  Optional. Override base URL.
+
+Examples:
+  envsecret OPENCODE_API_KEY -- opencode-api-doctor
+  envsecret OPENCODE_API_KEY -- opencode-api-doctor glm-5.3-flash
+  envsecret OPENCODE_API_KEY -- opencode-api-doctor --base-url https://opencode.ai/inference/google gemini-4-argon
+```
+
+<!-- /generated -->
+
+### Exit Codes
+
+| Code | Description                              |
+| ---- | ---------------------------------------- |
+| 0    | All pinged models responded              |
+| 1    | At least one model failed                |
+| 127  | Missing sibling script gemini-api-doctor |
 
 ______________________________________________________________________
 
