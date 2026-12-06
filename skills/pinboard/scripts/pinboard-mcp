@@ -27,6 +27,7 @@ import contextlib
 import contextvars
 import datetime
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
@@ -381,8 +382,15 @@ class LoggingGate:
     """ASGI, in front of the SDK's app: the health check, the Access check,
     and one record for each request, refusals included."""
 
-    def __init__(self, app: Any, verifier: Any, log: RequestLog):
+    def __init__(
+        self,
+        app: Any,
+        verifier: Any,
+        log: RequestLog,
+        bearer: BearerVerifier | None = None,
+    ):
         self.app, self.verifier, self.log = app, verifier, log
+        self.bearer = bearer
         health = {"status": "ok", "version": VERSION, "commit": source_commit()}
         self.health = json.dumps(health)
 
@@ -435,20 +443,34 @@ class LoggingGate:
 
     def refusal(self, headers: dict[str, str], event: Event) -> tuple | None:
         """(status, reason, headers) if the request may not proceed. A token
-        gives the request its caller key, from its claims."""
-        if self.verifier is None:
+        gives the request its caller key, from its claims or bearer label."""
+        if self.verifier is None and self.bearer is None:
             # Loopback only; the SDK checks the Host header against rebinding.
             return None
-        token = headers.get("cf-access-jwt-assertion")
-        if not token:
-            bearer = (("www-authenticate", "Bearer"),)
-            return 401, "Cloudflare Access token required", bearer
-        try:
-            claims = self.verifier.verify(token)
-        except AccessError as e:
-            return 403, str(e), ()
-        event.caller = caller_key(*(claims.get(k) for k in CALLER_CLAIMS))
-        return None
+        bad_bearer = False
+        auth_hdr = headers.get("authorization", "").strip()
+        if self.bearer is not None and auth_hdr.lower().startswith("bearer "):
+            cand = auth_hdr[7:].strip()
+            caller = self.bearer.verify(cand) if cand else None
+            if caller is not None:
+                event.caller = caller
+                return None
+            bad_bearer = True
+        if self.verifier is not None:
+            token = headers.get("cf-access-jwt-assertion")
+            if token:
+                try:
+                    claims = self.verifier.verify(token)
+                except AccessError as e:
+                    return 403, str(e), ()
+                event.caller = caller_key(*(claims.get(k) for k in CALLER_CLAIMS))
+                return None
+        www_auth = (("www-authenticate", "Bearer"),)
+        if bad_bearer:
+            return 401, "invalid bearer token", www_auth
+        if self.verifier is None:
+            return 401, "Bearer token required", www_auth
+        return 401, "Cloudflare Access token required", www_auth
 
 
 # --- End of request log --------------------------------------------------------
@@ -1228,12 +1250,45 @@ class AccessVerifier:
             raise AccessError(f"Access token refused: {e}") from None
 
 
+class BearerVerifier:
+    """Validate Authorization: Bearer tokens in constant time (supports label:token)."""
+
+    def __init__(self, raw_spec: str):
+        self.tokens: list[tuple[str, bytes, str]] = []
+        for idx, part in enumerate(raw_spec.split(",")):
+            item = part.strip()
+            if not item:
+                continue
+            if ":" in item:
+                label, secret = item.split(":", 1)
+                label, secret = label.strip(), secret.strip()
+            else:
+                label, secret = f"bearer-{idx}", item
+            if secret:
+                self.tokens.append(
+                    (
+                        label,
+                        secret.encode("utf-8"),
+                        caller_key("bearer", label, secret),
+                    )
+                )
+
+    def verify(self, presented: str) -> str | None:
+        presented_bytes = presented.encode("utf-8", errors="surrogatepass")
+        matched: str | None = None
+        for _label, secret_bytes, key in self.tokens:
+            if hmac.compare_digest(presented_bytes, secret_bytes):
+                matched = key
+        return matched
+
+
 def serve_http(
     svc: Service,
     host: str,
     port: int,
     allow_hosts: list[str],
     verifier: AccessVerifier | None,
+    bearer: BearerVerifier | None = None,
 ) -> None:
     import uvicorn
     from mcp.server.transport_security import TransportSecuritySettings
@@ -1268,14 +1323,19 @@ def serve_http(
                 if scheduler is not None:
                     await asyncio.to_thread(scheduler.stop)
 
-    auth = f"Access {verifier.team}" if verifier else "no authentication"
+    modes = []
+    if bearer:
+        modes.append("Bearer")
+    if verifier:
+        modes.append(f"Access {verifier.team}")
+    auth = " + ".join(modes) if modes else "no authentication"
     log_line(
         f"serving {MCP_PATH} on http://{host}:{port} ({auth}); "
         f"request log {svc.log.path}"
     )
     app = Starlette(routes=mcp_app.routes, lifespan=lifespan)
     uvicorn.run(
-        LoggingGate(app, verifier, svc.log),
+        LoggingGate(app, verifier, svc.log, bearer=bearer),
         host=host,
         port=port,
         log_level="warning",
@@ -1304,6 +1364,8 @@ Environment:
   PINBOARD_MCP_ACCESS_AUD       Cloudflare Access application audience tag
   PINBOARD_MCP_ACCESS_CERTS_URL Team certificate URL, for testing (default:
                                 https://TEAM/cdn-cgi/access/certs)
+  PINBOARD_MCP_BEARER_TOKEN     Bearer token or comma-separated label:token pairs
+  MCP_BEARER_TOKEN              Fallback for PINBOARD_MCP_BEARER_TOKEN
 
 Examples:
   claude mcp add pinboard -- pinboard mcp
@@ -1405,6 +1467,12 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: PINBOARD_MCP_ACCESS_AUD)",
     )
     parser.add_argument(
+        "--bearer-token",
+        metavar="SPEC",
+        help="Bearer token or comma-separated label:token list "
+        "(default: $PINBOARD_MCP_BEARER_TOKEN or $MCP_BEARER_TOKEN)",
+    )
+    parser.add_argument(
         "--sync-every",
         type=float,
         metavar="HOURS",
@@ -1428,21 +1496,37 @@ def main() -> int:
             "(or PINBOARD_MCP_ACCESS_TEAM and PINBOARD_MCP_ACCESS_AUD)"
         )
     if not args.http:
-        if args.access_team or args.access_aud:
-            die("--access-team and --access-aud apply only to --http")
+        if args.access_team or args.access_aud or args.bearer_token:
+            die("--bearer-token, --access-team, and --access-aud apply only to --http")
         if args.sync_every is not None:
             die("--sync-every applies only to --http; over stdio, call the sync tool")
     hours = DEFAULT_SYNC_HOURS if args.sync_every is None else args.sync_every
     if hours < 0:
         die("--sync-every must be 0 or more")
+    raw_bearer = (
+        args.bearer_token
+        if args.bearer_token is not None
+        else (
+            os.environ.get("PINBOARD_MCP_BEARER_TOKEN")
+            or os.environ.get("MCP_BEARER_TOKEN")
+            or ""
+        )
+    )
     verifier = None
+    bearer = None
     if args.http:
         if team:
             verifier = AccessVerifier(
                 team, audience, os.environ.get("PINBOARD_MCP_ACCESS_CERTS_URL") or None
             )
-        elif args.host not in LOOPBACK:
-            die(f"--http without Access serves loopback only, not {args.host}")
+        if raw_bearer.strip():
+            cand_bearer = BearerVerifier(raw_bearer)
+            if cand_bearer.tokens:
+                bearer = cand_bearer
+        if verifier is None and bearer is None and args.host not in LOOPBACK:
+            die(
+                f"--http without Bearer or Access serves loopback only, not {args.host}"
+            )
 
     try:
         ctx = pb.Context(args.repo)
@@ -1456,7 +1540,7 @@ def main() -> int:
     log = RequestLog(log_path)
     svc = Service(args.repo, log, hours if args.http else 0)
     if args.http:
-        serve_http(svc, args.host, args.port, args.allow_host, verifier)
+        serve_http(svc, args.host, args.port, args.allow_host, verifier, bearer=bearer)
     else:
         serve_stdio(svc)
     return 0

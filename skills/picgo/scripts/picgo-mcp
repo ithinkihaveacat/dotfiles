@@ -45,6 +45,7 @@ import contextlib
 import contextvars
 import datetime
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
@@ -65,6 +66,8 @@ DEFAULT_PORT = 8793
 MCP_PATH = "/mcp"
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 ACCESS_HEADER = "cf-access-jwt-assertion"
+AUTH_HEADER = "authorization"
+BEARER_ENV = "PICGO_MCP_BEARER_TOKEN"
 CERTS_TTL = 3600
 LOG_ENV = "PICGO_MCP_LOG"
 DIR_ENV = "PICGO_DIR"
@@ -405,6 +408,38 @@ class AccessVerifier:
             raise AccessError(f"Access token refused: {e}") from None
 
 
+class BearerVerifier:
+    """Validate Authorization: Bearer tokens in constant time (supports label:token)."""
+
+    def __init__(self, raw_spec: str):
+        self.tokens: list[tuple[str, bytes, str]] = []
+        for idx, part in enumerate(raw_spec.split(",")):
+            item = part.strip()
+            if not item:
+                continue
+            if ":" in item:
+                label, secret = item.split(":", 1)
+                label, secret = label.strip(), secret.strip()
+            else:
+                label, secret = f"bearer-{idx}", item
+            if secret:
+                self.tokens.append(
+                    (
+                        label,
+                        secret.encode("utf-8"),
+                        caller_key("bearer", label, secret),
+                    )
+                )
+
+    def verify(self, presented: str) -> str | None:
+        presented_bytes = presented.encode("utf-8", errors="surrogatepass")
+        matched: str | None = None
+        for _label, secret_bytes, key in self.tokens:
+            if hmac.compare_digest(presented_bytes, secret_bytes):
+                matched = key
+        return matched
+
+
 async def reply(
     send: Any,
     status: int,
@@ -517,8 +552,10 @@ class Gate:
         verifier: AccessVerifier | None,
         log: RequestLog,
         allowed_hosts: list[str],
+        bearer: BearerVerifier | None = None,
     ):
         self.app, self.verifier, self.log = app, verifier, log
+        self.bearer = bearer
         self.allowed_hosts = allowed_hosts
         health = {"status": "ok", "version": VERSION, "commit": source_commit()}
         self.health = json.dumps(health).encode()
@@ -553,19 +590,25 @@ class Gate:
                 return
             allowed, allow = method_allowed(path, method)
             refusal: tuple[int, str, Any] | None = None
-            if self.verifier is not None:
-                presented = headers.get(ACCESS_HEADER, "").strip()
-                if not presented:
+            if self.bearer is not None or self.verifier is not None:
+                authed_caller: str | None = None
+                auth_hdr = headers.get(AUTH_HEADER, "").strip()
+                if self.bearer is not None and auth_hdr.lower().startswith("bearer "):
+                    cand = auth_hdr[7:].strip()
+                    if cand:
+                        authed_caller = self.bearer.verify(cand)
+                if authed_caller is None and self.verifier is not None:
+                    presented = headers.get(ACCESS_HEADER, "").strip()
+                    if presented:
+                        with contextlib.suppress(AccessError):
+                            claims = self.verifier.verify(presented)
+                            authed_caller = caller_key(
+                                *(claims.get(c) for c in CALLER_CLAIMS)
+                            )
+                if authed_caller is None:
                     refusal = 401, "unauthorized", ()
                 else:
-                    try:
-                        claims = self.verifier.verify(presented)
-                    except AccessError:
-                        refusal = 401, "unauthorized", ()
-                    else:
-                        event.caller = caller_key(
-                            *(claims.get(c) for c in CALLER_CLAIMS)
-                        )
+                    event.caller = authed_caller
             if refusal is None and not allowed:
                 refusal = 405, "method not allowed", (("allow", allow),)
 
@@ -653,7 +696,12 @@ def icon_png(size: int = 180) -> bytes:
     return buffer.getvalue()
 
 
-def build_app(store: Any, verifier: AccessVerifier | None, log: RequestLog) -> Any:
+def build_app(
+    store: Any,
+    verifier: AccessVerifier | None,
+    log: RequestLog,
+    bearer: BearerVerifier | None = None,
+) -> Any:
     from mcp.server.transport_security import TransportSecuritySettings
     from starlette.applications import Starlette
     from starlette.responses import JSONResponse, Response
@@ -814,7 +862,7 @@ def build_app(store: Any, verifier: AccessVerifier | None, log: RequestLog) -> A
         *mcp_app.routes,
     ]
     app = Starlette(routes=routes, lifespan=lifespan)
-    return Gate(app, verifier, log, hosts)
+    return Gate(app, verifier, log, hosts, bearer=bearer)
 
 
 def serve_http(
@@ -823,15 +871,21 @@ def serve_http(
     port: int,
     verifier: AccessVerifier | None,
     log: RequestLog,
+    bearer: BearerVerifier | None = None,
 ) -> None:
     import uvicorn
 
-    auth = f"Access {verifier.team}" if verifier else "no authentication"
+    modes = []
+    if bearer:
+        modes.append("Bearer")
+    if verifier:
+        modes.append(f"Access {verifier.team}")
+    auth = " + ".join(modes) if modes else "no authentication"
     log_line(
         f"serving {MCP_PATH} on http://{host}:{port} ({auth}); request log {log.path}"
     )
     uvicorn.run(
-        build_app(store, verifier, log),
+        build_app(store, verifier, log, bearer=bearer),
         host=host,
         port=port,
         log_level="warning",
@@ -1130,6 +1184,8 @@ Environment:
   PICGO_MCP_ACCESS_TEAM      Cloudflare Access team domain
   PICGO_MCP_ACCESS_AUD       Cloudflare Access application audience tag
   PICGO_MCP_ACCESS_CERTS_URL Team certificate URL, for testing
+  PICGO_MCP_BEARER_TOKEN     Bearer token or comma-separated label:token pairs
+  MCP_BEARER_TOKEN           Fallback for PICGO_MCP_BEARER_TOKEN
 
 Examples:
   claude mcp add picgo -- picgo mcp
@@ -1209,6 +1265,11 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: PICGO_MCP_ACCESS_AUD)",
     )
     parser.add_argument(
+        "--bearer-token",
+        metavar="SPEC",
+        help=f"Bearer token or comma-separated label:token list (default: ${BEARER_ENV})",
+    )
+    parser.add_argument(
         "--log", metavar="FILE", help=f"Request log (default: ${LOG_ENV})"
     )
     return parser
@@ -1227,22 +1288,34 @@ def main() -> int:
             "Access needs both --access-team and --access-aud "
             "(or PICGO_MCP_ACCESS_TEAM and PICGO_MCP_ACCESS_AUD)"
         )
+    raw_bearer = (
+        args.bearer_token
+        if args.bearer_token is not None
+        else (os.environ.get(BEARER_ENV) or os.environ.get("MCP_BEARER_TOKEN") or "")
+    )
     verifier = None
+    bearer = None
     if args.http:
         if team:
             verifier = AccessVerifier(
                 team, audience, os.environ.get("PICGO_MCP_ACCESS_CERTS_URL") or None
             )
-        elif args.host not in LOOPBACK:
-            die(f"--http without Access serves loopback only, not {args.host}")
-    elif args.access_team or args.access_aud:
-        die("--access-team and --access-aud apply only to --http")
+        if raw_bearer.strip():
+            cand_bearer = BearerVerifier(raw_bearer)
+            if cand_bearer.tokens:
+                bearer = cand_bearer
+        if verifier is None and bearer is None and args.host not in LOOPBACK:
+            die(
+                f"--http without Bearer or Access serves loopback only, not {args.host}"
+            )
+    elif args.access_team or args.access_aud or args.bearer_token:
+        die("--bearer-token, --access-team, and --access-aud apply only to --http")
 
     path = args.dir or os.environ.get(DIR_ENV) or cli.default_dir()
     store = cli.Store(path, cli.env_int(EDGE_ENV, cli.DEFAULT_MAX_EDGE))
     store.ensure()
     if args.http:
-        serve_http(store, args.host, args.port, verifier, log)
+        serve_http(store, args.host, args.port, verifier, log, bearer=bearer)
     else:
         serve_stdio(store, log)
     return 0

@@ -49,6 +49,7 @@ import contextlib
 import contextvars
 import fcntl
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
@@ -361,6 +362,7 @@ class McpConfig:
     team: str | None = None
     audience: str | None = None
     certs_url: str | None = None
+    bearer_token: str | None = None
     fetch_ttl: float = MCP_FETCH_TTL
     # Without a remote: writes move the local branch and refresh the checkout
     # (--local), rather than being refused (--no-fetch).
@@ -1303,6 +1305,38 @@ class AccessVerifier:
             raise McpAuthError(f"Access token key not usable: {e}") from None
         except jwt.PyJWTError as e:
             raise McpAuthError(f"Access token refused: {e}") from None
+
+
+class BearerVerifier:
+    """Checks Authorization: Bearer tokens in constant time (supports label:token)."""
+
+    def __init__(self, raw_spec: str):
+        self.tokens: list[tuple[str, bytes, str]] = []
+        for idx, part in enumerate(raw_spec.split(",")):
+            item = part.strip()
+            if not item:
+                continue
+            if ":" in item:
+                label, secret = item.split(":", 1)
+                label, secret = label.strip(), secret.strip()
+            else:
+                label, secret = f"bearer-{idx}", item
+            if secret:
+                self.tokens.append(
+                    (
+                        label,
+                        secret.encode("utf-8"),
+                        mcp_caller("bearer", label, secret),
+                    )
+                )
+
+    def verify(self, presented: str) -> str | None:
+        presented_bytes = presented.encode("utf-8", errors="surrogatepass")
+        matched: str | None = None
+        for _label, secret_bytes, key in self.tokens:
+            if hmac.compare_digest(presented_bytes, secret_bytes):
+                matched = key
+        return matched
 
 
 def mcp_tool_error(message: str) -> dict[str, Any]:
@@ -2263,10 +2297,16 @@ class McpGate:
     request. The SDK sees only requests that pass, and never a token check."""
 
     def __init__(
-        self, app: Any, verifier: AccessVerifier | None, path: str, log: McpLog
+        self,
+        app: Any,
+        verifier: AccessVerifier | None,
+        path: str,
+        log: McpLog,
+        bearer: BearerVerifier | None = None,
     ):
         self.app = app
         self.verifier = verifier
+        self.bearer = bearer
         self.path = path
         self.log = log
         self.claim_sets: set[frozenset[str]] = set()
@@ -2375,7 +2415,7 @@ class McpGate:
         with an Access token gets its caller key from the token's claims."""
         from urllib.parse import urlsplit
 
-        if self.verifier is None:
+        if self.verifier is None and self.bearer is None:
             # Unauthenticated mode serves only requests addressed to a
             # loopback name, from a page on one if from a browser at all.
             origin = headers.get("origin")
@@ -2384,21 +2424,35 @@ class McpGate:
             if origin and not mcp_is_loopback(urlsplit(origin).netloc):
                 return 403, "from a page not on a loopback name", "forbidden"
             return None
-        token = headers.get("cf-access-jwt-assertion")
-        if not token:
-            return 401, "no Access token", "Cloudflare Access token required"
-        try:
-            claims = self.verifier.verify(token)
-        except McpAuthError as e:
-            return 403, str(e), str(e)
-        event.caller = mcp_caller(*(claims.get(k) for k in MCP_CALLER_CLAIMS))
-        names = frozenset(claims)
-        if names not in self.claim_sets:
-            # Names only, once for each kind of token (a browser's, a
-            # client's): what a caller key could be built from.
-            self.claim_sets.add(names)
-            mcp_log("Access token claims: " + " ".join(sorted(names)))
-        return None
+        bad_bearer = False
+        auth_hdr = headers.get("authorization", "").strip()
+        if self.bearer is not None and auth_hdr.lower().startswith("bearer "):
+            cand = auth_hdr[7:].strip()
+            caller = self.bearer.verify(cand) if cand else None
+            if caller is not None:
+                event.caller = caller
+                return None
+            bad_bearer = True
+        if self.verifier is not None:
+            token = headers.get("cf-access-jwt-assertion")
+            if token:
+                try:
+                    claims = self.verifier.verify(token)
+                except McpAuthError as e:
+                    return 403, str(e), str(e)
+                event.caller = mcp_caller(*(claims.get(k) for k in MCP_CALLER_CLAIMS))
+                names = frozenset(claims)
+                if names not in self.claim_sets:
+                    # Names only, once for each kind of token (a browser's, a
+                    # client's): what a caller key could be built from.
+                    self.claim_sets.add(names)
+                    mcp_log("Access token claims: " + " ".join(sorted(names)))
+                return None
+        if bad_bearer:
+            return 401, "invalid bearer token", "Invalid bearer token"
+        if self.verifier is None:
+            return 401, "no bearer token", "Bearer token required"
+        return 401, "no Access token", "Cloudflare Access token required"
 
     @staticmethod
     async def body(
@@ -2448,27 +2502,40 @@ def mcp_serve_http(
     from mcp.server.transport_security import TransportSecuritySettings
 
     verifier = (
-        AccessVerifier(cfg.team or "", cfg.audience or "", cfg.certs_url)
-        if cfg.auth == "access"
+        AccessVerifier(cfg.team, cfg.audience, cfg.certs_url)
+        if cfg.auth == "access" and cfg.team and cfg.audience
         else None
     )
+    bearer = (
+        BearerVerifier(cfg.bearer_token)
+        if cfg.auth == "access" and cfg.bearer_token
+        else None
+    )
+    if bearer is not None and not bearer.tokens:
+        bearer = None
     app = mcp_sdk_server(server).streamable_http_app(
         streamable_http_path=path,
         stateless_http=True,
         json_response=True,
         max_request_body_size=MCP_MAX_REQUEST_BYTES,
-        # McpGate checks the Host and Origin headers, or the Access JWT.
+        # McpGate checks the Host and Origin headers, or the Access/Bearer auth.
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=False
         ),
     )
+    modes = []
+    if bearer:
+        modes.append("bearer")
+    if verifier:
+        modes.append("access")
+    auth_desc = "+".join(modes) if modes else cfg.auth
     print(
         f"taskgo mcp: serving {display_path(cfg.repo)} on http://{host}:{port}{path} "
-        f"(auth {cfg.auth}); request log {server.log.path}",
+        f"(auth {auth_desc}); request log {server.log.path}",
         file=sys.stderr,
     )
     uvicorn.run(
-        McpGate(app, verifier, path, server.log),
+        McpGate(app, verifier, path, server.log, bearer=bearer),
         host=host,
         port=port,
         log_level="warning",
@@ -2488,6 +2555,7 @@ def cmd_mcp(
     auth: str = "access",
     team: str | None = None,
     audience: str | None = None,
+    bearer_token: str | None = None,
     stdio: bool = False,
     fetch_ttl: float = MCP_FETCH_TTL,
     log: str | None = None,
@@ -2498,12 +2566,28 @@ def cmd_mcp(
         die_scoped(f"--fetch-ttl must be 0 or more seconds, not {fetch_ttl}")
     team = team or os.environ.get("TASKGO_MCP_ACCESS_TEAM")
     audience = audience or os.environ.get("TASKGO_MCP_ACCESS_AUD")
+    raw_bearer = (
+        bearer_token
+        if bearer_token is not None
+        else (
+            os.environ.get("TASKGO_MCP_BEARER_TOKEN")
+            or os.environ.get("MCP_BEARER_TOKEN")
+            or ""
+        )
+    )
+    has_bearer = bool(raw_bearer.strip() and BearerVerifier(raw_bearer).tokens)
     if stdio:
         auth = "none"
-    if auth == "access" and not (team and audience):
+    if auth == "access" and bool(team) != bool(audience):
+        die_scoped(
+            "Access needs both --access-team and --access-aud "
+            "(or TASKGO_MCP_ACCESS_TEAM and TASKGO_MCP_ACCESS_AUD)"
+        )
+    if auth == "access" and not (team and audience) and not has_bearer:
         die_scoped(
             "Access needs --access-team and --access-aud (or TASKGO_MCP_ACCESS_TEAM "
-            "and TASKGO_MCP_ACCESS_AUD); --auth none serves loopback only"
+            "and TASKGO_MCP_ACCESS_AUD), or --bearer-token (TASKGO_MCP_BEARER_TOKEN "
+            "/ MCP_BEARER_TOKEN); --auth none serves loopback only"
         )
     if auth == "none" and not stdio and not mcp_is_loopback(host):
         die_scoped(f"--auth none serves loopback only, not {host}")
@@ -2523,6 +2607,7 @@ def cmd_mcp(
         team=team,
         audience=audience,
         certs_url=os.environ.get("TASKGO_MCP_ACCESS_CERTS_URL") or None,
+        bearer_token=raw_bearer if has_bearer else None,
         fetch_ttl=fetch_ttl,
         local=local,
     )
@@ -2593,6 +2678,7 @@ def main(argv: list[str] | None = None) -> None:
         auth=args.auth,
         team=args.access_team,
         audience=args.access_aud,
+        bearer_token=args.bearer_token,
         stdio=args.stdio,
         fetch_ttl=args.fetch_ttl,
         log=args.log,

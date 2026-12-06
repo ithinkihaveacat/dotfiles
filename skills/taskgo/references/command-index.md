@@ -717,8 +717,8 @@ Options:
 Usage: taskgo mcp [-h] [--host HOST] [--port PORT] [--path PATH]
                   [--remote REMOTE] [--branch BRANCH] [--no-fetch | --local]
                   [--fetch-ttl SECS] [--auth {access,none}]
-                  [--access-team DOMAIN] [--access-aud TAG] [--stdio]
-                  [--log FILE]
+                  [--access-team DOMAIN] [--access-aud TAG]
+                  [--bearer-token SPEC] [--stdio] [--log FILE]
 
 Serve the control repository's committed state to MCP clients,
 and accept writes from them, over Streamable HTTP (stateless, one
@@ -754,9 +754,11 @@ read served a stale head. GET /up is an unauthenticated health
 check that reports the server's version and commit.
 
 Environment:
-  TASKGO_MCP_ACCESS_TEAM  Default for --access-team
-  TASKGO_MCP_ACCESS_AUD   Default for --access-aud
-  TASKGO_MCP_LOG          Default for --log
+  TASKGO_MCP_ACCESS_TEAM   Default for --access-team
+  TASKGO_MCP_ACCESS_AUD    Default for --access-aud
+  TASKGO_MCP_BEARER_TOKEN  Bearer token or comma-separated label:token pairs
+  MCP_BEARER_TOKEN         Fallback for TASKGO_MCP_BEARER_TOKEN
+  TASKGO_MCP_LOG           Default for --log
 
 Options:
   -h, --help            Display this help message and exit
@@ -776,6 +778,9 @@ Options:
   --access-team DOMAIN  Access team domain, such as
                         example.cloudflareaccess.com
   --access-aud TAG      Access application audience (AUD) tag
+  --bearer-token SPEC   Bearer token or comma-separated label:token list
+                        (default: $TASKGO_MCP_BEARER_TOKEN or
+                        $MCP_BEARER_TOKEN)
   --stdio               Serve one client on stdin and stdout instead (no
                         authentication)
   --log FILE            Request log to append to (default

@@ -377,27 +377,31 @@ Examples:
 ```text
 Usage: pinboard mcp [-h] [--repo DIR] [--http] [--host HOST] [--port PORT]
                     [--allow-host HOST] [--access-team HOST]
-                    [--access-aud AUD] [--sync-every HOURS] [--log FILE]
+                    [--access-aud AUD] [--bearer-token SPEC]
+                    [--sync-every HOURS] [--log FILE]
 
 Serve the Pinboard mirror to agents over MCP: search it, and
 add, update or delete bookmarks through the API.
 
 Options:
-  -h, --help          Display this help message and exit
-  --repo DIR          The mirror clone (default: $PINBOARD_REPO, else
-                      ~/.pinboard)
-  --http              Serve streamable HTTP at /mcp, not stdio
-  --host HOST         HTTP address (default: 127.0.0.1)
-  --port PORT         HTTP port (default: 8791)
-  --allow-host HOST   Also accept requests addressed to HOST, such as a
-                      tunnel's hostname
-  --access-team HOST  Cloudflare Access team domain (default:
-                      PINBOARD_MCP_ACCESS_TEAM)
-  --access-aud AUD    Cloudflare Access application audience tag (default:
-                      PINBOARD_MCP_ACCESS_AUD)
-  --sync-every HOURS  With --http, sync when the last sync is this old
-                      (default: 24; 0 never syncs on its own)
-  --log FILE          Request log (default: $PINBOARD_MCP_LOG)
+  -h, --help           Display this help message and exit
+  --repo DIR           The mirror clone (default: $PINBOARD_REPO, else
+                       ~/.pinboard)
+  --http               Serve streamable HTTP at /mcp, not stdio
+  --host HOST          HTTP address (default: 127.0.0.1)
+  --port PORT          HTTP port (default: 8791)
+  --allow-host HOST    Also accept requests addressed to HOST, such as a
+                       tunnel's hostname
+  --access-team HOST   Cloudflare Access team domain (default:
+                       PINBOARD_MCP_ACCESS_TEAM)
+  --access-aud AUD     Cloudflare Access application audience tag (default:
+                       PINBOARD_MCP_ACCESS_AUD)
+  --bearer-token SPEC  Bearer token or comma-separated label:token list
+                       (default: $PINBOARD_MCP_BEARER_TOKEN or
+                       $MCP_BEARER_TOKEN)
+  --sync-every HOURS   With --http, sync when the last sync is this old
+                       (default: 24; 0 never syncs on its own)
+  --log FILE           Request log (default: $PINBOARD_MCP_LOG)
 
 Tools:
   search_bookmarks, get_bookmark, list_tags   read the mirror; never the API
@@ -416,6 +420,8 @@ Environment:
   PINBOARD_MCP_ACCESS_AUD       Cloudflare Access application audience tag
   PINBOARD_MCP_ACCESS_CERTS_URL Team certificate URL, for testing (default:
                                 https://TEAM/cdn-cgi/access/certs)
+  PINBOARD_MCP_BEARER_TOKEN     Bearer token or comma-separated label:token pairs
+  MCP_BEARER_TOKEN              Fallback for PINBOARD_MCP_BEARER_TOKEN
 
 Examples:
   claude mcp add pinboard -- pinboard mcp
