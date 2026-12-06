@@ -102,6 +102,7 @@ def status(
     host: str | None = None,
     msg: dict | None = None,
     body: bytes | None = None,
+    bearer: str | None = None,
 ) -> int:
     msg = msg or {"jsonrpc": "2.0", "id": 1, "method": "ping"}
     headers = {
@@ -110,6 +111,8 @@ def status(
     }
     if tok:
         headers["cf-access-jwt-assertion"] = tok
+    if bearer:
+        headers["authorization"] = f"Bearer {bearer}"
     if host:
         headers["host"] = host
     req = urllib.request.Request(url, body or json.dumps(msg).encode(), headers)
@@ -263,7 +266,7 @@ def main() -> None:
         ("a parse error", "/mcp", b"{", 400, ("outcome=rpc-error", "parse error")),
         ("an unknown path", "/other", None, 404, ("outcome=refused", "/other")),
     ]
-    print(f"1..{len(cases) + len(outcomes) + 7}")
+    print(f"1..{len(cases) + len(outcomes) + 10}")
     failed = 0
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
@@ -402,13 +405,59 @@ def main() -> None:
             mcp_cmd(repo, "--no-fetch", "--host", "0.0.0.0"),
             capture_output=True,
             text=True,
-            env={k: v for k, v in os.environ.items() if not k.startswith("TASKGO_MCP")},
+            env={
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("TASKGO_MCP") and k != "MCP_BEARER_TOKEN"
+            },
             timeout=60,
             check=False,
         )
         ok = res.returncode != 0 and "Access needs" in res.stderr
         failed += not ok
         print(f"{'ok' if ok else 'not ok'} {n} - refuses to start without Access")
+
+        bearer_secret = "taskgo-test-bearer-secret"
+        bearer_log = Path(tmp) / "bearer.log"
+        bearer_env = dict(
+            os.environ,
+            TASKGO_MCP_ACCESS_CERTS_URL=certs,
+            MCP_BEARER_TOKEN=f"bil:{bearer_secret}",
+        )
+        proc, url = serve(
+            repo,
+            free_port(),
+            bearer_log,
+            "--access-team",
+            TEAM,
+            "--access-aud",
+            AUD,
+            env=bearer_env,
+        )
+        try:
+            for name, tok, btok, want in (
+                ("valid bearer alongside Access", None, bearer_secret, 200),
+                ("wrong bearer alongside Access", None, "wrong-secret", 401),
+            ):
+                n += 1
+                got = status(url, tok, bearer=btok)
+                ok = got == want
+                failed += not ok
+                print(f"{'ok' if ok else 'not ok'} {n} - {name}: {got} (want {want})")
+        finally:
+            proc.terminate()
+            proc.wait()
+        n += 1
+        brecords = [
+            json.loads(line)
+            for line in bearer_log.with_suffix(".jsonl").read_text().splitlines()
+        ]
+        btext = bearer_log.read_text() + bearer_log.with_suffix(".jsonl").read_text()
+        ok = bearer_secret not in btext and any(
+            r.get("outcome") == "ok" and r.get("caller") for r in brecords
+        )
+        failed += not ok
+        print(f"{'ok' if ok else 'not ok'} {n} - bearer logs caller key, never secret")
     httpd.shutdown()
     sys.exit(1 if failed else 0)
 

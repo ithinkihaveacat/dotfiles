@@ -119,23 +119,25 @@ Options:
 ```text
 Usage: picgo mcp [-h] [--dir DIR] [--http] [--host HOST] [--port PORT]
                  [--allow-host HOST] [--access-team HOST] [--access-aud AUD]
-                 [--log FILE]
+                 [--bearer-token SPEC] [--log FILE]
 
 Serve a store of the last ten images or videos over MCP, and serve the PWA's REST API.
 
 Options:
-  -h, --help          Display this help message and exit
-  --dir DIR           The store (default: $PICGO_DIR, else ~/.cache/picgo)
-  --http              Serve HTTP at /mcp, not stdio
-  --host HOST         HTTP address
-  --port PORT         HTTP port (default: 8793)
-  --allow-host HOST   Also accept requests addressed to HOST, such as a
-                      tunnel's hostname
-  --access-team HOST  Cloudflare Access team domain (default:
-                      PICGO_MCP_ACCESS_TEAM)
-  --access-aud AUD    Cloudflare Access application audience tag (default:
-                      PICGO_MCP_ACCESS_AUD)
-  --log FILE          Request log (default: $PICGO_MCP_LOG)
+  -h, --help           Display this help message and exit
+  --dir DIR            The store (default: $PICGO_DIR, else ~/.cache/picgo)
+  --http               Serve HTTP at /mcp, not stdio
+  --host HOST          HTTP address
+  --port PORT          HTTP port (default: 8793)
+  --allow-host HOST    Also accept requests addressed to HOST, such as a
+                       tunnel's hostname
+  --access-team HOST   Cloudflare Access team domain (default:
+                       PICGO_MCP_ACCESS_TEAM)
+  --access-aud AUD     Cloudflare Access application audience tag (default:
+                       PICGO_MCP_ACCESS_AUD)
+  --bearer-token SPEC  Bearer token or comma-separated label:token list
+                       (default: $PICGO_MCP_BEARER_TOKEN)
+  --log FILE           Request log (default: $PICGO_MCP_LOG)
 
 Tools:
   upload_media   add an image or video from base64 data
@@ -152,6 +154,8 @@ Environment:
   PICGO_MCP_ACCESS_TEAM      Cloudflare Access team domain
   PICGO_MCP_ACCESS_AUD       Cloudflare Access application audience tag
   PICGO_MCP_ACCESS_CERTS_URL Team certificate URL, for testing
+  PICGO_MCP_BEARER_TOKEN     Bearer token or comma-separated label:token pairs
+  MCP_BEARER_TOKEN           Fallback for PICGO_MCP_BEARER_TOKEN
 
 Examples:
   claude mcp add picgo -- picgo mcp

@@ -27,6 +27,7 @@ import contextlib
 import contextvars
 import datetime
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -60,6 +61,8 @@ SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 ACCESS_HEADER = "cf-access-jwt-assertion"
+AUTH_HEADER = "authorization"
+BEARER_ENV = "SKILL_MCP_BEARER_TOKEN"
 CERTS_TTL = 3600
 LOG_ENV = "SKILL_MCP_LOG"
 # Arguments a request's record keeps: those that name what a call is about,
@@ -1130,8 +1133,15 @@ class LoggingGate:
     """ASGI, in front of the SDK's app: the health check, the Access check,
     and one record for each request, refusals included."""
 
-    def __init__(self, app: Any, verifier: Any, log: RequestLog):
+    def __init__(
+        self,
+        app: Any,
+        verifier: Any,
+        log: RequestLog,
+        bearer: BearerVerifier | None = None,
+    ):
         self.app, self.verifier, self.log = app, verifier, log
+        self.bearer = bearer
         health = {"status": "ok", "version": VERSION, "commit": source_commit()}
         self.health = json.dumps(health)
 
@@ -1184,20 +1194,34 @@ class LoggingGate:
 
     def refusal(self, headers: dict[str, str], event: Event) -> tuple | None:
         """(status, reason, headers) if the request may not proceed. A token
-        gives the request its caller key, from its claims."""
-        if self.verifier is None:
+        gives the request its caller key, from its claims or bearer label."""
+        if self.verifier is None and self.bearer is None:
             # Loopback only; the SDK checks the Host header against rebinding.
             return None
-        token = headers.get("cf-access-jwt-assertion")
-        if not token:
-            bearer = (("www-authenticate", "Bearer"),)
-            return 401, "Cloudflare Access token required", bearer
-        try:
-            claims = self.verifier.verify(token)
-        except AccessError as e:
-            return 403, str(e), ()
-        event.caller = caller_key(*(claims.get(k) for k in CALLER_CLAIMS))
-        return None
+        bad_bearer = False
+        auth_hdr = headers.get(AUTH_HEADER, "").strip()
+        if self.bearer is not None and auth_hdr.lower().startswith("bearer "):
+            cand = auth_hdr[7:].strip()
+            caller = self.bearer.verify(cand) if cand else None
+            if caller is not None:
+                event.caller = caller
+                return None
+            bad_bearer = True
+        if self.verifier is not None:
+            token = headers.get(ACCESS_HEADER)
+            if token:
+                try:
+                    claims = self.verifier.verify(token)
+                except AccessError as e:
+                    return 403, str(e), ()
+                event.caller = caller_key(*(claims.get(k) for k in CALLER_CLAIMS))
+                return None
+        www_auth = (("www-authenticate", "Bearer"),)
+        if bad_bearer:
+            return 401, "invalid bearer token", www_auth
+        if self.verifier is None:
+            return 401, "Bearer token required", www_auth
+        return 401, "Cloudflare Access token required", www_auth
 
 
 # --- End of request log --------------------------------------------------------
@@ -1489,6 +1513,38 @@ class AccessVerifier:
             raise AccessError(f"Access token refused: {e}") from None
 
 
+class BearerVerifier:
+    """Validate Authorization: Bearer tokens in constant time (supports label:token)."""
+
+    def __init__(self, raw_spec: str):
+        self.tokens: list[tuple[str, bytes, str]] = []
+        for idx, part in enumerate(raw_spec.split(",")):
+            item = part.strip()
+            if not item:
+                continue
+            if ":" in item:
+                label, secret = item.split(":", 1)
+                label, secret = label.strip(), secret.strip()
+            else:
+                label, secret = f"bearer-{idx}", item
+            if secret:
+                self.tokens.append(
+                    (
+                        label,
+                        secret.encode("utf-8"),
+                        caller_key("bearer", label, secret),
+                    )
+                )
+
+    def verify(self, presented: str) -> str | None:
+        presented_bytes = presented.encode("utf-8", errors="surrogatepass")
+        matched: str | None = None
+        for _label, secret_bytes, key in self.tokens:
+            if hmac.compare_digest(presented_bytes, secret_bytes):
+                matched = key
+        return matched
+
+
 def serve_http(
     cats: list[Catalog],
     host: str,
@@ -1496,6 +1552,7 @@ def serve_http(
     allow_hosts: list[str],
     verifier: AccessVerifier | None,
     log: RequestLog,
+    bearer: BearerVerifier | None = None,
 ) -> None:
     import uvicorn
     from mcp.server.transport_security import TransportSecuritySettings
@@ -1527,7 +1584,12 @@ def serve_http(
                 await stack.enter_async_context(sdk.session_manager.run())
             yield
 
-    auth = f"Access {verifier.team}" if verifier else "no authentication"
+    modes = []
+    if bearer:
+        modes.append("Bearer")
+    if verifier:
+        modes.append(f"Access {verifier.team}")
+    auth = " + ".join(modes) if modes else "no authentication"
     print(
         f"{PROG}: serving {', '.join(f'/mcp/{c.scope}' for c in cats)} "
         f"on http://{host}:{port} ({auth}); request log {log.path}",
@@ -1535,7 +1597,7 @@ def serve_http(
     )
     app = Starlette(routes=routes, lifespan=lifespan)
     uvicorn.run(
-        LoggingGate(app, verifier, log),
+        LoggingGate(app, verifier, log, bearer=bearer),
         host=host,
         port=port,
         log_level="warning",
@@ -1563,6 +1625,8 @@ Environment:
   SKILL_MCP_ACCESS_AUD       Cloudflare Access application audience tag
   SKILL_MCP_ACCESS_CERTS_URL Team certificate URL, for testing (default:
                              https://TEAM/cdn-cgi/access/certs)
+  SKILL_MCP_BEARER_TOKEN     Bearer token or comma-separated label:token pairs
+  MCP_BEARER_TOKEN           Fallback for SKILL_MCP_BEARER_TOKEN
   SKILL_MCP_LOG              Request log (default:
                              $XDG_STATE_HOME/skill/mcp.jsonl, else
                              ~/.local/state/skill/mcp.jsonl)
@@ -1646,6 +1710,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cloudflare Access application audience tag "
         "(default: SKILL_MCP_ACCESS_AUD)",
     )
+    parser.add_argument(
+        "--bearer-token",
+        metavar="SPEC",
+        help=f"Bearer token or comma-separated label:token list (default: ${BEARER_ENV})",
+    )
     parser.add_argument("--config", metavar="FILE", help="configuration file")
     parser.add_argument(
         "--push", action="store_true", help="push after each edit's commit"
@@ -1682,22 +1751,47 @@ def main() -> int:
                 "Access needs both --access-team and --access-aud "
                 "(or SKILL_MCP_ACCESS_TEAM and SKILL_MCP_ACCESS_AUD)"
             )
+        raw_bearer = (
+            args.bearer_token
+            if args.bearer_token is not None
+            else (
+                os.environ.get(BEARER_ENV) or os.environ.get("MCP_BEARER_TOKEN") or ""
+            )
+        )
         if args.http:
             verifier = None
+            bearer = None
             if team:
                 verifier = AccessVerifier(
                     team,
                     audience,
                     os.environ.get("SKILL_MCP_ACCESS_CERTS_URL") or None,
                 )
-            elif args.host not in LOOPBACK:
-                die(f"--http without Access serves loopback only, not {args.host}")
+            if raw_bearer.strip():
+                cand_bearer = BearerVerifier(raw_bearer)
+                if cand_bearer.tokens:
+                    bearer = cand_bearer
+            if verifier is None and bearer is None and args.host not in LOOPBACK:
+                die(
+                    f"--http without Bearer or Access serves loopback only, "
+                    f"not {args.host}"
+                )
             cats = [Catalog.build(cfg, s, args.push) for s in sorted(cfg.scopes)]
             log = RequestLog(log_path)
-            serve_http(cats, args.host, args.port, args.allow_host, verifier, log)
+            serve_http(
+                cats,
+                args.host,
+                args.port,
+                args.allow_host,
+                verifier,
+                log,
+                bearer=bearer,
+            )
         else:
-            if team:
-                die("--access-team and --access-aud apply only to --http")
+            if team or args.bearer_token:
+                die(
+                    "--bearer-token, --access-team, and --access-aud apply only to --http"
+                )
             serve_stdio(
                 Catalog.build(cfg, args.scope or "all", args.push), RequestLog(log_path)
             )
