@@ -36,6 +36,11 @@ def register(api):
     )
 
     api.register_skill(
+        "remote:gemini-frontend-design",
+        "https://github.com/google-gemini/demolab/tree/main/skills/gemini-frontend-design",
+    )
+
+    api.register_skill(
         "remote:claude-skill-creator",
         "https://github.com/anthropics/skills/tree/main/skills/skill-creator",
     )
