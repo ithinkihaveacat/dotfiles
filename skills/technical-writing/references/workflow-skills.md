@@ -313,13 +313,17 @@ When a skill bundles executable utilities or helper tools in `scripts/`:
    (`<skill-dir>/scripts/<tool> <cmd>`, where `<skill-dir>` is the directory
    containing `SKILL.md`).
 
-1. **Keep `SKILL.md` Lean:** Do not copy exhaustive command-line options, flag
-   tables, or multi-page `--help` text directly into `SKILL.md`. Keep the main
-   skill file focused on high-signal workflows and operational rules.
+1. **Keep `SKILL.md` Lean:** Do not copy flag tables, exhaustive options, or
+   multi-page `--help` text into `SKILL.md`. Give a one-line invocation shape
+   per tool, state the non-obvious gotchas, and tell the agent to run
+   `<tool> --help` for full details.
 
-1. **Provide `references/command-index.md`:** For any skill containing
-   executable utilities in `scripts/`, provide a `references/command-index.md`
-   file that embeds auto-generated `--help` blocks delimited by marker comments:
+1. **Use `references/command-index.md` Selectively:** Only add a generated
+   `references/command-index.md` when a skill bundles multiple tools or may run
+   in permission-gated harnesses where executing `--help` is blocked. In those
+   cases, it acts as a read-only `grep` fallback rather than a file to load in
+   full. Skip it for simple or single-script skills. When you include one, embed
+   auto-generated `--help` blocks delimited by marker comments:
 
    ```markdown
    <!-- generated: ../scripts/<script-name> --help -->
@@ -327,13 +331,13 @@ When a skill bundles executable utilities or helper tools in `scripts/`:
    <!-- /generated -->
    ```
 
-1. **Synchronize via `command-index-format`:** Never edit content between
-   markers by hand. Run `bin/command-index-format` to refresh blocks directly
-   from script `usage()` text.
+1. **Synchronize via `command-index-format`:** Never edit generated blocks by
+   hand. Run `bin/command-index-format` to refresh them from each script's
+   `usage()` output.
 
-1. **Link from `SKILL.md`:** In `SKILL.md`, link to
-   `[Command Index](references/command-index.md)` both near the tooling overview
-   and under `## Reference Material`.
+1. **Link from `SKILL.md`:** If you include `references/command-index.md`, link
+   to it under `## Reference Material` and note that agents should search it
+   with `grep` when `--help` cannot run.
 
 ## Summary Checklist
 
@@ -361,6 +365,6 @@ Before publishing or committing a reusable skill, verify that:
   meaning-changing qualifiers, and explicitly label projections or mechanisms
   under study, while detailed raw benchmark tables are recorded in associated
   persistent project/git storage when available.
-- [ ] If the skill bundles helper tools in `scripts/`, an auto-generated
-  `references/command-index.md` is provided, refreshed via
-  `command-index-format`, and linked from `SKILL.md`.
+- [ ] If the skill includes `references/command-index.md` (for multi-tool or
+  permission-gated use), it is refreshed via `command-index-format` and linked
+  from `SKILL.md` as a read-only `grep` fallback.
