@@ -107,9 +107,10 @@ whole file.
   `--force`. To edit a directory while keeping one file read-only, pass
   `--edit dir/ --read dir/keep.md` (the more specific `--read` wins). Preview
   non-trivial scopes with `--dry-run`.
-- **`scout` query budget:** Each call bills multiple Google Search queries
-  against a shared monthly allowance. Avoid parallel fan-out loops, and do not
-  use `scout` when built-in web search already works.
+- **`scout` query budget:** `scout` searches Google's web index and returns
+  unwrapped canonical URLs, which can be broader than other built-in search
+  tools. Each call bills multiple Google Search queries against a shared monthly
+  allowance, so avoid parallel fan-out loops.
 - **`context` output size:** `context show <id>` can return tens or hundreds of
   KB. Redirect bulky output to a file or pipe it into `emerson`.
 - **`popper` secrets:** Never put passwords or secrets in a `popper` goal
