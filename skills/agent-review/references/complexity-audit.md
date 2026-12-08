@@ -29,9 +29,9 @@ so nothing modifies the original checkout, creates branches or pull requests
 unless explicitly requested, or lets concurrent passes interfere with each
 other:
 
-1. **Pass 1 — Scan for what looks bonkers.** Read practically every line of the
-   project and its history to spot candidate problems without designing patches
-   yet.
+1. **Pass 1 — Scan for what looks bonkers.** Survey the target scope, its
+   docs/rules, build config, and recent history broadly enough to spot candidate
+   problems without designing patches yet.
 1. **Pass 2 — Investigate and test each fix.** Try each candidate in its own
    isolated copy—whether changing a setting or dependency, switching algorithms,
    relaxing a constraint, or deleting dead machinery—to see whether the fix is
@@ -43,10 +43,11 @@ other:
 
 ## Pass 1: Scanning for what looks bonkers
 
-Read the project before judging any part of it. List all tracked files and read
-practically every production and test file, the documentation and instruction
-files, the build config, and the commit and review history. Do not stop at the
-first two or three oddities, and do not design fixes yet.
+Survey the target scope before judging any part of it. List tracked files and
+read broadly across production code, tests, docs, instruction files, build
+config, and relevant commit/review history (scaling depth to the size of the
+repo). Do not stop at the first two or three oddities, and do not design fixes
+yet.
 
 Some bonkers things show in the code as it stands: a thread that wakes 40 times
 a second to check an empty queue, a hand-written parser beside a library that
