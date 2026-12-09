@@ -2,11 +2,11 @@
 
 Servers on `app1` and local MCP servers (`taskgo mcp`, `skill mcp`,
 `pinboard mcp`, `andon mcp`, `picgo mcp`, `mail-gateway mcp`, `daybrief mcp`,
-and web apps such as `sweep`) each write a request log, and `mcp logs` reads
-any number of them. The servers only write; reading, statistics and the web
-page belong to the reader. This file is the format both sides follow. Each
-server's tests check its records against the tables below, so a field or
-outcome added here, or in a server, must be added in both.
+and web apps such as `sweep`) each write a request log, and `mcp logs` reads any
+number of them. The servers only write; reading, statistics and the web page
+belong to the reader. This file is the format both sides follow. Each server's
+tests check its records against the tables below, so a field or outcome added
+here, or in a server, must be added in both.
 
 ## Files
 
@@ -59,14 +59,14 @@ starts on its own (a scheduled sync). A field with no value is left out.
 
 <!-- The server tests read the outcomes from the first column. -->
 
-| Outcome      | Meaning                                                         |
-| ------------ | --------------------------------------------------------------- |
-| `ok`         | Answered without error                                          |
-| `tool-error` | The tool ran and reported an error (`isError`)                  |
+| Outcome        | Meaning                                                            |
+| -------------- | ------------------------------------------------------------------ |
+| `ok`           | Answered without error                                             |
+| `tool-error`   | The tool ran and reported an error (`isError`)                     |
 | `rpc-error`    | A JSON-RPC error, such as invalid params or an unparsable body     |
 | `client-error` | An HTTP 4xx client error other than a refusal (such as 400 or 404) |
 | `refused`      | Declined before it ran: authentication, HTTP method, rate limit    |
-| `error`      | No answer could be given                                        |
+| `error`        | No answer could be given                                           |
 
 `probe` is not a record outcome: the reader groups a `GET` answered 405 under it
 in summaries. That is a client checking for a server-initiated stream, which the
