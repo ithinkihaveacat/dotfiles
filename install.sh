@@ -89,7 +89,7 @@ FEATURES=(
   'uv|workstation cloud ci|Install uv if missing; prefetch what scripts fetch on first use'
   'vscode|workstation|Link VS Code settings'
   'npm|workstation|Set the npm global prefix; a per-user Node.js where the distribution'"'"'s is too old'
-  'cloudflare|-|Cloudflare'"'"'s cf CLI (beta) from npm, with its telemetry off'
+  'cloudflare|-|Cloudflare'"'"'s cf CLI from npm, with its telemetry off'
   'app-host|-|cloudflared, for a host serving apps through a Cloudflare Tunnel'
   'skills|workstation cloud|Link skill and permission plugins; apply default skills'
   'agents|workstation|Link agent context, hooks and plugins, and synchronize permissions'
@@ -1965,18 +1965,22 @@ function feature_npm {
 # The workerd postinstall stays blocked: cf's local runtime (cf dev) is not
 # used, and it cannot run on some hosts (a Raspberry Pi 4's 39-bit VA).
 function feature_cloudflare {
-  local major
-
   heading "cloudflare"
 
   if ! exists npm; then
     echo "$(basename "$0"): cloudflare: npm not found; run the npm feature first" >&2
     return 1
   fi
-  # cf requires Node.js 22.18 or later.
-  major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null) || major=0
-  if [ "${major:-0}" -lt 22 ]; then
-    echo "$(basename "$0"): cloudflare: cf needs Node.js 22 or later (found $(node --version 2>/dev/null || echo none))" >&2
+  # cf 1.0 requires Node.js ^22.23.0 || ^24.22.0 || ^26.12.0.
+  if ! node -e '
+    const [maj, min] = process.versions.node.split(".").map(Number);
+    const ok = (maj === 22 && min >= 23) ||
+      (maj === 24 && min >= 22) ||
+      (maj === 26 && min >= 12) ||
+      maj > 26;
+    process.exit(ok ? 0 : 1);
+  ' 2>/dev/null; then
+    echo "$(basename "$0"): cloudflare: cf needs Node.js >=22.23, >=24.22, or >=26.12 (found $(node --version 2>/dev/null || echo none))" >&2
     return 1
   fi
 
