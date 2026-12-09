@@ -77,6 +77,10 @@ out of 10 times"). Note any patterns (e.g., alternating success/failure).
 
 Detailed, step-by-step instructions to reproduce the bug.
 
+- For user-visible bugs, lead with the cleanest consumer-hardware path (from the
+  launcher, without `adb` where possible) so a non-engineer can confirm the bug
+  firsthand; when a specific device model, assistive setting, or `adb` step is
+  unavoidable, say why and how real users trigger it up front.
 - Include specific shell commands or scripts where applicable.
 - Mention any necessary conditions (e.g., specific device state, timing).
 
