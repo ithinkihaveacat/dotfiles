@@ -1,13 +1,11 @@
 ---
 name: mail-gateway
 description: >-
-  Category 5 Prepared Mail Gateway CLI and MCP server. Syncs bounded Gmail
-  read-only history into a prepared SQLite store with a >=30-minute internalDate
-  age floor, hidden HTML/CSS/Unicode and magic-login URL stripping, isolated
-  zero-tool Gemini classification (orders, invoices, shipping, travel, threads,
-  auth_or_secret) stored in messages.structured_json, Gmail deep links
-  (gmail_url) and rfc822_message_id references, and rate-limited Read Level 3
-  Streamable HTTP and stdio MCP tools.
+  Read-only Prepared Mail Gateway CLI and MCP server for Gmail. Syncs recent
+  mail into a sanitized SQLite store with a 30-minute age floor, strips hidden
+  content and magic-login links, classifies messages (orders, invoices,
+  shipping, travel, threads, auth), and serves rate-limited MCP tools. Use when
+  syncing, querying, tracing, or operating mail-gateway or its MCP server.
 compatibility: Requires Python 3.11+ (via uv) and online access (GEMINI_API_KEY).
 ---
 
