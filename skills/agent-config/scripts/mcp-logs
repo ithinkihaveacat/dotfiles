@@ -28,6 +28,7 @@ from typing import Any, NoReturn
 PROG = "mcp logs"
 VERSION = "1"
 LOG_NAME = "mcp.jsonl"
+LOG_NAMES = ("requests.jsonl", "mcp.jsonl")
 LOG_ROTATED = 4  # FILE.1 (newest) to FILE.4, as the servers rotate them
 DEFAULT_TAIL = 10
 # Tool calls by one caller this many seconds apart or less form one chain.
@@ -35,6 +36,7 @@ DEFAULT_GAP = 120.0
 SUMMARY_TOP = 10  # commonest call sequences a summary lists
 CLIENT_MAX = 20  # longest client name a summary's columns show
 DEFAULT_PORT = 8792
+DEFAULT_TITLE = "Request logs"
 DATA_PATH = "/records"
 SERVE_POLL = 5.0  # seconds between the page's polls
 SERVE_RECENT = 200  # records the page lists
@@ -76,16 +78,25 @@ class Log:
         return [f for f in [*rotated, self.path] if f.is_file()]
 
 
+def find_log_in_dir(directory: Path) -> Path | None:
+    """The first request log file (requests.jsonl or mcp.jsonl) in DIRECTORY."""
+    for name in LOG_NAMES:
+        cand = directory / name
+        if cand.exists() or Path(f"{cand}.1").exists():
+            return cand
+    return None
+
+
 def logs_in(directory: Path) -> list[Log]:
-    """The logs under DIRECTORY: its own mcp.jsonl, else each subdirectory's
+    """The logs under DIRECTORY: its own request log, else each subdirectory's
     (a state directory, or a volume holding several servers' directories)."""
-    own = directory / LOG_NAME
-    if own.exists() or Path(f"{own}.1").exists():
+    own = find_log_in_dir(directory)
+    if own is not None:
         return [Log(directory.resolve().name, own)]
     found = []
     for sub in sorted(p for p in directory.iterdir() if p.is_dir()):
-        log = sub / LOG_NAME
-        if log.exists() or Path(f"{log}.1").exists():
+        log = find_log_in_dir(sub)
+        if log is not None:
             found.append(Log(sub.name, log))
     return found
 
@@ -101,7 +112,7 @@ def find_logs(paths: list[str], servers: list[str], waiting: bool = False) -> li
         if path.is_dir():
             found = logs_in(path)
             if paths and not found and not waiting:
-                die(f"no {LOG_NAME} in {path} or its subdirectories")
+                die(f"no {' or '.join(LOG_NAMES)} in {path} or its subdirectories")
             logs += found
         elif path.is_file() or Path(f"{path}.1").is_file():
             logs.append(Log(path.resolve().parent.name, path))
@@ -165,19 +176,24 @@ def read_records(
     return records
 
 
-def parse_since(text: str, now: float) -> float:
-    """The time SINCE names: an age such as 90s, 30m, 1h, 2d or 1w, or an ISO
-    8601 date or time (local time unless it gives a zone)."""
+def parse_since_value(text: str, now: float) -> float:
+    """The time TEXT names, raising ValueError if invalid."""
     m = SINCE_RE.match(text)
     if m:
         return now - float(m[1]) * SINCE_UNITS[m[2]]
-    try:
-        when = datetime.datetime.fromisoformat(text)
-    except ValueError:
-        die(f"--since: expected an age (30m, 1h, 2d) or a time, not '{text}'")
+    when = datetime.datetime.fromisoformat(text)
     if when.tzinfo is None:
         when = when.astimezone()
     return when.timestamp()
+
+
+def parse_since(text: str, now: float) -> float:
+    """The time SINCE names: an age such as 90s, 30m, 1h, 2d or 1w, or an ISO
+    8601 date or time (local time unless it gives a zone)."""
+    try:
+        return parse_since_value(text, now)
+    except ValueError:
+        die(f"--since: expected an age (30m, 1h, 2d) or a time, not '{text}'")
 
 
 def parse_tail(text: str) -> int | None:
@@ -198,19 +214,21 @@ def line_value(value: Any) -> str:
 
 
 def line(rec: dict[str, Any], width: int) -> str:
-    """REC as one line: time, server, method or job, tool, outcome and
+    """REC as one line: time, server, method/path or job, tool, outcome and
     duration, then its arguments and other fields as KEY=VALUE."""
+    action = rec.get("method") or rec.get("event")
+    skip = (*LINE_OWN, "server", "at")
+    if not action and rec.get("path"):
+        http = rec.get("http")
+        action = f"{http} {rec['path']}" if http else rec["path"]
+        skip = (*skip, "path", "http")
     rest = dict(rec.get("args") or {})
-    rest |= {
-        k: v
-        for k, v in rec.items()
-        if k not in (*LINE_OWN, "server", "at") and k not in rest
-    }
+    rest |= {k: v for k, v in rec.items() if k not in skip and k not in rest}
     ms = rec.get("ms")
     cols = [
         rec.get("ts", ""),
         f"{rec['server']:<{width}}",
-        line_value(rec.get("method") or rec.get("event") or "-"),
+        line_value(action or "-"),
         line_value(rec.get("tool") or "-"),
         line_value(rec.get("outcome", "-")),
         f"{ms}ms" if isinstance(ms, int) else "-",
@@ -249,12 +267,32 @@ def is_probe(rec: dict[str, Any]) -> bool:
     )
 
 
+def endpoint(rec: dict[str, Any]) -> str | None:
+    """The endpoint or tool a record targeted: its tool, else HTTP verb + path,
+    else background event."""
+    if rec.get("tool") is not None:
+        return str(rec["tool"])
+    if rec.get("path") is not None:
+        http = rec.get("http")
+        return f"{http} {rec['path']}" if http else str(rec["path"])
+    if rec.get("event") is not None:
+        return str(rec["event"])
+    return None
+
+
 def group(records: list[dict[str, Any]], *keys: str) -> list[dict[str, Any]]:
     """Requests, failures, latency and result size per value of KEYS, most
     requests first. A record without a value for the last key is left out."""
     rows: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     for rec in records:
-        name = tuple(client(rec) if k == "agent" else rec.get(k) for k in keys)
+        name = tuple(
+            client(rec)
+            if k == "agent"
+            else endpoint(rec)
+            if k == "endpoint"
+            else rec.get(k)
+            for k in keys
+        )
         if name[-1] is not None:
             rows.setdefault(tuple(str(n) for n in name), []).append(rec)
     out = []
@@ -268,6 +306,7 @@ def group(records: list[dict[str, Any]], *keys: str) -> list[dict[str, Any]]:
                 "failed": sum(
                     r.get("outcome") != "ok" and not is_probe(r) for r in recs
                 ),
+                "last": recs[-1]["ts"],
                 "p50_ms": percentile(ms, 50),
                 "p95_ms": percentile(ms, 95),
                 "p50_bytes": percentile(sizes, 50),
@@ -334,6 +373,7 @@ def summary(records: list[dict[str, Any]], gap: float) -> dict[str, Any]:
         "servers": group(records, "server"),
         "agents": group(records, "agent"),
         "tools": group(records, "server", "tool"),
+        "endpoints": group(records, "server", "endpoint"),
         "gap": gap,
         "chains": chains,
         "sequences": common,
@@ -589,15 +629,27 @@ class Store:
             self.records.extend(batch)
             self.seq += len(batch)
 
-    def view(self, servers: list[str], seen: str) -> dict[str, Any]:
+    def view(
+        self, servers: list[str], seen: str, since: str | None = None
+    ) -> dict[str, Any]:
         """The latest records of SERVERS (all if empty), and their summary;
         only the cursor if nothing changed since SEEN."""
+        now = time.time()
+        req_since = since if since and since != "all" else None
+        req_cutoff = parse_since_value(req_since, now) if req_since else 0.0
         self.refresh()
         with self.lock:
-            cutoff = self.cutoff()
+            cli_cutoff = parse_since_value(self.since, now) if self.since else 0.0
+            cutoff = max(cli_cutoff, req_cutoff)
+            since_label = (
+                req_since if req_cutoff >= cli_cutoff and req_since else self.since
+            )
             # A --since window moves on by itself: the cursor names the
             # minute it starts at, so records leave the page as they age.
-            token = f"{self.seq}:{','.join(sorted(servers))}:{int(cutoff // 60)}"
+            token = (
+                f"{self.seq}:{','.join(sorted(servers))}:"
+                f"{since_label or ''}:{int(cutoff // 60)}"
+            )
             if seen == token:
                 return {"seq": token, "unchanged": True}
             if self.cache and self.cache[0] == token:
@@ -613,7 +665,7 @@ class Store:
         payload = {
             "seq": token,
             "servers": names,
-            "since": self.since,
+            "since": since_label,
             "summary": summary(records, DEFAULT_GAP),
             "records": [
                 {k: v for k, v in r.items() if k != "at"}
@@ -630,13 +682,36 @@ class Store:
 # the page's CSP.
 PAGE_SCRIPT = """
 const params = new URLSearchParams(location.search);
-const state = { seq: "", servers: params.getAll("server"), probes: params.get("probes") === "1" };
+const WINDOWS = [["15m", "15m"], ["1h", "1h"], ["24h", "24h"], ["7d", "7d"], ["all", "All"]];
+const HANDSHAKES = new Set([
+  "initialize",
+  "notifications/initialized",
+  "tools/list",
+  "prompts/list",
+  "resources/list",
+  "resources/templates/list",
+  "server/discover",
+  "ping",
+]);
+const DETAIL_SKIP = new Set([
+  "server", "ts", "method", "event", "tool", "args", "outcome", "ms", "version",
+  "http", "path", "status", "bytes", "agent", "caller", "transport", "reason",
+]);
+const state = {
+  seq: "",
+  servers: params.getAll("server"),
+  since: params.get("since") || "24h",
+  failures: params.get("failures") === "1",
+  handshakes: params.get("handshakes") === "1",
+  probes: params.get("probes") === "1",
+};
 const $ = (id) => document.getElementById(id);
 
-function cell(tr, value, cls) {
+function cell(tr, value, cls, title) {
   const td = tr.insertCell();
   td.textContent = value == null ? "" : String(value);
   if (cls) td.className = cls;
+  if (title) td.title = title;
   return td;
 }
 
@@ -648,45 +723,203 @@ function stamp(value) {
     `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+function compactStamp(value) {
+  const d = new Date(value);
+  const now = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  const hms = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  if (d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate()) {
+    return hms;
+  }
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${hms}`;
+}
+
+function formatAgo(value) {
+  if (!value) return "";
+  const secs = Math.max(0, Math.floor((Date.now() - new Date(value).getTime()) / 1000));
+  if (secs < 60) return `${secs}s ago`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
+function formatMs(ms) {
+  if (ms == null) return "";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+function formatBytes(n) {
+  if (n == null) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function parseClient(ua) {
+  if (!ua) return "";
+  if (ua === "stdio" || ua === "background") return ua;
+  if (/iPhone/.test(ua)) return /CriOS/.test(ua) ? "iPhone Chrome" : "iPhone Safari";
+  if (/iPad/.test(ua)) return /CriOS/.test(ua) ? "iPad Chrome" : "iPad Safari";
+  if (/Android/.test(ua)) return /Firefox/.test(ua) ? "Android Firefox" : "Android Chrome";
+  if (/Macintosh/.test(ua)) {
+    if (/Edg\\//.test(ua)) return "macOS Edge";
+    if (/Chrome\\//.test(ua)) return "macOS Chrome";
+    if (/Firefox\\//.test(ua)) return "macOS Firefox";
+    if (/Safari\\//.test(ua)) return "macOS Safari";
+  }
+  if (/Windows/.test(ua)) {
+    if (/Edg\\//.test(ua)) return "Win Edge";
+    if (/Chrome\\//.test(ua)) return "Win Chrome";
+    if (/Firefox\\//.test(ua)) return "Win Firefox";
+  }
+  if (/Linux/.test(ua) && /Mozilla\\//.test(ua)) {
+    if (/Chrome\\//.test(ua)) return "Linux Chrome";
+    if (/Firefox\\//.test(ua)) return "Linux Firefox";
+  }
+  if (/^Go-http-client\\//.test(ua)) return "Go-http-client";
+  if (/^curl\\//.test(ua)) return "curl";
+  if (/^python-httpx\\//.test(ua)) return "httpx";
+  if (/^Python-urllib\\//.test(ua)) return "urllib";
+  return ua.length > 24 ? ua.slice(0, 23) + "\\u2026" : ua;
+}
+
 // True for a client's GET probe for a server-initiated stream: our servers
 // answer 405 because they offer none. It is negotiation, not a failure.
 function isProbe(rec) {
   return rec.http === "GET" && rec.status === 405 && rec.outcome === "refused";
 }
 
-function syncUrl() {
-  const q = new URLSearchParams(state.servers.map((s) => ["server", s]));
-  if (state.probes) q.set("probes", "1");
-  history.replaceState(null, "", "?" + q);
+// True for routine MCP handshake / discovery traffic (initialize, tools/list,
+// prompts/list, server/discover, empty POST 202 notification acks).
+function isHandshake(rec) {
+  if (rec.outcome !== "ok") return false;
+  if (rec.method && HANDSHAKES.has(rec.method)) return true;
+  if (rec.http === "POST" && rec.status === 202 && !rec.method && !rec.tool && !rec.path) return true;
+  return false;
 }
 
-function table(id, rows, keys) {
-  const body = $(id);
+function formatRequest(rec) {
+  if (rec.path) {
+    const base = rec.http ? `${rec.http} ${rec.path}` : rec.path;
+    return rec.tool ? `${base} \\u00b7 ${rec.tool}` : base;
+  }
+  if (rec.method) {
+    return rec.tool ? `${rec.method} \\u00b7 ${rec.tool}` : rec.method;
+  }
+  if (rec.event) {
+    return `bg \\u00b7 ${rec.event}`;
+  }
+  if (rec.http && rec.tool) return `${rec.http} \\u00b7 ${rec.tool}`;
+  if (rec.http) return rec.http;
+  return rec.tool || "";
+}
+
+function formatStatus(rec, probe) {
+  if (probe) return "405 probe";
+  if (rec.status != null) {
+    return rec.outcome === "ok" ? String(rec.status) : `${rec.status} ${rec.outcome}`;
+  }
+  return rec.outcome || "";
+}
+
+function syncUrl() {
+  const q = new URLSearchParams(state.servers.map((s) => ["server", s]));
+  if (state.since && state.since !== "24h") q.set("since", state.since);
+  if (state.failures) q.set("failures", "1");
+  if (state.handshakes) q.set("handshakes", "1");
+  if (state.probes) q.set("probes", "1");
+  const qs = q.toString();
+  history.replaceState(null, "", qs ? "?" + qs : location.pathname);
+}
+
+function toggleServer(name) {
+  if (state.servers.includes(name)) {
+    state.servers = state.servers.filter((s) => s !== name);
+  } else {
+    state.servers = [...state.servers, name];
+  }
+  syncUrl();
+  state.seq = "";
+  poll(false);
+}
+
+function renderWindows() {
+  const box = $("windows");
+  box.replaceChildren();
+  for (const [val, label] of WINDOWS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = label;
+    btn.className = state.since === val ? "active" : "";
+    btn.addEventListener("click", () => {
+      if (state.since === val) return;
+      state.since = val;
+      syncUrl();
+      renderWindows();
+      state.seq = "";
+      poll(false);
+    });
+    box.append(btn);
+  }
+}
+
+function statsRow(tr, r) {
+  cell(tr, r.requests, "n");
+  cell(tr, r.failed, r.failed ? "n err-num" : "n");
+  cell(tr, formatMs(r.p50_ms), "n", r.p50_ms != null ? `${r.p50_ms} ms` : "");
+  cell(tr, formatMs(r.p95_ms), "n", r.p95_ms != null ? `${r.p95_ms} ms` : "");
+  cell(tr, formatBytes(r.p50_bytes), "n", r.p50_bytes != null ? `${r.p50_bytes} B` : "");
+}
+
+function renderServersTable(rows) {
+  const body = $("by-server");
   body.replaceChildren();
   for (const r of rows) {
     const tr = body.insertRow();
-    for (const k of keys) cell(tr, r[k], typeof r[k] === "number" ? "n" : "");
-    for (const k of ["requests", "failed", "p50_ms", "p95_ms", "p50_bytes"]) cell(tr, r[k], "n");
+    tr.className = "clickable" + (state.servers.includes(r.server) ? " selected" : "");
+    tr.addEventListener("click", () => toggleServer(r.server));
+    cell(tr, r.server);
+    cell(tr, formatAgo(r.last), "dim", r.last ? stamp(r.last) : "");
+    statsRow(tr, r);
+  }
+}
+
+function renderClientsTable(rows) {
+  const body = $("by-client");
+  body.replaceChildren();
+  for (const r of rows) {
+    const tr = body.insertRow();
+    const label = parseClient(r.agent);
+    cell(tr, label, "", label !== r.agent ? r.agent : "");
+    statsRow(tr, r);
+  }
+}
+
+function renderEndpointsTable(rows) {
+  const body = $("by-endpoint");
+  body.replaceChildren();
+  for (const r of rows) {
+    const tr = body.insertRow();
+    cell(tr, r.server);
+    cell(tr, r.endpoint);
+    statsRow(tr, r);
   }
 }
 
 function filters(names) {
   const box = $("servers");
-  if (box.dataset.names === names.join(",")) return;
-  box.dataset.names = names.join(",");
   box.replaceChildren();
   for (const name of names) {
     const label = document.createElement("label");
     const input = document.createElement("input");
     input.type = "checkbox";
     input.checked = state.servers.includes(name);
-    input.addEventListener("change", () => {
-      state.servers = state.servers.filter((s) => s !== name);
-      if (input.checked) state.servers.push(name);
-      syncUrl();
-      state.seq = "";
-      poll(false);
-    });
+    input.addEventListener("change", () => toggleServer(name));
     label.append(input, " " + name);
     box.append(label);
   }
@@ -695,49 +928,98 @@ function filters(names) {
 function render(data) {
   filters(data.servers);
   const s = data.summary;
+  const recent = data.records.slice().reverse();
+  let handshakeCount = 0;
+  for (const rec of recent) {
+    if (isHandshake(rec)) handshakeCount++;
+  }
   $("probe-filter").hidden = s.probes === 0;
   $("probe-count").textContent = s.probes;
   $("show-probes").checked = state.probes;
-  const probeNote = s.probes && !state.probes
-    ? ` \\u00b7 ${s.probes} protocol probe${s.probes === 1 ? "" : "s"} hidden`
-    : "";
+  $("handshake-filter").hidden = handshakeCount === 0;
+  $("handshake-count").textContent = handshakeCount;
+  $("show-handshakes").checked = state.handshakes;
+  $("failures-only").checked = state.failures;
+
+  const hiddenNotes = [];
+  if (s.probes && !state.probes) {
+    hiddenNotes.push(`${s.probes} probe${s.probes === 1 ? "" : "s"} hidden`);
+  }
+  if (handshakeCount && !state.handshakes) {
+    hiddenNotes.push(`${handshakeCount} handshake${handshakeCount === 1 ? "" : "s"} hidden`);
+  }
+  const extraNote = hiddenNotes.length ? ` \\u00b7 ${hiddenNotes.join(", ")}` : "";
   $("totals").textContent = s.requests
-    ? `${s.requests} requests, ${stamp(s.first)} to ${stamp(s.last)}` + (data.since ? ` (since ${data.since})` : "") + probeNote
-    : "No requests";
+    ? `${s.requests} requests, ${stamp(s.first)} to ${stamp(s.last)}` +
+      (data.since ? ` (since ${data.since})` : "") + extraNote
+    : "No requests" + (data.since ? ` in the last ${data.since}` : "");
   $("outcomes").textContent = Object.entries(s.outcomes).map(([k, v]) => `${k} ${v}`).join(", ");
-  table("by-server", s.servers, ["server"]);
-  table("by-client", s.agents, ["agent"]);
-  table("by-tool", s.tools, ["server", "tool"]);
+
+  renderServersTable(s.servers);
+  renderClientsTable(s.agents);
+  renderEndpointsTable(s.endpoints || []);
+
+  const seqSection = $("sequences-section");
+  seqSection.hidden = s.chains === 0;
   $("chains").textContent = `${s.chains} chains (tool calls ${s.gap} s apart or less)`;
   const seqs = $("sequences");
   seqs.replaceChildren();
   for (const q of s.sequences) {
     const tr = seqs.insertRow();
-    cell(tr, q.count, "n"); cell(tr, q.server); cell(tr, q.agent); cell(tr, q.calls.join(" > "));
+    cell(tr, q.count, "n");
+    cell(tr, q.server);
+    const label = parseClient(q.agent);
+    cell(tr, label, "", label !== q.agent ? q.agent : "");
+    cell(tr, q.calls.join(" > "));
   }
+
   const rows = $("rows");
   rows.replaceChildren();
-  for (const rec of data.records.slice().reverse()) {
+  for (const rec of recent) {
     const probe = isProbe(rec);
+    const handshake = isHandshake(rec);
+    const failed = !probe && rec.outcome !== "ok";
     if (probe && !state.probes) continue;
+    if (handshake && !state.handshakes && !state.failures) continue;
+    if (state.failures && !failed) continue;
     const tr = rows.insertRow();
     if (probe) tr.className = "probe";
-    else if (rec.outcome !== "ok") tr.className = "fail";
+    else if (failed) tr.className = "fail";
+    else if (handshake) tr.className = "handshake";
+
+    cell(tr, compactStamp(rec.ts), "", stamp(rec.ts));
+    cell(tr, rec.server);
+    cell(tr, formatRequest(rec));
+    const statusTd = cell(tr, formatStatus(rec, probe));
+    if (probe) statusTd.title = "GET 405: no server-initiated stream (expected)";
+    const rawAgent = rec.agent || rec.transport || "";
+    const clientLabel = parseClient(rawAgent);
+    const clientTitle = [rawAgent, rec.caller ? `caller=${rec.caller}` : ""].filter(Boolean).join(" | ");
+    cell(tr, clientLabel, "dim", clientTitle);
+    cell(tr, formatMs(rec.ms), "n", rec.ms != null ? `${rec.ms} ms` : "");
+    cell(tr, formatBytes(rec.bytes), "n", rec.bytes != null ? `${rec.bytes} B` : "");
+
+    const parts = [];
+    if (rec.reason) parts.push(rec.reason);
     const rest = { ...rec.args };
-    for (const [k, v] of Object.entries(rec))
-      if (!(k in rest) && !["server", "ts", "method", "event", "tool", "args", "outcome", "ms", "version"].includes(k))
+    for (const [k, v] of Object.entries(rec)) {
+      if (!(k in rest) && !DETAIL_SKIP.has(k)) {
         rest[k] = typeof v === "object" ? JSON.stringify(v) : v;
-    cell(tr, stamp(rec.ts));
-    cell(tr, rec.server); cell(tr, rec.method || rec.event); cell(tr, rec.tool);
-    const outcome = cell(tr, probe ? "probe" : rec.outcome);
-    if (probe) outcome.title = "GET 405: no server-initiated stream (expected)";
-    cell(tr, rec.ms, "n");
-    cell(tr, Object.entries(rest).map(([k, v]) => `${k}=${v}`).join(" "));
+      }
+    }
+    if (rec.transport && rec.transport !== "http" && rec.transport !== "background") {
+      rest.transport = rec.transport;
+    }
+    for (const [k, v] of Object.entries(rest)) parts.push(`${k}=${v}`);
+    cell(tr, parts.join(" "), "details");
   }
   if (!rows.rows.length) {
-    const text = s.requests ? "No requests match the filters." : "No requests.";
-    const td = cell(rows.insertRow(), text);
-    td.colSpan = 7;
+    let text = s.requests ? "No requests match the filters." : "No requests.";
+    if (s.requests && !state.failures && handshakeCount && !state.handshakes) {
+      text = `No requests match the filters (${handshakeCount} MCP handshake${handshakeCount === 1 ? "" : "s"} hidden).`;
+    }
+    const td = cell(rows.insertRow(), text, "dim");
+    td.colSpan = 8;
   }
 }
 
@@ -745,6 +1027,7 @@ async function poll(again = true) {
   let delay = @POLL@;
   try {
     const q = new URLSearchParams([["seen", state.seq], ...state.servers.map((s) => ["server", s])]);
+    if (state.since && state.since !== "all") q.set("since", state.since);
     const reply = await fetch("@DATA@?" + q, { cache: "no-store" });
     if (!reply.ok) throw new Error(`HTTP ${reply.status}`);
     const data = await reply.json();
@@ -757,14 +1040,17 @@ async function poll(again = true) {
   if (again) setTimeout(poll, delay);
 }
 
-$("show-probes").addEventListener("change", (e) => {
-  state.probes = e.target.checked;
-  syncUrl();
-  state.seq = "";
-  poll(false);
-});
-$("show-probes").checked = state.probes;
+for (const [id, key] of [["failures-only", "failures"], ["show-handshakes", "handshakes"], ["show-probes", "probes"]]) {
+  $(id).addEventListener("change", (e) => {
+    state[key] = e.target.checked;
+    syncUrl();
+    state.seq = "";
+    poll(false);
+  });
+  $(id).checked = state[key];
+}
 
+renderWindows();
 poll();
 """
 PAGE_SCRIPT = PAGE_SCRIPT.replace("@DATA@", DATA_PATH).replace(
@@ -772,11 +1058,13 @@ PAGE_SCRIPT = PAGE_SCRIPT.replace("@DATA@", DATA_PATH).replace(
 )
 
 
-def page_html() -> tuple[str, str]:
+def page_html(title: str = DEFAULT_TITLE) -> tuple[str, str]:
     """The page, and its Content-Security-Policy."""
     import base64
     import hashlib
+    import html
 
+    safe_title = html.escape(title)
     digest = base64.b64encode(hashlib.sha256(PAGE_SCRIPT.encode()).digest()).decode()
     csp = (
         "default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
@@ -785,49 +1073,72 @@ def page_html() -> tuple[str, str]:
     )
     stats_head = (
         "<tr><td>{}</td><td class=n>Requests</td><td class=n>Failed</td>"
-        "<td class=n>p50 ms</td><td class=n>p95 ms</td><td class=n>p50 bytes</td></tr>"
+        "<td class=n>p50 ms</td><td class=n>p95 ms</td><td class=n>p50 size</td></tr>"
+    )
+    server_head = (
+        "<tr><td>Server</td><td>Last seen</td><td class=n>Requests</td>"
+        "<td class=n>Failed</td><td class=n>p50 ms</td><td class=n>p95 ms</td>"
+        "<td class=n>p50 size</td></tr>"
     )
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MCP requests</title><link rel="icon" href="data:,">
+<title>{safe_title}</title><link rel="icon" href="data:,">
 <style>
-:root {{ color-scheme: light dark; --line: #8884; --fail: #d334; --probe: #8882; }}
+:root {{ color-scheme: light dark; --line: #8884; --fail: #d334; --probe: #8882; --sel: #48f2; --err: #d33; }}
 body {{ margin: 0; padding: 16px; font: 14px/1.4 system-ui, sans-serif; }}
-h1 {{ font-size: 18px; margin: 0 0 8px; }} h2 {{ font-size: 15px; margin: 20px 0 6px; }}
-#status {{ font-weight: normal; opacity: .7; }}
-#servers label {{ margin-right: 12px; white-space: nowrap; }}
-#probe-filter {{ margin-top: 4px; font-size: 12px; }}
-.grid {{ display: flex; flex-wrap: wrap; gap: 0 24px; }} .grid > div {{ min-width: 0; }}
+h1 {{ font-size: 18px; margin: 0 0 8px; }} h2 {{ font-size: 15px; margin: 18px 0 6px; }}
+#status {{ font-weight: normal; opacity: .7; font-size: 13px; }}
+.bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 8px; }}
+#windows {{ display: inline-flex; gap: 2px; }}
+#windows button {{ font: 12px/1.3 system-ui, sans-serif; padding: 2px 8px; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; border-radius: 3px; }}
+#windows button.active {{ background: var(--sel); font-weight: 600; }}
+#servers label, .toggles label {{ margin-right: 10px; white-space: nowrap; font-size: 13px; }}
+.meta {{ margin: 4px 0 12px; font-size: 13px; opacity: .85; }}
+.grid {{ display: flex; flex-wrap: wrap; gap: 0 28px; }} .grid > div {{ min-width: 0; }}
 .wrap {{ overflow-x: auto; }}
 table {{ border-collapse: collapse; font: 12px/1.4 ui-monospace, monospace; }}
 #log {{ width: 100%; }}
-td {{ padding: 3px 8px 3px 0; border-bottom: 1px solid var(--line); vertical-align: top; }}
-td.n {{ text-align: right; }} thead td {{ font-weight: 600; }}
+td {{ padding: 3px 10px 3px 0; border-bottom: 1px solid var(--line); vertical-align: top; }}
+td.n {{ text-align: right; white-space: nowrap; }} thead td {{ font-weight: 600; }}
+td.dim {{ opacity: .7; white-space: nowrap; }}
+td.err-num {{ color: var(--err); font-weight: 600; }}
+td.details {{ word-break: break-word; }}
+tr.clickable {{ cursor: pointer; }}
+tr.clickable:hover td {{ background: var(--probe); }}
+tr.selected td {{ background: var(--sel); }}
 tr.fail td {{ background: var(--fail); }}
+tr.probe td, tr.handshake td {{ opacity: .6; }}
 tr.probe td {{ background: var(--probe); }}
-#rows td:first-child {{ white-space: nowrap; }}
+#rows td:nth-child(1), #rows td:nth-child(2), #rows td:nth-child(4) {{ white-space: nowrap; }}
+details {{ margin-top: 18px; }}
+summary {{ font-size: 15px; font-weight: 600; cursor: pointer; }}
 </style></head><body>
-<h1>MCP requests <span id="status">connecting</span></h1>
-<div id="servers"></div>
-<div id="probe-filter" hidden><label><input type="checkbox" id="show-probes">
-Show protocol probes (<span id="probe-count">0</span>)</label></div>
-<p><span id="totals"></span><br><span id="outcomes"></span></p>
+<h1>{safe_title} <span id="status">connecting</span></h1>
+<div class="bar">
+  <div id="windows"></div>
+  <div id="servers"></div>
+</div>
+<div class="bar toggles">
+  <label><input type="checkbox" id="failures-only"> Failures only</label>
+  <label id="handshake-filter" hidden><input type="checkbox" id="show-handshakes"> Show MCP handshakes (<span id="handshake-count">0</span>)</label>
+  <label id="probe-filter" hidden><input type="checkbox" id="show-probes"> Show protocol probes (<span id="probe-count">0</span>)</label>
+</div>
+<p class="meta"><span id="totals"></span><br><span id="outcomes"></span></p>
+<div class="wrap"><table><thead>{server_head}</thead><tbody id="by-server"></tbody></table></div>
+<h2>Latest requests</h2>
+<div class="wrap"><table id="log"><thead><tr><td>Time</td><td>Server</td><td>Request</td>
+<td>Status</td><td>Client</td><td class=n>ms</td><td class=n>Size</td><td>Details</td></tr></thead>
+<tbody id="rows"></tbody></table></div>
 <div class="grid">
-<div><h2>Servers</h2><div class="wrap"><table><thead>{stats_head.format("Server")}</thead>
-<tbody id="by-server"></tbody></table></div></div>
 <div><h2>Clients</h2><div class="wrap"><table><thead>{stats_head.format("Client")}</thead>
 <tbody id="by-client"></tbody></table></div></div>
+<div><h2>Endpoints &amp; tools</h2><div class="wrap"><table><thead>{stats_head.format("Server</td><td>Endpoint / tool")}</thead>
+<tbody id="by-endpoint"></tbody></table></div></div>
 </div>
-<h2>Tools</h2><div class="wrap"><table><thead>{stats_head.format("Server</td><td>Tool")}</thead>
-<tbody id="by-tool"></tbody></table></div>
-<h2>Call sequences</h2><p id="chains"></p>
+<details id="sequences-section" hidden><summary>Call sequences</summary><p id="chains"></p>
 <div class="wrap"><table><thead><tr><td class=n>Count</td><td>Server</td><td>Client</td>
-<td>Sequence</td></tr></thead><tbody id="sequences"></tbody></table></div>
-<h2>Latest requests</h2>
-<div class="wrap"><table id="log"><thead><tr><td>Time</td><td>Server</td><td>Method</td>
-<td>Tool</td><td>Outcome</td><td class=n>ms</td><td>Details</td></tr></thead>
-<tbody id="rows"></tbody></table></div>
+<td>Sequence</td></tr></thead><tbody id="sequences"></tbody></table></div></details>
 <script>{PAGE_SCRIPT}</script></body></html>
 """
     return page, csp
@@ -855,14 +1166,16 @@ class LogPage:
     behind the Access check, or, without Access, behind a Host check against
     DNS rebinding."""
 
-    def __init__(self, store: Store, verifier: Any, hosts: list[str]):
+    def __init__(
+        self, store: Store, verifier: Any, hosts: list[str], title: str = DEFAULT_TITLE
+    ):
         self.store, self.verifier = store, verifier
         names = [h.lower().rsplit(":", 1)[0] if "]" not in h else h for h in hosts]
         self.hosts = {"127.0.0.1", "localhost", "[::1]", *names}
         self.health = json.dumps(
             {"status": "ok", "version": VERSION, "commit": source_commit()}
         )
-        self.page, self.csp = page_html()
+        self.page, self.csp = page_html(title)
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         import asyncio
@@ -902,7 +1215,14 @@ class LogPage:
         query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
         servers = query.get("server", [])
         seen = query.get("seen", [""])[0]
-        payload = await asyncio.to_thread(self.store.view, servers, seen)
+        since = query.get("since", [""])[0] or None
+        try:
+            payload = await asyncio.to_thread(self.store.view, servers, seen, since)
+        except ValueError:
+            await http_reply(
+                send, 400, "invalid since parameter", extra=private, head=head
+            )
+            return
         await http_reply(
             send, 200, json.dumps(payload), "application/json", private, head=head
         )
@@ -963,8 +1283,9 @@ def serve(args: argparse.Namespace) -> int:
         file=sys.stderr,
         flush=True,
     )
+    title = args.title or os.environ.get(f"{ENV_PREFIX}TITLE") or DEFAULT_TITLE
     uvicorn.run(
-        LogPage(store, verifier, args.allow_host),
+        LogPage(store, verifier, args.allow_host, title=title),
         host=args.host,
         port=args.port,
         log_level="warning",
@@ -1157,6 +1478,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Without Access, also accept requests addressed to HOST",
     )
     web.add_argument(
+        "--title",
+        metavar="TEXT",
+        help=f"Page title (default: {ENV_PREFIX}TITLE or '{DEFAULT_TITLE}')",
+    )
+    web.add_argument(
         "--access-team",
         metavar="HOST",
         help=f"Cloudflare Access team domain (default: {ENV_PREFIX}ACCESS_TEAM)",
@@ -1170,7 +1496,14 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-SERVE_ONLY = ("--host", "--port", "--allow-host", "--access-team", "--access-aud")
+SERVE_ONLY = (
+    "--host",
+    "--port",
+    "--allow-host",
+    "--title",
+    "--access-team",
+    "--access-aud",
+)
 READ_ONLY = ("--tail", "-n", "--follow", "-f", "--json", "--summary", "--gap")
 
 
