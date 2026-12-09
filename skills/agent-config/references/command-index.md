@@ -260,6 +260,7 @@ Serve options:
   --host HOST         HTTP address (default: 127.0.0.1)
   --port PORT         HTTP port (default: 8792)
   --allow-host HOST   Without Access, also accept requests addressed to HOST
+  --title TEXT        Page title (default: MCP_LOGS_TITLE or 'Request logs')
   --access-team HOST  Cloudflare Access team domain (default:
                       MCP_LOGS_ACCESS_TEAM)
   --access-aud AUD    Cloudflare Access application audience tag (default:
