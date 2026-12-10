@@ -2,11 +2,13 @@
 name: adb
 description: >-
   Controls Android and Wear OS devices over ADB with helper scripts for
-  screenshots (adb-screenshot), screen recording, Wear OS tiles and widget
-  trays, WearableService inspection, package operations, UI dumps, and device
-  settings. Use when automating Android devices, debugging Wear OS watches,
-  taking screenshots or recordings, managing tiles or tray widgets, inspecting
-  dumpsys, or streaming logcat.
+  screenshots (adb-screenshot), raw and annotated screencasts
+  (adb-screenrecord), bug-report log and dumpsys capture, Wear OS tiles and
+  widget trays, WearableService inspection, package operations, UI dumps, and
+  device settings. Use when automating Android devices, debugging Wear OS
+  watches, taking screenshots, recording raw or annotated before/after
+  screencasts, capturing bug-report evidence (logcat, dumpsys, bugreport),
+  managing tiles or tray widgets, or inspecting device state.
 compatibility: >-
   Requires adb. Some scripts require magick (ImageMagick), scrcpy, ffmpeg, or
   jq. Designed for filesystem-based agents with bash access.
@@ -99,8 +101,10 @@ to `25` widgets; `--vertical --all` clears the tray):
 
 ### Display and Demo Mode
 
-- **`adb-demo on|off`** — Clean status bar, fixed clock, show touches, long
-  screen timeout.
+- **`adb-demo on|off`** — Clean status bar, fixed `16:20` clock, show touches,
+  long screen timeout. Use only for docs or permanent screenshots; default to
+  leaving the live clock and status bar untouched for debugging and bug evidence
+  (see [Bug Report Visuals](references/bug-report-visuals.md)).
 - **`adb-fontscale get|set default|large|NUMBER`** — Gets or sets system font
   scale.
 - **`adb-theme`** — Gets or sets system theme (requires Wear OS 6+ / API 36+).
@@ -122,7 +126,12 @@ Load only when needed:
 - [Command Index](references/command-index.md) — Auto-generated `--help` for
   bundled scripts plus
   [Raw ADB Commands](references/command-index.md#raw-adb-commands).
-- [Bug Report Capture](references/bug-report-capture.md) — Recording markers,
-  logcat, and screen captures for bug reports.
+- [Bug Report Logs and State](references/bug-report-logs.md) — Text and state
+  evidence for agents and engineers (`logcat` markers/timestamps, `dumpsys`
+  snapshots, provenance, `adb bugreport`, and video-to-log sync anchors).
+- [Bug Report Visuals and Annotated Screencasts](references/bug-report-visuals.md)
+  — Raw captures (`adb-screenshot`, `adb-screenrecord`) for agents, demo-mode
+  vs. live-clock guidance, and human-facing annotated before/after screencasts
+  (walkthrough craft, burned-in `ffmpeg` overlays, and frame QA).
 - [Troubleshooting](references/troubleshooting.md) — Connection issues, missing
   dependencies, and Wear OS quirks.
