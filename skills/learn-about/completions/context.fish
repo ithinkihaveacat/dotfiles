@@ -33,6 +33,9 @@ complete -c context -f -n __fish_context_needs_command -a template -d 'Output a 
 complete -c context -f -n __fish_context_needs_command -a help -d 'Display help message'
 complete -c context -f -s h -l help -d 'Display help message and exit'
 
+# Complete options for 'catalog' subcommand
+complete -c context -f -l json -n '__fish_context_using_command catalog' -d 'Output catalog entries with descriptions as JSON'
+
 # Complete entries for 'show' subcommand
 # We allow file completion (no -f) so users can complete local directories,
 # but we also suggest catalog entries.
