@@ -15,7 +15,6 @@
 - [caxton](#caxton) - Transform, refactor or audit selected repository paths
 - [emerson](#emerson) - Generate essay-length analysis from text
 - [pascal](#pascal) - Ask a question and get a short response
-- [context](#context) - Generate aggregated context for analysis
 - [satisfies](#satisfies) - Evaluate boolean conditions against text
 - [pacioli](#pacioli) - Extract a structured purchase record from a receipt
   email
@@ -855,81 +854,6 @@ curl -s -X POST \
       generationConfig: { temperature: 1.0, maxOutputTokens: 2048 }
     }')" | jq -r '.candidates[0].content.parts[0].text' | fmt -w 80
 ```
-
-______________________________________________________________________
-
-## context
-
-Generate aggregated context for a specific catalog entry (e.g., `gemini-api`,
-`mcp`), a GitHub URL, or a local directory. Run `scripts/context catalog` to see
-all available entries. Outputs structured Markdown format suitable for
-`emerson`.
-
-**Note:** The output is often extremely large. Agents should **not** consume
-this output directly. Instead, pipe it to `emerson` for analysis, or redirect it
-to a file to search locally.
-
-### Help
-
-<!-- generated: ../scripts/context --help -->
-
-```text
-usage: context [-h] {catalog,show,template} ...
-
-Generate aggregated context for a specific catalog entry, a GitHub URL, or a local directory. Fetches resources (repositories, files, URLs) and emits them as structured Markdown for AI agent consumption.
-
-Catalog Entries:
-  compose-architecture   Android Compose Architecture documentation
-  firebase               Firebase CLI and hosting documentation
-  gemini-api             Gemini API documentation and examples
-  gemini-sdk-js          Google Gemini JavaScript SDK codegen instructions
-  gemini-sdk-py          Google Gen AI Python SDK documentation
-  google-home            Google Home Automations Script Editor documentation and schema reference
-  homeassistant          Home Assistant integration, automation, API and CLI documentation
-  inkyframe              Pimoroni Inky Frame documentation
-  kamal                  Kamal deployment documentation
-  mcp                    MCP server documentation and specification
-  meshtastic             Meshtastic documentation
-  prompting              Prompt engineering guides for Claude, Gemini, and OpenAI
-  rpi                    Raspberry Pi documentation
-  skills                 Agent skills format specification and authoring guide
-
-positional arguments:
-  {catalog,show,template}
-                        Subcommands
-    catalog             List available catalog entries
-    show                Show context for a target
-    template            Output a template for creating a Python plugin
-
-options:
-  -h, --help            show this help message and exit
-```
-
-<!-- /generated -->
-
-### Examples
-
-```bash
-# List available catalog entries
-scripts/context catalog
-
-# Gather context for Gemini API
-scripts/context show gemini-api > gemini-context.md
-
-# Pipe context directly to analysis
-scripts/context show gemini-api | scripts/emerson "How do tools work?"
-
-# Combine with other tools
-scripts/context show mcp | grep "protocol"
-```
-
-### Exit Codes
-
-| Code | Description                                 |
-| ---- | ------------------------------------------- |
-| 0    | Success                                     |
-| 1    | General error (unknown catalog entry, etc.) |
-| 127  | Missing required dependency                 |
 
 ______________________________________________________________________
 
