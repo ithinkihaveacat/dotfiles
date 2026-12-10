@@ -15,14 +15,14 @@ compatibility: >-
 
 # Learn About (`learn-about`)
 
-The user is proactively priming this conversation with up-to-date reference
-material they expect to need for upcoming work. Because the user explicitly
-asked for this context, **do not be timid about consuming context budget**—the
-goal is to genuinely load the material so later turns have accurate, detailed
-knowledge.
-
-Use the bundled `context` CLI (`context` on `$PATH` or
-`<skill-dir>/scripts/context`).
+The user is proactively priming this conversation for upcoming work using the
+bundled `context` CLI (`context` on `$PATH` or `<skill-dir>/scripts/context`).
+`context show` returns a structured Markdown bundle of curated, up-to-date
+primary sources (selected official docs, specs, and repositories)—treat it as
+high-authority and more current than pretraining (though not infallible, so
+still note internal contradictions). Because the user explicitly asked for this
+context, **do not be timid about consuming context budget**—the goal is to
+genuinely load the material so later turns have accurate, detailed knowledge.
 
 ## 1. Parse the Request
 
