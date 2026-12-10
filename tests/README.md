@@ -88,7 +88,7 @@ errors.
 
 `UV_OFFLINE` covers Python dependency resolution; it says nothing about the
 network calls the scripts themselves make. Scripts in this repository that cache
-what they fetch (`jetpack`, `skill`, `ctx`) honour a second switch:
+what they fetch (`jetpack`, `skill`, `context`) honour a second switch:
 
 - **Solution**: Set `AGENT_OFFLINE=1` to make every such script answer from its
   cache instead of the network. To run a single command online when
