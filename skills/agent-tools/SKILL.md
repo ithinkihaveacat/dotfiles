@@ -54,8 +54,6 @@ whole file.
   `caxton "PROMPT" --edit docs/ --read docs/README.md`
 - **`emerson`** — Closed-world essay analysis from `stdin`.
   `emerson "PROMPT" < input.md`
-- **`context`** — Fetches curated, up-to-date doc bundles. `context list` /
-  `context show <id>`
 - **`gh-markdown`** — Fetches a GitHub PR, issue, or workflow run as Markdown.
   `gh-markdown https://github.com/owner/repo/pull/123`
 - **`pascal`** — Lightweight single-turn text Q&A and summarization filter.
@@ -111,8 +109,6 @@ whole file.
   unwrapped canonical URLs, which can be broader than other built-in search
   tools. Each call bills multiple Google Search queries against a shared monthly
   allowance, so avoid parallel fan-out loops.
-- **`context` output size:** `context show <id>` can return tens or hundreds of
-  KB. Redirect bulky output to a file or pipe it into `emerson`.
 - **`popper` secrets:** Never put passwords or secrets in a `popper` goal
   string; `popper` sends the goal to Gemini.
 
