@@ -19,7 +19,11 @@ separate:
 
 - **Code review** — Checks a change (branch, diff, commit, working tree, or PR)
   for concrete defects introduced by the change, taking the design as given.
-  Follow [Review Rubric](references/review-rubric.md).
+  Follow [Review Rubric](references/review-rubric.md) for standard P0–P3
+  reviews, or [Adversarial Review](references/adversarial-review.md) for
+  cold-start verification of agent-authored or high-risk patches (checking full
+  modified files, callers/callees, unstated decisions, and vacuous or missing
+  branch tests).
 - **Complexity audit** — Checks a working project or subsystem for
   disproportionate accidental complexity or runtime waste, tests clean fixes in
   isolated scratch copies, runs a correctness-only check, and reports the real
@@ -92,8 +96,11 @@ modify the target checkout or open a PR unless the user explicitly asks:
 
 Load only the guide for your task:
 
-- [Review Rubric](references/review-rubric.md) — Finding threshold, P0–P3
-  priorities, and verdict format for code reviews.
+- [Review Rubric](references/review-rubric.md) — Standard finding threshold,
+  P0–P3 priorities, and verdict format for code reviews.
+- [Adversarial Review](references/adversarial-review.md) — Cold-start review
+  rubric for agent-authored or high-risk patches (full-file reads, unstated
+  behavioral changes, caller-only workarounds, and vacuous-test checks).
 - [Complexity Audit](references/complexity-audit.md) — Four-pass complexity
   scan, isolated fix trials, correctness pass, and reporting.
 - [State-Machine and Formal Audit](references/formal-audit.md) — Implicit
