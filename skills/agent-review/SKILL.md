@@ -48,18 +48,19 @@ separate:
 ### Code Reviews (`review-with-agent`)
 
 Run the launcher from the target repository
-(`<skill-dir>/scripts/review-with-agent` or on `$PATH`):
+(`<skill-dir>/scripts/review-with-agent`, where `<skill-dir>` is the directory
+containing this `SKILL.md`):
 
 ```bash
-scripts/review-with-agent --agent codex --base main
-scripts/review-with-agent --agent claude --base main
-scripts/review-with-agent --agent agy --commit HEAD
-scripts/review-with-agent --agent agy --uncommitted
+<skill-dir>/scripts/review-with-agent --agent codex --base main
+<skill-dir>/scripts/review-with-agent --agent claude --base main
+<skill-dir>/scripts/review-with-agent --agent agy --commit HEAD
+<skill-dir>/scripts/review-with-agent --agent agy --uncommitted
 ```
 
-Run `scripts/review-with-agent --help` for full options (`--dry-run` previews
-the command; `--synthesized` forces the portable workflow). If `--help` is
-blocked, search [Command Index](references/command-index.md) with `grep`.
+Run `<skill-dir>/scripts/review-with-agent --help` for full options (`--dry-run`
+previews the command; `--synthesized` forces the portable workflow). If `--help`
+is blocked, search [Command Index](references/command-index.md) with `grep`.
 
 - **Do not use `claude ultrareview` or add `ultra`:** That invokes a
   cloud-hosted multi-agent service with different cost and execution.
