@@ -36,7 +36,10 @@ invocation—for example,
 - **Topic + optional focus:**
   1. Run `context catalog --json` to match the user's topic phrase against
      catalog names and descriptions (GitHub URLs and local directory paths can
-     be passed directly to `context show`).
+     be passed directly to `context show`). If no catalog entry matches and the
+     user did not supply a GitHub URL or local directory, report that no match
+     was found, list the closest catalog entries (or ask for a URL/path), and
+     **stop**—do not silently fall back to web search or pretraining memory.
   1. Pass `--force` to `context show` only if the user asks for a fresh fetch.
   1. Preserve any narrowing clause (such as `"especially the system prompt"`) as
      the primary focus. **Trust the user's prompt over prior conversation:**
@@ -53,6 +56,11 @@ tmp=$(mktemp "${TMPDIR:-/tmp}/context-XXXXXX.md")
 context show <target> > "$tmp"
 wc -lc "$tmp"
 ```
+
+If `context show` exits non-zero (for example, an offline cold cache under
+`AGENT_OFFLINE=1`, a network failure, or an invalid target), remove the empty
+temp file, report the exact error to the user, and **stop**—never answer from
+pretraining memory as though the bundle had loaded.
 
 ## 3. Load into Active Context
 
@@ -102,13 +110,15 @@ is rich enough to act on in later turns:
 
 ## 4. Close with a Brief Load Receipt
 
-Clean up `"$tmp"` (unless the user asked to keep it), then end with a **short**
-receipt (keep it tight to minimize extra token overhead) stating:
+Keep `"$tmp"` on disk (do not delete it) so follow-up drill-downs or
+post-compaction recovery can re-read exact sections verbatim without
+re-fetching. End with a **short** receipt (keep it tight to minimize extra token
+overhead) stating:
 
 - **Context added:** whether the full bundle was loaded directly or distilled,
   plus raw size vs. size added to context (bytes or estimated tokens, e.g.
   `~85 KB / ~21k tokens loaded directly` or
-  `~1.7 MB raw → ~12 KB / ~3k tokens added`).
+  `~1.7 MB raw → ~12 KB / ~3k tokens added`) and the saved `"$tmp"` path.
 - **Key deltas learned:** 2–4 terse bullets highlighting what is now grounded in
   context that would not otherwise be obvious (such as new defaults, breaking
   changes, or doc discrepancies).
