@@ -100,7 +100,7 @@ archive:
 <!-- markdownlint-disable MD013 -->
 
 ```bash
-unzip -p "bugreport.zip" $(unzip -l "bugreport.zip" | grep -E "bugreport-|dumpstate-" | grep ".txt" | awk '{print $NF}' | head -n 1) | perl -ne 'print if /START_REPRO/ .. /END_REPRO/'
+unzip -p "bugreport.zip" "$(unzip -l "bugreport.zip" | grep -E "bugreport-|dumpstate-" | grep ".txt" | awk '{print $NF}' | head -n 1)" | perl -ne 'print if /START_REPRO/ .. /END_REPRO/'
 ```
 
 <!-- markdownlint-enable MD013 -->

@@ -109,13 +109,12 @@ dismissed:
 
 ### Clean System UI (Demo Mode)
 
-Use Demo Mode (`adb-demo on`) only for **docs or permanent screenshots** where a
-clean, static status bar and fixed clock matter. For debugging and bug-evidence
-captures, default to leaving the live clock and notifications untouched so
-timestamps match `logcat` and real status-bar symptoms stay visible (see the
-`adb` skill's `bug-report-visuals.md`). When capturing docs screenshots, enable
-Android System UI Demo Mode (or run `adb-demo on` / `adb-demo off` if available)
-to toggle a clean, static status bar and visible touch indicators:
+Use Android System UI Demo Mode (for example via `adb-demo on` / `adb-demo off`
+if available) only for **docs or permanent screenshots** where a clean, static
+status bar and fixed clock matter. For debugging and bug-evidence captures,
+default to leaving the live clock and notifications untouched so timestamps
+match `logcat` and real status-bar symptoms stay visible. When capturing docs
+screenshots, toggle a clean, static status bar and visible touch indicators:
 
 ```bash
 # Enter demo mode with a fixed clock, full battery, hidden notifications, and show-touches
