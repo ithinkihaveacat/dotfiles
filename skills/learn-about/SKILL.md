@@ -2,10 +2,11 @@
 name: learn-about
 description: >-
   Explicit-invocation only: fetches a curated documentation bundle, GitHub
-  repository, or local directory via the bundled `context` CLI and injects a
-  focused technical briefing into the current conversation. Invoke only when
-  explicitly requested by the user (`/learn-about`, `$learn-about`, or
-  `@learn-about`); never activate automatically.
+  repository, or local directory via the bundled `context` CLI and loads it
+  into the current conversation (directly when it fits, or via a thorough
+  subagent briefing when large). Invoke only when explicitly requested by the
+  user (`/learn-about`, `$learn-about`, or `@learn-about`); never activate
+  automatically.
 disable-model-invocation: true
 compatibility: >-
   Requires Python 3.11+ (via uv) and network access for uncached remote
@@ -15,9 +16,13 @@ compatibility: >-
 # Learn About (`learn-about`)
 
 The user is proactively priming this conversation with up-to-date reference
-material they expect to need for upcoming work. Use the bundled `context` CLI
-(`context` on `$PATH` or `<skill-dir>/scripts/context`) to fetch the source
-material and distill a focused briefing into active context.
+material they expect to need for upcoming work. Because the user explicitly
+asked for this context, **do not be timid about consuming context budget**—the
+goal is to genuinely load the material so later turns have accurate, detailed
+knowledge.
+
+Use the bundled `context` CLI (`context` on `$PATH` or
+`<skill-dir>/scripts/context`).
 
 ## 1. Parse the Request
 
@@ -35,14 +40,13 @@ invocation—for example,
   1. Pass `--force` to `context show` only if the user asks for a fresh fetch.
   1. Preserve any narrowing clause (such as `"especially the system prompt"`) as
      the primary focus. **Trust the user's prompt over prior conversation:**
-     assume the user knows what is coming next, and weight the briefing heavily
+     assume the user knows what is coming next, and weight what you load heavily
      toward what they explicitly asked for—even if it looks like a digression
      from earlier turns.
 
 ## 2. Fetch to a Temporary File
 
-Redirect `context show` to a temporary file first so large bundles (hundreds of
-KB to several MB) never truncate or flood this conversation:
+Redirect `context show` to a temporary file first and check its size:
 
 ```bash
 tmp=$(mktemp "${TMPDIR:-/tmp}/context-XXXXXX.md")
@@ -50,22 +54,29 @@ context show <target> > "$tmp"
 wc -lc "$tmp"
 ```
 
-## 3. Summarize into Active Context
+## 3. Load into Active Context
 
-- **Small bundle** (≤ 500 lines and ≤ 30 KB): read `"$tmp"` directly and write
-  the briefing yourself.
-- **Large bundle** (> 500 lines or > 30 KB): do **not** dump the raw file into
-  this conversation—it must be summarized first. Prefer delegating `"$tmp"` to a
-  **read-only subagent** with the user's prompt and the **Briefing Rubric**
-  below: tell it to read the Table of Contents at the top of `"$tmp"` (which
-  lists exact line ranges per entry), inspect the relevant entries, and return
-  only the finished briefing. If a subagent is unavailable or fails, summarize
-  `"$tmp"` using the best mechanism available in your environment.
+Choose how to bring `"$tmp"` into this conversation based on its size (1 token ≈
+4 bytes of Markdown):
 
-## Briefing Rubric
+- **Fits comfortably in context (≤ ~120 KB / ~30k tokens):** **Read the entire
+  file directly into context—do not rewrite it as a summary**, because the full
+  text is already in your context once read. Many file-reading tools truncate
+  each call (for example at ~800 lines or 45 KB); **paginate until EOF** so no
+  part of the bundle is silently skipped. Then go straight to Step 4.
+- **Too large to load raw (> ~120 KB / ~30k tokens):** Do **not** dump the raw
+  file into this conversation—distill it first to avoid context bloat. Prefer
+  delegating `"$tmp"` to a **read-only subagent** with the user's prompt and the
+  **Briefing Rubric** below: tell it to read the Table of Contents at the top of
+  `"$tmp"` (which lists exact line ranges per entry), read all relevant entries
+  completely (paginating past per-read ceilings), and return only the finished
+  briefing. If a subagent is unavailable or fails, distill `"$tmp"` using the
+  best mechanism available in your environment.
 
-Follow these rules (and pass them verbatim when delegating to a subagent) so the
-injected briefing is immediately usable in later turns:
+## Briefing Rubric (for Large Bundles)
+
+Pass these rules verbatim when delegating to a subagent so the injected briefing
+is rich enough to act on in later turns:
 
 1. **Stay strictly grounded:** Treat `"$tmp"` as the sole source of truth. Do
    not rely on stale pretraining memory for versions, flags, or deprecations;
@@ -75,6 +86,10 @@ injected briefing is immediately usable in later turns:
    API/CLI surface, recommended defaults, deprecations), then go deep on the
    user's stated focus (exact syntax, parameters, config keys, file paths, and
    minimal working examples).
+1. **Do not over-compress:** Size the briefing to the topic and focus—expect to
+   use a substantial budget (up to ~15k–30k tokens when the topic is broad or
+   complex, shorter if the focus is narrow). Preserve exact schemas, flags,
+   tables, and code snippets rather than paraphrasing them away.
 1. **Highlight the novel, fragile, and contradictory:** Call out non-obvious
    gotchas, silent failure modes, default behaviors, and any discrepancies
    between entries in the bundle.
@@ -87,11 +102,13 @@ injected briefing is immediately usable in later turns:
 
 ## 4. Close with a Brief Load Receipt
 
-Clean up `"$tmp"` (unless the user asked to keep it), then append a **short**
-closing receipt (keep it tight to minimize token overhead) stating:
+Clean up `"$tmp"` (unless the user asked to keep it), then end with a **short**
+receipt (keep it tight to minimize extra token overhead) stating:
 
-- **Context added:** raw bundle size vs. briefing size (bytes or estimated
-  tokens, e.g. `~1.7 MB raw → ~9 KB / ~2.3k tokens added`).
+- **Context added:** whether the full bundle was loaded directly or distilled,
+  plus raw size vs. size added to context (bytes or estimated tokens, e.g.
+  `~85 KB / ~21k tokens loaded directly` or
+  `~1.7 MB raw → ~12 KB / ~3k tokens added`).
 - **Key deltas learned:** 2–4 terse bullets highlighting what is now grounded in
   context that would not otherwise be obvious (such as new defaults, breaking
   changes, or doc discrepancies).
