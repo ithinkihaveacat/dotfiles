@@ -10,7 +10,7 @@ complete -c caxton -l no-inline -d "Inline nothing; the model reads files on dem
 complete -c caxton -s n -l dry-run -d "Print the resolved policy and payload, then exit"
 complete -c caxton -l force -d "Bypass safety checks (context threshold, dirty worktree, unrestorable writes)"
 complete -c caxton -l model -x -d "Gemini model to use"
-complete -c caxton -l thinking -x -a "high low none" -d "Thinking level (default: high)"
+complete -c caxton -l thinking -x -a "high medium low none" -d "Thinking level (default: medium)"
 complete -c caxton -l search -d "Enable Google Search grounding for external context (default)"
 complete -c caxton -l no-search -d "Disable Google Search grounding"
 complete -c caxton -l code -d "Enable Python code execution in cloud sandbox"
