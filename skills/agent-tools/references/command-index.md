@@ -62,7 +62,7 @@ Arguments:
 
 Options:
   --help         Display this help message and exit
-  --model MODEL  Gemini model to use (default: gemini-flash-latest)
+  --model MODEL  Gemini model to use (default: gemini-4-hydrogen)
 
 Environment:
   GEMINI_API_KEY               Required. Your Gemini API key.
@@ -83,7 +83,7 @@ Examples:
 
 ### Raw API Command
 
-Model: `gemini-flash-latest`
+Model: `gemini-4-hydrogen`
 
 ```bash
 B64_FILE=$(mktemp)
@@ -99,11 +99,12 @@ jq -n \
         {inlineData: {mimeType: "image/webp", data: $img}},
         {text: "Generate concise alt text (up to 300 chars) describing the content of this screenshot."}
       ]
-    }]
+    }],
+    cacheControl: {mode: "OFF"}
   }' >"$REQ_FILE"
 
 curl -sS -X POST \
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent" \
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent" \
   -H "x-goog-api-key: $GEMINI_API_KEY" \
   -H "Content-Type: application/json" \
   -d @- <"$REQ_FILE" | jq -r '.candidates[0].content.parts[0].text'
@@ -133,7 +134,7 @@ Arguments:
 Options:
   --help         Display this help message and exit
   --version      Display version number and exit
-  --model MODEL  Gemini model to use (default: gemini-flash-latest)
+  --model MODEL  Gemini model to use (default: gemini-4-hydrogen)
 
 Environment:
   GEMINI_API_KEY  Required. Your Gemini API key.
@@ -153,7 +154,7 @@ Exit Codes:
 
 ### Raw API Command
 
-Model: `gemini-flash-latest`
+Model: `gemini-4-hydrogen`
 
 ```bash
 IMG1_FILE=$(mktemp)
@@ -173,11 +174,12 @@ jq -n \
         {inlineData: {mimeType: "image/webp", data: $img1}},
         {inlineData: {mimeType: "image/webp", data: $img2}}
       ]
-    }]
+    }],
+    cacheControl: {mode: "OFF"}
   }' >"$REQ_FILE"
 
 curl -sS -X POST \
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent" \
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent" \
   -H "x-goog-api-key: $GEMINI_API_KEY" \
   -H "Content-Type: application/json" \
   -d @- <"$REQ_FILE" | jq -r '.candidates[0].content.parts[0].text'
@@ -205,7 +207,7 @@ Arguments:
 
 Options:
   --ratio W:H    Aspect ratio for crop (default: 5:3)
-  --model MODEL  Gemini model to use (default: gemini-flash-latest)
+  --model MODEL  Gemini model to use (default: gemini-4-hydrogen)
   --help         Display this help message and exit
 
 Processing:
@@ -418,8 +420,8 @@ Options:
   --maps                Use Google Maps grounding instead of Google Search. (Cannot be combined with --code).
   --code                Enable Code Execution for Python.
   --dry-run             Output a summary of the payload (resolved files, sizes, and prompt) without calling the Gemini API.
-  --model MODEL         Gemini model to use (default: gemini-4-carbon).
-  --thinking LEVEL      Thinking level: 'high', 'medium', 'low' (default: 'high').
+  --model MODEL         Gemini model to use (default: gemini-4-neon).
+  --thinking LEVEL      Thinking level: 'high', 'medium', 'low' (default: 'medium').
   --request-timeout SECONDS
                         Abandon and retry an API request with no response after
                         SECONDS; 0 waits indefinitely. (default: 180, plus 1 per
@@ -446,10 +448,9 @@ Environment:
                         (default: ${XDG_STATE_HOME:-~/.local/state}/oracle).
 
 Thinking Level:
-  On large contexts (~100k+ tokens), 'high' can take 8-15 minutes while
-  'medium' typically finishes in 3-4 minutes with comparable depth. Use
-  --thinking medium (or ORACLE_THINKING=medium) when faster turnaround is
-  preferred.
+  Defaults to 'medium', which balances depth and turnaround (~3-4 minutes on
+  ~100k+ token contexts). Use --thinking high (or ORACLE_THINKING=high) for
+  harder problems when 8-15 minute runs are acceptable.
 
 Output Limit:
   Thinking and answer share --max-output-tokens. Past 65536 tokens the API
@@ -473,7 +474,7 @@ Examples:
 
 ### Raw API Command
 
-Model: `gemini-4-carbon` with `thinking_level="high"` and Google Search tools
+Model: `gemini-4-neon` with `thinking_level="medium"` and Google Search tools
 enabled by default (`--no-search` disables grounding). *(Complex Python script
 recursively walking directories and processing media files.)*
 
@@ -597,8 +598,8 @@ Options:
   --no-inline         Inline nothing; the model reads files on demand.
   -n, --dry-run       Print the resolved policy and payload, then exit.
   --force             Bypass safety checks (dirty worktree, 1MB limit, etc.).
-  --model MODEL       Gemini model to use (default: gemini-4-carbon).
-  --thinking LEVEL    Thinking level: 'high', 'low', 'none' (default: 'high').
+  --model MODEL       Gemini model to use (default: gemini-4-neon).
+  --thinking LEVEL    Thinking level: 'high', 'medium', 'low', 'none' (default: 'medium').
   --search, --no-search
                       Google Search grounding for external context (default: on).
   --code, --no-code   Python code execution in cloud sandbox (default: off).
@@ -673,7 +674,7 @@ Notes:
 
 ### Raw API Command
 
-Model: `gemini-4-carbon` with `thinking_level="high"`, Google Search enabled by
+Model: `gemini-4-neon` with `thinking_level="medium"`, Google Search enabled by
 default (`--code` is off unless requested), and a `search_and_replace` /
 `write_file` / `delete_file` / `read_file` / `list_files` / `grep_search` /
 `complete_task` tool loop under `function_calling_config(mode="ANY")`. *(Complex
@@ -718,7 +719,7 @@ ______________________________________________________________________
 ## emerson
 
 Generate essay-length (~3000 words) analysis from text input using the Gemini
-Pro model (`gemini-4-carbon` by default). Operates as a strict, sandboxed,
+Pro model (`gemini-4-neon` by default). Operates as a strict, sandboxed,
 closed-book text-generation tool with no access to external search, instructed
 to prevent hallucination by strictly adhering to the provided text.
 
@@ -743,7 +744,7 @@ Input:
 
 Options:
   --help         Display this help message and exit
-  --model MODEL  Gemini model to use (default: gemini-4-carbon)
+  --model MODEL  Gemini model to use (default: gemini-4-neon)
 
 Environment:
   GEMINI_API_KEY   Required. Your Gemini API key.
@@ -763,14 +764,14 @@ Examples:
 
 ### Raw API Command
 
-Model: `gemini-4-carbon`
+Model: `gemini-4-neon`
 
 ```bash
 PROMPT="Summarize the key points"
 
 # --rawfile avoids ARG_MAX limits on large inputs
 curl -s -X POST \
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent" \
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent" \
   -H "x-goog-api-key: $GEMINI_API_KEY" \
   -H "Content-Type: application/json" \
   -d "$(jq -n \
@@ -784,7 +785,8 @@ curl -s -X POST \
           {text: ("\n\nTask/Question:\n" + $prompt)}
         ]
       }],
-      generationConfig: {temperature: 1.0}
+      generationConfig: {temperature: 1.0, thinkingConfig: {thinkingLevel: "medium"}},
+      cacheControl: {mode: "OFF"}
     }')" | jq -r '[.candidates[0].content.parts[]?.text // empty] | join("")'
 ```
 
@@ -792,7 +794,7 @@ ______________________________________________________________________
 
 ## pascal
 
-Asks a question to the Gemini Flash model (`gemini-flash-latest` by default) and
+Asks a question to the Gemini Flash model (`gemini-4-hydrogen` by default) and
 prints a short, paragraph-style response (wrapped to 80 columns).
 
 ### Help
@@ -812,7 +814,7 @@ Arguments:
 
 Options:
   --help         Display this help message and exit
-  --model MODEL  Gemini model to use (default: gemini-flash-latest)
+  --model MODEL  Gemini model to use (default: gemini-4-hydrogen)
 
 Environment:
   GEMINI_API_KEY  Required. Your Gemini API key.
@@ -833,7 +835,7 @@ Examples:
 
 ### Raw API Command
 
-Model: `gemini-flash-latest`
+Model: `gemini-4-hydrogen`
 
 ```bash
 PROMPT="What is the capital of Peru?"
@@ -842,7 +844,7 @@ SYSTEM_INSTRUCTION="You are a helpful assistant. Provide a short, direct answer 
 lists, or markdown formatting (like bold or headers). Just plain text."
 
 curl -s -X POST \
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent" \
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent" \
   -H "x-goog-api-key: $GEMINI_API_KEY" \
   -H "Content-Type: application/json" \
   -d "$(jq -n \
@@ -851,7 +853,8 @@ curl -s -X POST \
     '{
       system_instruction: { parts: [{ text: $system_instruction }] },
       contents: [{ role: "user", parts: [{ text: $user_prompt }] }],
-      generationConfig: { temperature: 1.0, maxOutputTokens: 2048 }
+      generationConfig: { temperature: 1.0, maxOutputTokens: 2048 },
+      cacheControl: { mode: "OFF" }
     }')" | jq -r '.candidates[0].content.parts[0].text' | fmt -w 80
 ```
 
@@ -1076,7 +1079,7 @@ options:
                         the agent (default: current directory)
   --dump-layout         Dump the UI layout as JSON and exit
   --model MODEL         Gemini model to use (default: $GEMINI_MODEL if set,
-                        else gemini-3.8-flash)
+                        else gemini-4-hydrogen)
   -h, --help            show this help message and exit
 
 Environment:
