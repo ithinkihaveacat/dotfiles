@@ -3875,13 +3875,20 @@ def run_gemini_editor(
         except Error as e:
             return {"error": str(e)}
 
+    gen_config: dict[str, Any] = {
+        "temperature": 0.2,
+        "responseMimeType": "application/json",
+        "responseSchema": BRIEF_RESPONSE_SCHEMA,
+    }
+    parsed: dict[str, Any] | None = None
+
     for step in range(MAX_EDITOR_STEPS):
         active_decls = local_only_tools if scout_wave_completed else all_tools
         payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": sys_prompt}]},
             "contents": contents,
             "tools": [{"functionDeclarations": active_decls}],
-            "generationConfig": {"temperature": 0.3},
+            "generationConfig": gen_config,
         }
         resp = _gemini_post(model, payload)
         turn_rec = _accumulate_usage(usage, resp, phase="investigate")
@@ -3892,8 +3899,25 @@ def run_gemini_editor(
         parts = model_content.get("parts") or []
         fcalls = [p["functionCall"] for p in parts if "functionCall" in p]
         if not fcalls:
-            # Investigation finished; append thoughts/draft and request strict JSON.
+            # Investigation finished. Because responseSchema is enabled from Turn 1,
+            # the model's final non-tool response is normally already valid Daybrief
+            # JSON — reusing the cached prefix and avoiding an extra synthesis turn.
             contents.append(model_content)
+            direct_text = "".join(
+                p.get("text", "") for p in parts if "text" in p and not p.get("thought")
+            ).strip()
+            if direct_text:
+                try:
+                    maybe_parsed = json.loads(direct_text)
+                except json.JSONDecodeError:
+                    maybe_parsed = None
+                if (
+                    isinstance(maybe_parsed, dict)
+                    and str(maybe_parsed.get("deliver_verbatim_to_user") or "").strip()
+                ):
+                    parsed = maybe_parsed
+                    if turn_rec is not None:
+                        turn_rec["phase"] = "synthesize"
             break
 
         # Preserve exact model_content (including thoughtSignature) for Gemini 3/4.
@@ -3931,50 +3955,54 @@ def run_gemini_editor(
             scout_wave_completed = True
         contents.append({"role": "user", "parts": fn_responses})
 
-    # Final structured Producer's Packet pass (no tools, strict responseSchema).
-    # Keep implicit caching enabled here so the final turn reuses the cached
-    # multi-turn investigation prefix instead of paying uncached input rates.
-    contents.append(
-        {
-            "role": "user",
-            "parts": [
-                {
-                    "text": (
-                        "Now emit the final Daybrief JSON matching the required "
-                        "schema, ensuring `deliver_verbatim_to_user` is concise "
-                        "and free of surveillance narration, while "
-                        "`backstage_context_for_followups_only` paraphrases "
-                        "third-party details and populates "
-                        "`why_generated_and_provenance`."
-                    )
-                }
-            ],
+    if parsed is None:
+        # Fallback structured Producer's Packet pass (when the loop hit
+        # MAX_EDITOR_STEPS or emitted non-JSON draft text). Keep the same tools
+        # and generationConfig prefix so Gemini 4 implicit cache hits on
+        # Steps 1-3, disable further tool calls via toolConfig mode=NONE, and
+        # set cacheControl.mode=OFF to opt out of paid cache writes while still
+        # reading the existing cached prefix.
+        active_decls = local_only_tools if scout_wave_completed else all_tools
+        contents.append(
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            "Now emit the final Daybrief JSON matching the required "
+                            "schema, ensuring `deliver_verbatim_to_user` is concise "
+                            "and free of surveillance narration, while "
+                            "`backstage_context_for_followups_only` paraphrases "
+                            "third-party details and populates "
+                            "`why_generated_and_provenance`."
+                        )
+                    }
+                ],
+            }
+        )
+        final_payload: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": sys_prompt}]},
+            "contents": contents,
+            "tools": [{"functionDeclarations": active_decls}],
+            "toolConfig": {"functionCallingConfig": {"mode": "NONE"}},
+            "generationConfig": gen_config,
+            "cacheControl": {"mode": "OFF"},
         }
-    )
-    final_payload: dict[str, Any] = {
-        "systemInstruction": {"parts": [{"text": sys_prompt}]},
-        "contents": contents,
-        "generationConfig": {
-            "temperature": 0.2,
-            "responseMimeType": "application/json",
-            "responseSchema": BRIEF_RESPONSE_SCHEMA,
-        },
-    }
-    final_resp = _gemini_post(model, final_payload)
-    _accumulate_usage(usage, final_resp, phase="synthesize")
-    cands = final_resp.get("candidates") or []
-    if not cands:
-        raise Error("Gemini returned no candidates on structured synthesis")
-    text_parts = [
-        p.get("text", "")
-        for p in (cands[0].get("content") or {}).get("parts") or []
-        if "text" in p and not p.get("thought")
-    ]
-    raw_json = "".join(text_parts).strip()
-    try:
-        parsed = json.loads(raw_json)
-    except json.JSONDecodeError as e:
-        raise Error(f"model emitted invalid JSON brief: {e}") from None
+        final_resp = _gemini_post(model, final_payload)
+        _accumulate_usage(usage, final_resp, phase="synthesize")
+        cands = final_resp.get("candidates") or []
+        if not cands:
+            raise Error("Gemini returned no candidates on structured synthesis")
+        text_parts = [
+            p.get("text", "")
+            for p in (cands[0].get("content") or {}).get("parts") or []
+            if "text" in p and not p.get("thought")
+        ]
+        raw_json = "".join(text_parts).strip()
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError as e:
+            raise Error(f"model emitted invalid JSON brief: {e}") from None
     bg = parsed.setdefault("backstage_context_for_followups_only", {})
     raw_deliver = str(parsed.get("deliver_verbatim_to_user") or "")
     sanitized_deliver, url_notes = sanitize_brief_markdown(raw_deliver, observed_urls)
