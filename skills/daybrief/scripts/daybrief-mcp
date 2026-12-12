@@ -35,6 +35,7 @@ import signal
 import sys
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -432,9 +433,13 @@ async def reply(
 
 
 def is_ui_path(path: str) -> bool:
-    return path in ("/", "/app.css", "/app.js", "/api/state") or path.startswith(
-        "/api/briefs/"
-    )
+    return path in (
+        "/",
+        "/app.css",
+        "/app.js",
+        "/api/state",
+        "/api/rebuild",
+    ) or path.startswith("/api/briefs/")
 
 
 def parse_ui_emails(raw: str | None) -> frozenset[str]:
@@ -445,6 +450,8 @@ def parse_ui_emails(raw: str | None) -> frozenset[str]:
 
 def method_allowed(path: str, method: str) -> tuple[bool, str]:
     if path == MCP_PATH:
+        return method == "POST", "POST"
+    if path == "/api/rebuild":
         return method == "POST", "POST"
     if is_ui_path(path):
         return method in ("GET", "HEAD"), "GET, HEAD"
@@ -894,15 +901,17 @@ INSPECTOR_HTML = """\
     <div class="topbar-main">
       <div class="brand">
         <h1>Daybrief Inspector</h1>
-        <span class="badge badge-muted">read-only</span>
+        <span class="badge badge-muted">owner-only</span>
       </div>
       <div class="controls">
         <label class="sr-only" for="brief-select">Select briefing</label>
         <select id="brief-select" aria-label="Select briefing"></select>
+        <button id="rebuild-btn" type="button" class="btn-primary">Rebuild Daybrief</button>
         <button id="refresh-btn" type="button">Refresh</button>
       </div>
     </div>
     <div id="summary-strip" class="summary-strip"></div>
+    <div id="rebuild-banner" class="rebuild-banner" hidden></div>
     <nav class="tabs" role="tablist" aria-label="Inspector sections">
       <button type="button" class="tab active" data-tab="briefing" role="tab" aria-selected="true">Briefing &amp; Decisions</button>
       <button type="button" class="tab" data-tab="feedback" role="tab" aria-selected="false">Recorded Memory</button>
@@ -1024,6 +1033,41 @@ button {
 }
 button:hover {
   border-color: var(--accent);
+}
+button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 550;
+}
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.rebuild-banner {
+  max-width: 1120px;
+  margin: 0 auto 8px auto;
+  padding: 6px 16px;
+  font-size: 13px;
+}
+.rebuild-banner-inner {
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.rebuild-banner-inner.ok {
+  background: var(--ok-soft);
+  border-color: var(--ok);
+}
+.rebuild-banner-inner.err {
+  background: var(--err-soft);
+  border-color: var(--err);
+  color: var(--err);
 }
 .summary-strip {
   display: flex;
@@ -1239,6 +1283,9 @@ INSPECTOR_JS = """\
     feedbackKind: "all",
     feedbackQuery: "",
     cooldownFilter: "active",
+    pollTimer: null,
+    wasRebuilding: false,
+    rebuildNotice: null,
   };
 
   function el(tag, attrs, ...children) {
@@ -1400,6 +1447,49 @@ INSPECTOR_JS = """\
     }, briefId);
   }
 
+  function fmtInt(n) {
+    return Number(n || 0).toLocaleString();
+  }
+
+  function formatUsage(u) {
+    if (!u || !u.calls) return null;
+    const parts = [];
+    if (u.prompt_tokens) parts.push(`${fmtInt(u.prompt_tokens)} in`);
+    if (u.output_tokens) parts.push(`${fmtInt(u.output_tokens)} out`);
+    if (u.thought_tokens) parts.push(`${fmtInt(u.thought_tokens)} think`);
+    if (u.cached_tokens) parts.push(`${fmtInt(u.cached_tokens)} cached`);
+    const total = u.total_tokens || ((u.prompt_tokens || 0) + (u.output_tokens || 0) + (u.thought_tokens || 0));
+    const detail = parts.length ? ` (${parts.join(" · ")})` : "";
+    return `${fmtInt(total)} tok${detail} · ${u.calls} call${u.calls === 1 ? "" : "s"}`;
+  }
+
+  function renderRebuildBanner() {
+    const banner = document.getElementById("rebuild-banner");
+    const btn = document.getElementById("rebuild-btn");
+    const rb = state.data && state.data.rebuild;
+    const running = Boolean(rb && rb.running);
+    if (btn) {
+      btn.disabled = running;
+      btn.textContent = running ? "Rebuilding…" : "Rebuild Daybrief";
+    }
+    banner.replaceChildren();
+    if (running) {
+      banner.hidden = false;
+      banner.appendChild(el("div", { class: "rebuild-banner-inner" },
+        `Rebuilding Daybrief in the background (started ${rb.started_at || "just now"})… polling for completion.`
+      ));
+      return;
+    }
+    if (state.rebuildNotice) {
+      banner.hidden = false;
+      banner.appendChild(el("div", { class: `rebuild-banner-inner ${state.rebuildNotice.tone}` },
+        state.rebuildNotice.text
+      ));
+      return;
+    }
+    banner.hidden = true;
+  }
+
   function renderSummaryStrip() {
     const strip = document.getElementById("summary-strip");
     strip.replaceChildren();
@@ -1407,12 +1497,24 @@ INSPECTOR_JS = """\
     if (!d) return;
     const activeCd = (d.cooldowns || []).filter((c) => c.active).length;
     const fbCount = (d.feedback || []).length;
-    const recentErrors = (d.run_attempts || []).filter((r) => r.status === "error").length;
+    const runs = d.run_attempts || [];
+    const recentErrors = runs.filter((r) => r.status === "error").length;
+    let totalTok = 0;
+    let tokRuns = 0;
+    for (const r of runs) {
+      if (r.usage && r.usage.total_tokens) {
+        totalTok += r.usage.total_tokens;
+        tokRuns += 1;
+      }
+    }
     strip.appendChild(el("span", null, `Today (${d.timezone}): `, el("strong", null, d.today)));
     strip.appendChild(el("span", null, "Briefs stored: ", el("strong", null, String((d.briefs || []).length))));
     strip.appendChild(el("span", null, "Recorded feedback: ", el("strong", null, String(fbCount))));
     strip.appendChild(el("span", null, "Active cooldowns: ", el("strong", null, String(activeCd))));
     strip.appendChild(el("span", null, "Guidance: ", el("strong", null, `v${d.guidance?.version ?? "?"}`)));
+    if (tokRuns > 0) {
+      strip.appendChild(el("span", null, `Recent tokens (${tokRuns} run${tokRuns === 1 ? "" : "s"}): `, el("strong", { class: "mono" }, fmtInt(totalTok))));
+    }
     if (recentErrors > 0) {
       strip.appendChild(badge(`${recentErrors} failed run${recentErrors === 1 ? "" : "s"}`, "err"));
     }
@@ -1445,6 +1547,7 @@ INSPECTOR_JS = """\
       return;
     }
     const statusTone = b.status === "ready" ? "ok" : b.status === "quiet" ? "muted" : "warn";
+    const usageStr = formatUsage(b.producer_notes && b.producer_notes.usage);
     root.appendChild(el("div", { class: "card" },
       el("h2", null, "Briefing Metadata ", badge(b.status, statusTone)),
       el("div", { class: "meta-grid" },
@@ -1456,6 +1559,7 @@ INSPECTOR_JS = """\
         el("span", null, "Guidance: ", el("strong", null, `v${b.guidance_version}`)),
         el("span", null, "Constitution: ", el("strong", { class: "mono" }, b.constitution_sha)),
         el("span", null, "Snapshot: ", el("strong", { class: "mono" }, b.snapshot_sha)),
+        usageStr ? el("span", null, "Tokens: ", el("strong", { class: "mono" }, usageStr)) : null,
       )
     ));
 
@@ -1747,6 +1851,7 @@ INSPECTOR_JS = """\
           el("td", null, badge(r.status, tone)),
           el("td", { class: "mono" }, `${r.duration_ms} ms`),
           el("td", { class: "mono" }, r.model),
+          el("td", { class: "mono" }, formatUsage(r.usage) || "—"),
           el("td", null, briefLink(r.brief_id)),
           detailCell,
         ));
@@ -1754,7 +1859,8 @@ INSPECTOR_JS = """\
       runsCard.appendChild(el("div", { class: "table-wrap" },
         el("table", null, el("thead", null, el("tr", null,
           el("th", null, "Started"), el("th", null, "Date"), el("th", null, "Status"),
-          el("th", null, "Duration"), el("th", null, "Model"), el("th", null, "Brief"), el("th", null, "Error / Sources")
+          el("th", null, "Duration"), el("th", null, "Model"), el("th", null, "Tokens"),
+          el("th", null, "Brief"), el("th", null, "Error / Sources")
         )), tbody)
       ));
     }
@@ -1798,6 +1904,7 @@ INSPECTOR_JS = """\
       return;
     }
     renderSummaryStrip();
+    renderRebuildBanner();
     renderBriefSelector();
     for (const btn of document.querySelectorAll(".tab")) {
       const active = btn.dataset.tab === state.tab;
@@ -1825,14 +1932,60 @@ INSPECTOR_JS = """\
     }
   }
 
-  async function loadState() {
+  function schedulePoll() {
+    if (state.pollTimer) return;
+    state.pollTimer = setTimeout(async () => {
+      state.pollTimer = null;
+      await loadState({ keepSelection: false });
+    }, 2000);
+  }
+
+  async function triggerRebuild() {
+    state.rebuildNotice = null;
+    try {
+      const resp = await fetch("/api/rebuild", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-Daybrief-Action": "rebuild" },
+      });
+      const body = await resp.json().catch(() => ({}));
+      if (resp.status === 409) {
+        state.rebuildNotice = { tone: "", text: "A rebuild is already in progress." };
+        await loadState();
+        return;
+      }
+      if (!resp.ok) throw new Error(body.error || `HTTP ${resp.status}`);
+      state.wasRebuilding = true;
+      if (state.data && body.rebuild) state.data.rebuild = body.rebuild;
+      renderRebuildBanner();
+      schedulePoll();
+    } catch (err) {
+      state.rebuildNotice = { tone: "err", text: `Rebuild failed to start: ${err.message}` };
+      renderRebuildBanner();
+    }
+  }
+
+  async function loadState(opts = {}) {
     const root = document.getElementById("app");
     try {
-      const curId = state.data && state.data.selected_brief ? state.data.selected_brief.brief_id : "";
+      const keep = opts.keepSelection !== false;
+      const curId = keep && state.data && state.data.selected_brief ? state.data.selected_brief.brief_id : "";
       const qs = curId ? `?brief_id=${encodeURIComponent(curId)}` : "";
       const resp = await fetch(`/api/state${qs}`, { credentials: "same-origin" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       state.data = await resp.json();
+      const rb = state.data.rebuild || {};
+      if (rb.running) {
+        state.wasRebuilding = true;
+        schedulePoll();
+      } else if (state.wasRebuilding) {
+        state.wasRebuilding = false;
+        if (rb.last_status === "error") {
+          state.rebuildNotice = { tone: "err", text: `Rebuild failed: ${rb.last_error || "unknown error"}` };
+        } else if (rb.last_brief_id) {
+          state.rebuildNotice = { tone: "ok", text: `Rebuilt Daybrief: ${rb.last_brief_id}` };
+        }
+      }
       render();
     } catch (err) {
       root.replaceChildren(el("div", { class: "error-box" }, `Failed to load Daybrief state: ${err.message}`));
@@ -1849,6 +2002,9 @@ INSPECTOR_JS = """\
     document.getElementById("brief-select").addEventListener("change", (e) => {
       selectBrief(e.target.value, false);
     });
+    document.getElementById("rebuild-btn").addEventListener("click", () => {
+      triggerRebuild();
+    });
     document.getElementById("refresh-btn").addEventListener("click", () => {
       loadState();
     });
@@ -1856,6 +2012,85 @@ INSPECTOR_JS = """\
   });
 })();
 """
+
+
+class RebuildManager:
+    """Single-flight background runner for on-demand Daybrief rebuilds."""
+
+    def __init__(self, store: Any):
+        self.store = store
+        self.lock = threading.Lock()
+        self.running = False
+        self.started_at: str | None = None
+        self.finished_at: str | None = None
+        self.last_status: str | None = None
+        self.last_brief_id: str | None = None
+        self.last_error: str | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "running": self.running,
+                "started_at": self.started_at,
+                "finished_at": self.finished_at,
+                "last_status": self.last_status,
+                "last_brief_id": self.last_brief_id,
+                "last_error": self.last_error,
+            }
+
+    def start(self) -> tuple[bool, dict[str, Any]]:
+        with self.lock:
+            if self.running:
+                return False, {
+                    "running": self.running,
+                    "started_at": self.started_at,
+                    "finished_at": self.finished_at,
+                    "last_status": self.last_status,
+                    "last_brief_id": self.last_brief_id,
+                    "last_error": self.last_error,
+                }
+            self.running = True
+            self.started_at = cli.utc_iso()
+            self.finished_at = None
+            self.last_error = None
+            snap = {
+                "running": self.running,
+                "started_at": self.started_at,
+                "finished_at": self.finished_at,
+                "last_status": self.last_status,
+                "last_brief_id": self.last_brief_id,
+                "last_error": self.last_error,
+            }
+        threading.Thread(target=self._run, daemon=True).start()
+        return True, snap
+
+    def _run(self) -> None:
+        brief_id: str | None = None
+        status = "error"
+        err_msg: str | None = None
+        try:
+            try:
+                rec = self.store.generate(pull=True)
+            except Exception as pull_exc:
+                msg = str(pull_exc)
+                if isinstance(pull_exc, cli.OfflineError) or msg.startswith(
+                    "failed to fetch mirror "
+                ):
+                    rec = self.store.generate(pull=False)
+                else:
+                    raise
+            brief_id = str(rec.get("brief_id") or "") or None
+            status = str(rec.get("status") or "ready")
+        except Exception as exc:
+            err_msg = cli.redact_secret_url(f"{type(exc).__name__}: {exc}")[:300]
+            log_line(f"inspector rebuild failed: {err_msg}")
+        finally:
+            with self.lock:
+                self.running = False
+                self.finished_at = cli.utc_iso()
+                self.last_status = status
+                self.last_brief_id = brief_id
+                self.last_error = err_msg
 
 
 def build_app(
@@ -1915,12 +2150,52 @@ def build_app(
             headers=UI_SECURITY_HEADERS,
         )
 
+    rebuilder = RebuildManager(store)
+
     async def api_state(request: Any) -> Response:
         brief_id = (request.query_params.get("brief_id") or "").strip() or None
         payload = await anyio.to_thread.run_sync(
             lambda: store.inspector_state(brief_id=brief_id)
         )
+        payload["rebuild"] = rebuilder.snapshot()
         return JSONResponse(payload, headers=UI_SECURITY_HEADERS)
+
+    async def api_rebuild(request: Any) -> Response:
+        if request.headers.get("x-daybrief-action", "").strip() != "rebuild":
+            return JSONResponse(
+                {"error": "missing required X-Daybrief-Action header"},
+                status_code=403,
+                headers=UI_SECURITY_HEADERS,
+            )
+        fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "none"):
+            return JSONResponse(
+                {"error": "cross-site rebuild refused"},
+                status_code=403,
+                headers=UI_SECURITY_HEADERS,
+            )
+        origin = request.headers.get("origin", "").strip()
+        if origin:
+            origin_host = urllib.parse.urlsplit(origin).netloc.lower()
+            req_host = request.headers.get("host", "").strip().lower()
+            if not origin_host or origin_host != req_host:
+                return JSONResponse(
+                    {"error": "cross-origin rebuild refused"},
+                    status_code=403,
+                    headers=UI_SECURITY_HEADERS,
+                )
+        started, snap = rebuilder.start()
+        if not started:
+            return JSONResponse(
+                {"error": "rebuild already in progress", "rebuild": snap},
+                status_code=409,
+                headers=UI_SECURITY_HEADERS,
+            )
+        return JSONResponse(
+            {"status": "started", "rebuild": snap},
+            status_code=202,
+            headers=UI_SECURITY_HEADERS,
+        )
 
     async def api_brief(request: Any) -> Response:
         brief_id = str(request.path_params["brief_id"])
@@ -1945,6 +2220,7 @@ def build_app(
         Route("/app.css", ui_css, methods=["GET", "HEAD"]),
         Route("/app.js", ui_js, methods=["GET", "HEAD"]),
         Route("/api/state", api_state, methods=["GET", "HEAD"]),
+        Route("/api/rebuild", api_rebuild, methods=["POST"]),
         Route("/api/briefs/{brief_id}", api_brief, methods=["GET", "HEAD"]),
         *mcp_app.routes,
     ]

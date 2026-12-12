@@ -3246,6 +3246,24 @@ class MailToolSession:
         return res
 
 
+def _accumulate_usage(acc: dict[str, int], resp: dict[str, Any]) -> None:
+    """Sum Gemini usageMetadata token counts across investigation + synthesis calls."""
+    meta = resp.get("usageMetadata")
+    if not isinstance(meta, dict):
+        return
+    acc["calls"] = acc.get("calls", 0) + 1
+    for dst, src in (
+        ("prompt_tokens", "promptTokenCount"),
+        ("output_tokens", "candidatesTokenCount"),
+        ("thought_tokens", "thoughtsTokenCount"),
+        ("cached_tokens", "cachedContentTokenCount"),
+        ("total_tokens", "totalTokenCount"),
+    ):
+        val = meta.get(src)
+        if isinstance(val, int) and val >= 0:
+            acc[dst] = acc.get(dst, 0) + val
+
+
 def _gemini_post(
     model: str, payload: dict[str, Any], *, timeout: float = 180.0
 ) -> dict[str, Any]:
@@ -3461,6 +3479,14 @@ def run_gemini_editor(
     ]
     trace: list[dict[str, Any]] = []
     scout_audit: list[dict[str, Any]] = []
+    usage: dict[str, int] = {
+        "calls": 0,
+        "prompt_tokens": 0,
+        "output_tokens": 0,
+        "thought_tokens": 0,
+        "cached_tokens": 0,
+        "total_tokens": 0,
+    }
     observed_urls = collect_observed_urls(snapshot)
     scout_calls = 0
     scout_wave_completed = False
@@ -3572,6 +3598,7 @@ def run_gemini_editor(
             "generationConfig": {"temperature": 0.3},
         }
         resp = _gemini_post(model, payload)
+        _accumulate_usage(usage, resp)
         candidates = resp.get("candidates") or []
         if not candidates:
             raise Error("Gemini returned no candidates during editor investigation")
@@ -3640,6 +3667,7 @@ def run_gemini_editor(
         "cacheControl": {"mode": "OFF"},
     }
     final_resp = _gemini_post(model, final_payload)
+    _accumulate_usage(usage, final_resp)
     cands = final_resp.get("candidates") or []
     if not cands:
         raise Error("Gemini returned no candidates on structured synthesis")
@@ -3658,8 +3686,14 @@ def run_gemini_editor(
     sanitized_deliver, url_notes = sanitize_brief_markdown(raw_deliver, observed_urls)
     if sanitized_deliver:
         parsed["deliver_verbatim_to_user"] = sanitized_deliver
+    if usage["calls"] > 0 and usage["total_tokens"] == 0:
+        usage["total_tokens"] = (
+            usage["prompt_tokens"] + usage["output_tokens"] + usage["thought_tokens"]
+        )
     if isinstance(bg, dict):
         bg["scout_audit"] = scout_audit
+        if usage["calls"] > 0:
+            bg["usage"] = usage
         if url_notes:
             sec_notes = bg.setdefault("security_and_sanitization_notes", [])
             if isinstance(sec_notes, list):
@@ -3884,12 +3918,21 @@ class Store:
                         duration_ms INTEGER NOT NULL DEFAULT 0,
                         brief_id TEXT,
                         error TEXT,
-                        sources_summary_json TEXT NOT NULL DEFAULT '{}'
+                        sources_summary_json TEXT NOT NULL DEFAULT '{}',
+                        usage_json TEXT NOT NULL DEFAULT '{}'
                     );
                     CREATE INDEX IF NOT EXISTS idx_run_attempts_started
                         ON run_attempts(started_at DESC);
                     """
                 )
+                cols = {
+                    r["name"]
+                    for r in conn.execute("PRAGMA table_info(run_attempts)").fetchall()
+                }
+                if "usage_json" not in cols:
+                    conn.execute(
+                        "ALTER TABLE run_attempts ADD COLUMN usage_json TEXT NOT NULL DEFAULT '{}'"
+                    )
                 conn.commit()
             finally:
                 conn.close()
@@ -4126,6 +4169,7 @@ class Store:
         brief_id: str | None = None,
         error: str | None = None,
         sources_summary: dict[str, Any] | None = None,
+        usage: dict[str, Any] | None = None,
         conn: sqlite3.Connection | None = None,
     ) -> None:
         safe_err = redact_secret_url(error)[:500] if error else None
@@ -4141,12 +4185,13 @@ class Store:
             brief_id,
             safe_err,
             json.dumps(sources_summary or {}, ensure_ascii=False),
+            json.dumps(usage or {}, ensure_ascii=False),
         )
         sql_insert = """
             INSERT INTO run_attempts (
                 started_at, finished_at, date, status, model, harness,
-                pull, duration_ms, brief_id, error, sources_summary_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                pull, duration_ms, brief_id, error, sources_summary_json, usage_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         sql_prune = """
             DELETE FROM run_attempts WHERE id NOT IN (
@@ -4333,6 +4378,11 @@ class Store:
                             duration_ms=duration_ms,
                             brief_id=brief_id,
                             sources_summary=sources_summary,
+                            usage=(
+                                backstage.get("usage")
+                                if isinstance(backstage, dict)
+                                else None
+                            ),
                             conn=conn,
                         )
                         conn.commit()
@@ -4571,7 +4621,7 @@ class Store:
                 ).fetchall()
                 run_rows = conn.execute(
                     "SELECT id, started_at, finished_at, date, status, model, harness, "
-                    "pull, duration_ms, brief_id, error, sources_summary_json "
+                    "pull, duration_ms, brief_id, error, sources_summary_json, usage_json "
                     "FROM run_attempts ORDER BY id DESC LIMIT ?",
                     (r_cap,),
                 ).fetchall()
@@ -4640,6 +4690,7 @@ class Store:
                 "brief_id": r["brief_id"],
                 "error": r["error"],
                 "sources_summary": json.loads(r["sources_summary_json"] or "{}"),
+                "usage": json.loads(r["usage_json"] or "{}"),
             }
             for r in run_rows
         ]

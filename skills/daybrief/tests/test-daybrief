@@ -1173,7 +1173,14 @@ def setup_populated_store_via_mock_gemini(tmp: Path) -> tuple[Path, str, str, st
                                 ],
                             }
                         }
-                    ]
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 4200,
+                        "candidatesTokenCount": 850,
+                        "thoughtsTokenCount": 310,
+                        "cachedContentTokenCount": 0,
+                        "totalTokenCount": 5360,
+                    },
                 }
             # Editor Phase 1 Turn 1: emit tool calls + thoughtSignature
             elif len(contents) == 1:
@@ -4560,11 +4567,76 @@ def test_web_inspector_ui_and_run_attempts(
             assert len(payload["retro_runs"]) >= 1
             assert payload["guidance"]["version"] >= 1
             assert any(i["id"] == "private_cal" for i in payload["inputs"])
+            # Token usage captured from Gemini usageMetadata in both brief and run_attempts
+            usage = payload["selected_brief"]["producer_notes"].get("usage") or {}
+            assert usage.get("calls", 0) >= 1, usage
+            assert usage.get("prompt_tokens") == 4200, usage
+            assert usage.get("output_tokens") == 850, usage
+            assert usage.get("thought_tokens") == 310, usage
+            assert usage.get("total_tokens") == 5360, usage
+            ok_runs = [r for r in payload["run_attempts"] if r["status"] == "ready"]
+            assert len(ok_runs) >= 1, payload["run_attempts"]
+            assert ok_runs[0]["usage"]["total_tokens"] == 5360, ok_runs[0]
             # Failed run attempt surfaced with redacted URL
             err_runs = [r for r in payload["run_attempts"] if r["status"] == "error"]
             assert len(err_runs) >= 1, payload["run_attempts"]
             assert "HTTP 402" in (err_runs[0]["error"] or ""), err_runs[0]
             assert "[redacted]" in (err_runs[0]["error"] or ""), err_runs[0]
+
+            # Rebuild endpoint: GET -> 405, missing CSRF header -> 403, cross-origin -> 403, valid -> 202
+            st_rb_get, rb_get_hdrs, _ = raw_http_request(
+                port, "GET", "/api/rebuild", headers=owner_hdrs
+            )
+            assert st_rb_get == 405, st_rb_get
+            assert rb_get_hdrs.get("allow") == "POST", rb_get_hdrs
+
+            st_rb_nocsrf, _, _ = raw_http_request(
+                port, "POST", "/api/rebuild", body=b"", headers=owner_hdrs
+            )
+            assert st_rb_nocsrf == 403, st_rb_nocsrf
+
+            st_rb_xorig, _, _ = raw_http_request(
+                port,
+                "POST",
+                "/api/rebuild",
+                body=b"",
+                headers={
+                    **owner_hdrs,
+                    "X-Daybrief-Action": "rebuild",
+                    "Origin": "https://evil.example",
+                },
+            )
+            assert st_rb_xorig == 403, st_rb_xorig
+
+            st_rb_xsite, _, _ = raw_http_request(
+                port,
+                "POST",
+                "/api/rebuild",
+                body=b"",
+                headers={
+                    **owner_hdrs,
+                    "X-Daybrief-Action": "rebuild",
+                    "Sec-Fetch-Site": "cross-site",
+                },
+            )
+            assert st_rb_xsite == 403, st_rb_xsite
+
+            st_rb_ok, _, rb_body = raw_http_request(
+                port,
+                "POST",
+                "/api/rebuild",
+                body=b"",
+                headers={
+                    **owner_hdrs,
+                    "X-Daybrief-Action": "rebuild",
+                    "Origin": "https://daybrief.example.test",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            )
+            assert st_rb_ok == 202, (st_rb_ok, rb_body)
+            rb_json = json.loads(rb_body)
+            assert rb_json["status"] == "started", rb_json
+            assert "rebuild" in payload, payload
 
             # Specific brief lookup and 404
             st_br, _, br_bytes = raw_http_request(
