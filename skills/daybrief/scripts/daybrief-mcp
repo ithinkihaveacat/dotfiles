@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from typing import Any, NoReturn
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 PROG = "daybrief mcp"
 VERSION = "1"
@@ -55,6 +56,8 @@ DIR_ENV = "DAYBRIEF_DIR"
 LOG_ENV = "DAYBRIEF_MCP_LOG"
 BEARER_ENV = "DAYBRIEF_MCP_BEARER_TOKEN"
 UI_EMAIL_ENV = "DAYBRIEF_MCP_UI_EMAIL"
+SCHEDULE_ENV = "DAYBRIEF_MCP_SCHEDULE"
+SCHEDULE_SLOT_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 UI_CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; "
     "connect-src 'self'; img-src 'self' data:; base-uri 'none'; "
@@ -2185,6 +2188,7 @@ class RebuildManager:
         self.last_status: str | None = None
         self.last_brief_id: str | None = None
         self.last_error: str | None = None
+        self._thread: threading.Thread | None = None
 
     def _snapshot_unlocked(self) -> dict[str, Any]:
         return {
@@ -2209,8 +2213,16 @@ class RebuildManager:
             self.finished_at = None
             self.last_error = None
             snap = self._snapshot_unlocked()
-        threading.Thread(target=self._run, daemon=True).start()
+            t = threading.Thread(target=self._run, daemon=True)
+            self._thread = t
+        t.start()
         return True, snap
+
+    def wait_idle(self, timeout: float = 150.0) -> None:
+        with self.lock:
+            t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
 
     def _run(self) -> None:
         brief_id: str | None = None
@@ -2219,6 +2231,10 @@ class RebuildManager:
         try:
             try:
                 rec = self.store.generate(pull=True)
+            except cli.GenerationInProgressError as busy_exc:
+                status = "skipped"
+                log_line(f"daybrief generation skipped: {busy_exc}")
+                return
             except Exception as pull_exc:
                 msg = str(pull_exc)
                 if isinstance(pull_exc, cli.OfflineError) or msg.startswith(
@@ -2229,6 +2245,9 @@ class RebuildManager:
                     raise
             brief_id = str(rec.get("brief_id") or "") or None
             status = str(rec.get("status") or "ready")
+        except cli.GenerationInProgressError as busy_exc:
+            status = "skipped"
+            log_line(f"daybrief generation skipped: {busy_exc}")
         except Exception as exc:
             err_msg = cli.redact_secret_url(f"{type(exc).__name__}: {exc}")[:300]
             log_line(f"inspector rebuild failed: {err_msg}")
@@ -2241,6 +2260,59 @@ class RebuildManager:
                 self.last_error = err_msg
 
 
+def parse_schedule_slots(raw: str | None) -> tuple[str, ...]:
+    """Parse comma- or space-separated HH:MM slots into sorted unique strings."""
+    if not raw or not raw.strip():
+        return ()
+    out: set[str] = set()
+    for tok in re.split(r"[\s,]+", raw.strip()):
+        if not tok:
+            continue
+        m = SCHEDULE_SLOT_RE.match(tok)
+        if not m:
+            raise ValueError(f"invalid schedule slot {tok!r}; expected HH:MM")
+        h, minute = int(m.group(1)), int(m.group(2))
+        if not (0 <= h <= 23 and 0 <= minute <= 59):
+            raise ValueError(f"invalid schedule slot {tok!r}; out of range")
+        out.add(f"{h:02d}:{minute:02d}")
+    return tuple(sorted(out))
+
+
+def scheduler_tick(
+    store: Any,
+    rebuilder: RebuildManager,
+    slots: tuple[str, ...],
+    tz: ZoneInfo,
+    now_utc: datetime.datetime | None = None,
+) -> str:
+    """Trigger a scheduled run if now falls in a configured slot and no brief exists yet."""
+    now_local = (now_utc or cli.utc_now()).astimezone(tz)
+    hm = now_local.strftime("%H:%M")
+    if hm not in slots:
+        return "idle"
+    slot_label = f"{now_local.date().isoformat()} {hm}"
+    if not os.environ.get("GEMINI_API_KEY", "").strip():
+        log_line(f"daybrief scheduler: skipping {slot_label} (GEMINI_API_KEY unset)")
+        return "skipped_no_key"
+    slot_utc = datetime.datetime(
+        now_local.year,
+        now_local.month,
+        now_local.day,
+        now_local.hour,
+        now_local.minute,
+        tzinfo=tz,
+        fold=0,
+    ).astimezone(datetime.UTC)
+    slot_utc_iso = slot_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if store.has_brief_since(slot_utc_iso):
+        return "skipped_existing"
+    started, _ = rebuilder.start()
+    if not started:
+        return "skipped_busy"
+    log_line(f"daybrief scheduler: started briefing for {slot_label}")
+    return "started"
+
+
 def build_app(
     store: Any,
     verifier: AccessVerifier | None,
@@ -2248,6 +2320,7 @@ def build_app(
     allow_hosts: list[str],
     bearer: BearerVerifier | None = None,
     ui_emails: frozenset[str] = frozenset(),
+    schedule_slots: tuple[str, ...] = (),
 ) -> Any:
     import anyio
     from mcp.server.transport_security import TransportSecuritySettings
@@ -2356,8 +2429,36 @@ def build_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Any) -> Any:
+        tz_name = (os.environ.get("TZ") or "").strip() or cli.DEFAULT_TIMEZONE
+        try:
+            tz = ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError:
+            tz = ZoneInfo(cli.DEFAULT_TIMEZONE)
+
+        async def run_scheduler() -> None:
+            log_line(
+                f"daybrief scheduler: watching {tz} slot(s): {', '.join(schedule_slots)}"
+            )
+            while True:
+                await anyio.to_thread.run_sync(
+                    scheduler_tick, store, rebuilder, schedule_slots, tz
+                )
+                await anyio.sleep(30)
+
         async with sdk.session_manager.run():
-            yield
+            try:
+                if schedule_slots:
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(run_scheduler)
+                        try:
+                            yield
+                        finally:
+                            tg.cancel_scope.cancel()
+                else:
+                    yield
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(rebuilder.wait_idle)
 
     routes = [
         Route("/", ui_index, methods=["GET", "HEAD"]),
@@ -2381,6 +2482,7 @@ def serve_http(
     allow_hosts: list[str],
     bearer: BearerVerifier | None = None,
     ui_emails: frozenset[str] = frozenset(),
+    schedule_slots: tuple[str, ...] = (),
 ) -> None:
     import uvicorn
 
@@ -2395,7 +2497,13 @@ def serve_http(
     )
     uvicorn.run(
         build_app(
-            store, verifier, log, allow_hosts, bearer=bearer, ui_emails=ui_emails
+            store,
+            verifier,
+            log,
+            allow_hosts,
+            bearer=bearer,
+            ui_emails=ui_emails,
+            schedule_slots=schedule_slots,
         ),
         host=host,
         port=port,
@@ -2540,6 +2648,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Allowed Cloudflare Access email(s) for inspector UI (default: ${UI_EMAIL_ENV}; fail-closed when Access is enabled)",
     )
     parser.add_argument(
+        "--schedule",
+        metavar="SLOTS",
+        help=f"Comma/space-separated HH:MM slots for in-process daily generation (default: ${SCHEDULE_ENV}; empty disables)",
+    )
+    parser.add_argument(
         "--log", metavar="FILE", help=f"Request log (default: ${LOG_ENV})"
     )
     return parser
@@ -2580,6 +2693,16 @@ def main() -> int:
             )
     elif args.access_team or args.access_aud or args.bearer_token:
         die("--bearer-token, --access-team, and --access-aud apply only to --http")
+    elif args.schedule:
+        die("--schedule applies only to --http")
+
+    raw_schedule = (
+        args.schedule if args.schedule is not None else os.environ.get(SCHEDULE_ENV, "")
+    )
+    try:
+        schedule_slots = parse_schedule_slots(raw_schedule) if args.http else ()
+    except ValueError as exc:
+        die(str(exc))
 
     ui_emails = parse_ui_emails(
         args.ui_email if args.ui_email is not None else os.environ.get(UI_EMAIL_ENV)
@@ -2597,6 +2720,7 @@ def main() -> int:
             args.allow_host,
             bearer=bearer,
             ui_emails=ui_emails,
+            schedule_slots=schedule_slots,
         )
     else:
         serve_stdio(store, log)

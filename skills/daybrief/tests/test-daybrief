@@ -5446,6 +5446,170 @@ def test_prompt_compaction_caps_and_telemetry(tmp: Path) -> str:
     )
 
 
+def test_generation_lock_and_inprocess_scheduler(tmp: Path) -> str:
+    """Verify kernel flock generation lock and minimal in-process scheduler."""
+    from zoneinfo import ZoneInfo
+
+    cli = load_cli()
+    loader = SourceFileLoader("daybrief_mcp_mod", str(DAYBRIEF_MCP))
+    spec = importlib.util.spec_from_loader("daybrief_mcp_mod", loader)
+    assert spec is not None
+    mcp_mod = importlib.util.module_from_spec(spec)
+    sys.modules["daybrief_mcp_mod"] = mcp_mod
+    loader.exec_module(mcp_mod)
+
+    # 1. In-process thread lock + non-blocking reads + no spurious error attempt
+    state = tmp / "sched_state"
+    store = cli.Store(state)
+    store.ensure()
+    write_store_config(state, [])
+
+    entered, release = threading.Event(), threading.Event()
+    calls = 0
+
+    class BlockingBackend:
+        name = "blocking-mock"
+
+        def run(self, **kw: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            nonlocal calls
+            calls += 1
+            entered.set()
+            assert release.wait(timeout=10.0)
+            return (
+                {"status": "ready", "deliver_verbatim_to_user": "OK.", "items": []},
+                [],
+            )
+
+    t1 = threading.Thread(
+        target=lambda: store.generate(backend=BlockingBackend()), daemon=True
+    )
+    t1.start()
+    assert entered.wait(timeout=5.0)
+    try:
+        try:
+            store.generate(backend=BlockingBackend())
+            raise AssertionError("expected GenerationInProgressError")
+        except cli.GenerationInProgressError:
+            pass
+        assert calls == 1
+        assert len(store.inspector_state()["run_attempts"]) == 0
+    finally:
+        release.set()
+        t1.join(timeout=10.0)
+
+    # 2. Cross-process flock + automatic release on SIGKILL
+    ready = tmp / "holder.ready"
+    code = (
+        "import fcntl, pathlib, sys, time\n"
+        "with pathlib.Path(sys.argv[1]).open('a+') as f:\n"
+        "    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "    pathlib.Path(sys.argv[2]).write_text('ok')\n"
+        "    time.sleep(30)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code, str(store.gen_lock_path), str(ready)]
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready.exists()
+        try:
+            store.generate(backend=BlockingBackend())
+            raise AssertionError("expected cross-process GenerationInProgressError")
+        except cli.GenerationInProgressError:
+            pass
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+    store.generate(backend=BlockingBackend())
+    assert store.has_brief_since("2000-01-01T00:00:00Z") is True
+    assert store.has_brief_since("2999-01-01T00:00:00Z") is False
+
+    # 3. Slot parsing + scheduler_tick (idle, no key, start, fall-back DST & restart dedup, busy)
+    assert mcp_mod.parse_schedule_slots("18:00, 6:30 06:30") == ("06:30", "18:00")
+    try:
+        mcp_mod.parse_schedule_slots("25:00")
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+
+    london = ZoneInfo("Europe/London")
+    sstore = cli.Store(tmp / "sched_tick")
+    sstore.ensure()
+    write_store_config(tmp / "sched_tick", [])
+
+    class FakeRebuilder:
+        running = False
+        starts = 0
+
+        def start(self) -> tuple[bool, dict[str, Any]]:
+            if self.running:
+                return False, {"running": True}
+            self.starts += 1
+            return True, {"running": True}
+
+    rb = FakeRebuilder()
+    t_idle = datetime.datetime(2026, 10, 25, 0, 29, 0, tzinfo=datetime.UTC)
+    t_dst1 = datetime.datetime(
+        2026, 10, 25, 0, 30, 10, tzinfo=datetime.UTC
+    )  # 01:30 BST
+    t_dst2 = datetime.datetime(
+        2026, 10, 25, 1, 30, 10, tzinfo=datetime.UTC
+    )  # 01:30 GMT
+    assert mcp_mod.scheduler_tick(sstore, rb, ("01:30",), london, t_idle) == "idle"
+    with patched_environ({"GEMINI_API_KEY": None}):
+        assert (
+            mcp_mod.scheduler_tick(sstore, rb, ("01:30",), london, t_dst1)
+            == "skipped_no_key"
+        )
+    with patched_environ({"GEMINI_API_KEY": "k"}):
+        assert (
+            mcp_mod.scheduler_tick(sstore, rb, ("01:30",), london, t_dst1) == "started"
+        )
+        rb.running = True
+        assert (
+            mcp_mod.scheduler_tick(sstore, rb, ("01:30",), london, t_dst1)
+            == "skipped_busy"
+        )
+        rb.running = False
+    # Simulate stored brief at 00:30:20Z -> second fall-back 01:30 GMT (or restart) skips
+    with sstore._locked(exclusive=True):
+        c = sstore._connect()
+        try:
+            c.execute(
+                "INSERT INTO briefs (brief_id, date, created_at, status, harness, model, "
+                "constitution_sha, guidance_version, snapshot_sha, deliver_verbatim_md, "
+                "items_json, producer_notes_json, trace_json) "
+                "VALUES ('DB-1','2026-10-25','2026-10-25T00:30:20Z','ready','m','m','a',1,'s','hi','[]','{}','[]')"
+            )
+            c.commit()
+        finally:
+            c.close()
+    with patched_environ({"GEMINI_API_KEY": "k"}):
+        assert (
+            mcp_mod.scheduler_tick(sstore, rb, ("01:30",), london, t_dst2)
+            == "skipped_existing"
+        )
+    assert rb.starts == 1
+
+    # 4. CLI guards
+    env = clean_env(tmp)
+    assert (
+        run_mcp_cli(
+            ["--dir", str(sstore.root), "--schedule", "06:30"], env=env
+        ).returncode
+        == 1
+    )
+    assert (
+        run_mcp_cli(
+            ["--dir", str(sstore.root), "--http", "--schedule", "25:00"], env=env
+        ).returncode
+        == 1
+    )
+    return "kernel flock lock, SIGKILL recovery, 30s scheduler, DST/restart dedup"
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="daybrief-test."))
     populated: tuple[Path, str, str, str] | None = None
@@ -5545,6 +5709,10 @@ def main() -> int:
         case(
             "Stage 1 prompt compaction, Stage 2 read/mail caps, synthesis cache reuse, and per-turn telemetry",
             lambda: test_prompt_compaction_caps_and_telemetry(tmp),
+        )
+        case(
+            "structural generation lock and minimal in-process scheduler",
+            lambda: test_generation_lock_and_inprocess_scheduler(tmp),
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

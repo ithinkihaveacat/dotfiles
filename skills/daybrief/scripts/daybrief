@@ -190,6 +190,10 @@ class BoundaryError(Error):
     """Attempted violation of a read-only, path, or constitutional boundary."""
 
 
+class GenerationInProgressError(Error):
+    """Another briefing generation already holds the store generation lock."""
+
+
 class Parser(argparse.ArgumentParser):
     """ArgumentParser matching repository GNU-style conventions and exit 1."""
 
@@ -4146,6 +4150,7 @@ class Store:
         self.config_path = resolve_config_path(self.root, config_path)
         self.db_path = self.root / "memory.db"
         self.lock_path = self.root / ".lock"
+        self.gen_lock_path = self.root / ".generate.lock"
         self._ensured = False
 
     @staticmethod
@@ -4170,6 +4175,50 @@ class Store:
                 yield
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    @contextlib.contextmanager
+    def _generation_lock(self) -> Any:
+        """Structurally enforce single concurrent generation via kernel flock."""
+        created_root = not self.root.exists()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._ensure_private_mode(self.root, 0o700, created=created_root)
+        created_lock = not self.gen_lock_path.exists()
+        with self.gen_lock_path.open("a+", encoding="utf-8") as fh:
+            self._ensure_private_mode(self.gen_lock_path, 0o600, created=created_lock)
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                holder = ""
+                with contextlib.suppress(OSError):
+                    fh.seek(0)
+                    holder = fh.read(200).strip()
+                detail = f" ({holder})" if holder else ""
+                raise GenerationInProgressError(
+                    f"a briefing generation is already in progress{detail}"
+                ) from None
+            try:
+                with contextlib.suppress(OSError):
+                    fh.seek(0)
+                    fh.truncate()
+                    fh.write(f"pid={os.getpid()} started_at={utc_iso()}\n")
+                    fh.flush()
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    def has_brief_since(self, since_utc_iso: str) -> bool:
+        """Return True if a stored briefing exists with created_at >= since_utc_iso."""
+        self._ensure_initialized()
+        with self._locked(exclusive=False):
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT 1 FROM briefs WHERE created_at >= ? LIMIT 1",
+                    (since_utc_iso,),
+                ).fetchone()
+                return row is not None
+            finally:
+                conn.close()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
@@ -4622,6 +4671,24 @@ class Store:
     ) -> dict[str, Any]:
         editor = backend or EditorBackend()
         self._ensure_initialized()
+        with self._generation_lock():
+            return self._generate_locked(
+                editor=editor,
+                ref_date_str=ref_date_str,
+                model=model,
+                pull=pull,
+                dry_run=dry_run,
+            )
+
+    def _generate_locked(
+        self,
+        *,
+        editor: EditorBackend,
+        ref_date_str: str | None = None,
+        model: str | None = None,
+        pull: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
         started_at = utc_iso()
         started_mono = time.monotonic()
         brief_date = ref_date_str or utc_now().date().isoformat()
