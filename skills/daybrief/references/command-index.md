@@ -209,7 +209,7 @@ Options:
 Usage: daybrief mcp [-h] [--dir DIR] [--http] [--host HOST] [--port PORT]
                     [--allow-host HOST] [--bearer-token TOKEN]
                     [--access-team HOST] [--access-aud AUD] [--ui-email EMAIL]
-                    [--log FILE]
+                    [--schedule SLOTS] [--log FILE]
 
 Serve stored Daybrief morning briefings and Producer's Packets over MCP, and record explicit owner feedback.
 
@@ -231,6 +231,9 @@ Options:
   --ui-email EMAIL      Allowed Cloudflare Access email(s) for inspector UI
                         (default: $DAYBRIEF_MCP_UI_EMAIL; fail-closed when
                         Access is enabled)
+  --schedule SLOTS      Comma/space-separated HH:MM slots for in-process daily
+                        generation (default: $DAYBRIEF_MCP_SCHEDULE; empty
+                        disables)
   --log FILE            Request log (default: $DAYBRIEF_MCP_LOG)
 
 Tools:
