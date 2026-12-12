@@ -358,6 +358,8 @@ base = {
 out = {
     "jwks": {"keys": [jwk(k1, "k1")]},
     "valid": sign(k1, "k1", base),
+    "owner": sign(k1, "k1", {**base, "email": "owner@example.test", "sub": "user-owner-01"}),
+    "no_email": sign(k1, "k1", {k: v for k, v in base.items() if k != "email"}),
     "expired": sign(k1, "k1", {**base, "exp": now - 600}),
     "wrong_aud": sign(k1, "k1", {**base, "aud": ["other-aud"]}),
     "wrong_iss": sign(k1, "k1", {**base, "iss": "https://other.example.test"}),
@@ -1171,7 +1173,14 @@ def setup_populated_store_via_mock_gemini(tmp: Path) -> tuple[Path, str, str, st
                                 ],
                             }
                         }
-                    ]
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 4200,
+                        "candidatesTokenCount": 850,
+                        "thoughtsTokenCount": 310,
+                        "cachedContentTokenCount": 0,
+                        "totalTokenCount": 5360,
+                    },
                 }
             # Editor Phase 1 Turn 1: emit tool calls + thoughtSignature
             elif len(contents) == 1:
@@ -4331,6 +4340,345 @@ def test_hydrogen_default_and_inline_link_sanitization(tmp: Path) -> str:
     return "gemini-4-hydrogen default, taskgo link retention, and URL allowlist + image-beacon sanitizer"
 
 
+def test_web_inspector_ui_and_run_attempts(
+    tmp: Path, store: Path, brief_id: str
+) -> str:
+    # 1. Verify failed generate records a redacted run_attempts row in SQLite
+    secret_token = "SECRET_ICS_CAPABILITY_987654"
+    secret_url = f"https://cal.example.test/private-{secret_token}/basic.ics"
+
+    class FailingBackend:
+        name = "mock-fail"
+
+        def run(self, **kwargs: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            raise RuntimeError(f"HTTP 402 payment required while fetching {secret_url}")
+
+    # Load CLI Store directly to test run_attempts persistence
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+
+    loader = SourceFileLoader("daybrief_cli_test17", str(DAYBRIEF))
+    spec = importlib.util.spec_from_loader("daybrief_cli_test17", loader)
+    assert spec is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    sys.modules["daybrief_cli_test17"] = cli_mod
+    loader.exec_module(cli_mod)
+
+    st_obj = cli_mod.Store(store)
+    cfg_path = store / "config.json"
+    orig_cfg = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else None
+
+    try:
+        # dry_run failure must NOT be recorded in run_attempts
+        before_runs = len(st_obj.inspector_state()["run_attempts"])
+        try:
+            st_obj.generate(
+                ref_date_str="2026-12-12",
+                backend=FailingBackend(),
+                dry_run=True,
+            )
+            raise AssertionError("expected FailingBackend to raise")
+        except RuntimeError:
+            pass
+        assert len(st_obj.inspector_state()["run_attempts"]) == before_runs
+
+        # Real (non-dry-run) failure MUST be recorded with secret URL redacted
+        try:
+            st_obj.generate(
+                ref_date_str="2026-12-12",
+                backend=FailingBackend(),
+                dry_run=False,
+            )
+            raise AssertionError("expected FailingBackend to raise")
+        except RuntimeError:
+            pass
+
+        # Now add a private .ics capability URL to config.json to verify redaction in /api/state
+        cfg_data = json.loads(orig_cfg) if orig_cfg else {}
+        cfg_data.setdefault("inputs", []).append(
+            {
+                "id": "private_cal",
+                "kind": "ics",
+                "label": "Private Calendar",
+                "url": secret_url,
+                "headers": {"Authorization": "Bearer TOP_SECRET_HEADER_999"},
+            }
+        )
+        cfg_path.write_text(json.dumps(cfg_data, indent=2), encoding="utf-8")
+
+        # Start daybrief-mcp with Cloudflare Access + Bearer + --ui-email
+        tokens = mint_access_material()
+        jwks_bytes = json.dumps(tokens["jwks"]).encode("utf-8")
+
+        class JwksHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(jwks_bytes)))
+                self.end_headers()
+                self.wfile.write(jwks_bytes)
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        jwks_srv = ThreadingHTTPServer(("127.0.0.1", 0), JwksHandler)
+        jwks_port = jwks_srv.server_address[1]
+        jwks_thread = threading.Thread(target=jwks_srv.serve_forever, daemon=True)
+        jwks_thread.start()
+
+        port = free_port()
+        log_path = tmp / "inspector-mcp.jsonl"
+        bearer_secret = "INSPECTOR_TEST_BEARER_88"
+        env = clean_env(
+            tmp,
+            DAYBRIEF_DIR=str(store),
+            DAYBRIEF_MCP_LOG=str(log_path),
+            DAYBRIEF_MCP_ACCESS_CERTS_URL=f"http://127.0.0.1:{jwks_port}/certs",
+            DAYBRIEF_MCP_BEARER_TOKEN=f"bil:{bearer_secret}",
+        )
+        proc = subprocess.Popen(
+            [
+                DAYBRIEF_MCP_PY,
+                str(DAYBRIEF_MCP),
+                "--http",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--allow-host",
+                "daybrief.example.test",
+                "--access-team",
+                TEAM,
+                "--access-aud",
+                AUD,
+                "--ui-email",
+                "owner@example.test",
+                "--dir",
+                str(store),
+                "--log",
+                str(log_path),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    err = proc.stderr.read() if proc.stderr else ""
+                    raise AssertionError(f"daybrief-mcp exited early: {err}")
+                try:
+                    st, _, data = raw_http_request(port, "GET", "/up")
+                    if st == 200 and json.loads(data)["status"] == "ok":
+                        break
+                except OSError:
+                    time.sleep(0.02)
+            else:
+                raise AssertionError("daybrief-mcp /up did not become ready")
+
+            base_hdrs = {"Host": "daybrief.example.test"}
+
+            # Unauthenticated GET / and /api/state -> 401
+            for path in ("/", "/app.js", "/api/state"):
+                st, _, _ = raw_http_request(port, "GET", path, headers=base_hdrs)
+                assert st == 401, (path, st)
+
+            # Bearer-only auth on UI routes when Access is configured -> 401
+            st_b, _, _ = raw_http_request(
+                port,
+                "GET",
+                "/api/state",
+                headers={**base_hdrs, "Authorization": f"Bearer {bearer_secret}"},
+            )
+            assert st_b == 401, st_b
+
+            # Valid Access JWT for wrong email (alice@example.test) -> 403
+            st_wrong, _, _ = raw_http_request(
+                port,
+                "GET",
+                "/",
+                headers={**base_hdrs, "Cf-Access-Jwt-Assertion": tokens["valid"]},
+            )
+            assert st_wrong == 403, st_wrong
+
+            # Valid Access JWT without email claim -> 403
+            st_noemail, _, _ = raw_http_request(
+                port,
+                "GET",
+                "/api/state",
+                headers={**base_hdrs, "Cf-Access-Jwt-Assertion": tokens["no_email"]},
+            )
+            assert st_noemail == 403, st_noemail
+
+            # Owner Access JWT -> 200 on /, /app.css, /app.js, /api/state, /api/briefs/{id}
+            owner_hdrs = {**base_hdrs, "Cf-Access-Jwt-Assertion": tokens["owner"]}
+
+            # Read-only enforcement: POST / and POST /api/state -> 405
+            for path in ("/", "/api/state"):
+                st_post, post_hdrs, _ = raw_http_request(
+                    port, "POST", path, body=b"{}", headers=owner_hdrs
+                )
+                assert st_post == 405, (path, st_post)
+                assert "GET" in post_hdrs.get("allow", ""), post_hdrs
+
+            st_html, html_hdrs, html_bytes = raw_http_request(
+                port, "GET", "/", headers=owner_hdrs
+            )
+            assert st_html == 200, st_html
+            assert "Daybrief Inspector" in html_bytes.decode("utf-8")
+            csp = html_hdrs.get("content-security-policy", "")
+            assert "script-src 'self'" in csp, csp
+            assert "unsafe-inline" not in csp, csp
+            assert html_hdrs.get("x-content-type-options") == "nosniff", html_hdrs
+            assert html_hdrs.get("referrer-policy") == "no-referrer", html_hdrs
+            assert html_hdrs.get("cache-control") == "no-store", html_hdrs
+
+            st_css, _, css_bytes = raw_http_request(
+                port, "GET", "/app.css", headers=owner_hdrs
+            )
+            assert st_css == 200, st_css
+            assert b"--bg:" in css_bytes
+
+            st_js, _, js_bytes = raw_http_request(
+                port, "GET", "/app.js", headers=owner_hdrs
+            )
+            assert st_js == 200
+            js_text = js_bytes.decode("utf-8")
+            assert "innerHTML" not in js_text, "inspector JS must not use innerHTML"
+
+            st_state, state_hdrs, state_bytes = raw_http_request(
+                port, "GET", "/api/state", headers=owner_hdrs
+            )
+            assert st_state == 200, st_state
+            assert "script-src 'self'" in state_hdrs.get("content-security-policy", "")
+            state_text = state_bytes.decode("utf-8")
+            # Secret URL capability token & header must NEVER appear in API payload
+            assert secret_token not in state_text, "leaked secret URL token"
+            assert "TOP_SECRET_HEADER_999" not in state_text, "leaked secret header"
+            payload = json.loads(state_text)
+            assert payload["selected_brief"]["brief_id"] == brief_id
+            assert "deliver_verbatim_md" in payload["selected_brief"]
+            assert "producer_notes" in payload["selected_brief"]
+            assert "trace" in payload["selected_brief"]
+            assert len(payload["feedback"]) >= 1
+            assert len(payload["cooldowns"]) >= 1
+            assert len(payload["retro_runs"]) >= 1
+            assert payload["guidance"]["version"] >= 1
+            assert any(i["id"] == "private_cal" for i in payload["inputs"])
+            # Token usage captured from Gemini usageMetadata in both brief and run_attempts
+            usage = payload["selected_brief"]["producer_notes"].get("usage") or {}
+            assert usage.get("calls", 0) >= 1, usage
+            assert usage.get("prompt_tokens") == 4200, usage
+            assert usage.get("output_tokens") == 850, usage
+            assert usage.get("thought_tokens") == 310, usage
+            assert usage.get("total_tokens") == 5360, usage
+            ok_runs = [r for r in payload["run_attempts"] if r["status"] == "ready"]
+            assert len(ok_runs) >= 1, payload["run_attempts"]
+            assert ok_runs[0]["usage"]["total_tokens"] == 5360, ok_runs[0]
+            # Failed run attempt surfaced with redacted URL
+            err_runs = [r for r in payload["run_attempts"] if r["status"] == "error"]
+            assert len(err_runs) >= 1, payload["run_attempts"]
+            assert "HTTP 402" in (err_runs[0]["error"] or ""), err_runs[0]
+            assert "[redacted]" in (err_runs[0]["error"] or ""), err_runs[0]
+
+            # Rebuild endpoint: GET -> 405, missing CSRF header -> 403, cross-origin -> 403, valid -> 202
+            st_rb_get, rb_get_hdrs, _ = raw_http_request(
+                port, "GET", "/api/rebuild", headers=owner_hdrs
+            )
+            assert st_rb_get == 405, st_rb_get
+            assert rb_get_hdrs.get("allow") == "POST", rb_get_hdrs
+
+            st_rb_nocsrf, _, _ = raw_http_request(
+                port, "POST", "/api/rebuild", body=b"", headers=owner_hdrs
+            )
+            assert st_rb_nocsrf == 403, st_rb_nocsrf
+
+            st_rb_xorig, _, _ = raw_http_request(
+                port,
+                "POST",
+                "/api/rebuild",
+                body=b"",
+                headers={
+                    **owner_hdrs,
+                    "X-Daybrief-Action": "rebuild",
+                    "Origin": "https://evil.example",
+                },
+            )
+            assert st_rb_xorig == 403, st_rb_xorig
+
+            st_rb_xsite, _, _ = raw_http_request(
+                port,
+                "POST",
+                "/api/rebuild",
+                body=b"",
+                headers={
+                    **owner_hdrs,
+                    "X-Daybrief-Action": "rebuild",
+                    "Sec-Fetch-Site": "cross-site",
+                },
+            )
+            assert st_rb_xsite == 403, st_rb_xsite
+
+            st_rb_ok, _, rb_body = raw_http_request(
+                port,
+                "POST",
+                "/api/rebuild",
+                body=b"",
+                headers={
+                    **owner_hdrs,
+                    "X-Daybrief-Action": "rebuild",
+                    "Origin": "https://daybrief.example.test",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            )
+            assert st_rb_ok == 202, (st_rb_ok, rb_body)
+            rb_json = json.loads(rb_body)
+            assert rb_json["status"] == "started", rb_json
+            assert "rebuild" in payload, payload
+
+            # Specific brief lookup and 404
+            st_br, _, br_bytes = raw_http_request(
+                port, "GET", f"/api/briefs/{brief_id}", headers=owner_hdrs
+            )
+            assert st_br == 200, st_br
+            assert json.loads(br_bytes)["brief_id"] == brief_id
+            st_404, _, _ = raw_http_request(
+                port, "GET", "/api/briefs/DB-19990101-deadbe", headers=owner_hdrs
+            )
+            assert st_404 == 404, st_404
+
+            # /mcp still works with Bearer auth
+            st_mcp, _, _ = raw_http_request(
+                port,
+                "POST",
+                "/mcp",
+                body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode(),
+                headers={
+                    **base_hdrs,
+                    "Authorization": f"Bearer {bearer_secret}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                },
+            )
+            assert st_mcp == 200, st_mcp
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            jwks_srv.shutdown()
+            jwks_srv.server_close()
+    finally:
+        if orig_cfg is not None:
+            cfg_path.write_text(orig_cfg, encoding="utf-8")
+
+    return "inspector UI, strict Access email check, CSP, secret redaction, and run_attempts verified"
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="daybrief-test."))
     populated: tuple[Path, str, str, str] | None = None
@@ -4412,6 +4760,12 @@ def main() -> int:
         case(
             "gemini-4-hydrogen default, taskgo link retention, and verified inline Markdown link sanitization",
             lambda: test_hydrogen_default_and_inline_link_sanitization(tmp),
+        )
+        case(
+            "read-only web inspector UI, strict Access email allowlist, CSP, secret redaction, and run_attempts",
+            lambda: test_web_inspector_ui_and_run_attempts(
+                tmp, require_populated()[0], require_populated()[2]
+            ),
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
