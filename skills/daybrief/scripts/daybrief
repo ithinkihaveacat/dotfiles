@@ -994,6 +994,23 @@ def parse_and_sanitize_ics(
     }
     events: list[dict[str, Any]] = []
 
+    # First pass: index RECURRENCE-ID dates per UID across all VEVENTs
+    # (including STATUS:CANCELLED overrides) so master RRULE expansion
+    # suppresses overridden or cancelled occurrences.
+    overrides_by_uid: dict[str, set[datetime.date]] = {}
+    for props in raw_events:
+        ev_uid = ""
+        rec_prop: tuple[dict[str, str], str] | None = None
+        for name, params, val in props:
+            if name == "UID" and not ev_uid:
+                ev_uid = _unescape_ics(val.strip())
+            elif name == "RECURRENCE-ID" and rec_prop is None:
+                rec_prop = (params, val)
+        if ev_uid and rec_prop is not None:
+            with contextlib.suppress(ValueError):
+                rec_date, _, _ = _parse_ics_dt(rec_prop[1], rec_prop[0], tz)
+                overrides_by_uid.setdefault(ev_uid, set()).add(rec_date)
+
     for props in raw_events:
         prop_map: dict[str, tuple[dict[str, str], str]] = {}
         attendees: list[tuple[dict[str, str], str]] = []
@@ -1004,10 +1021,11 @@ def parse_and_sanitize_ics(
             elif name == "EXDATE":
                 for tok in val.split(","):
                     tok = tok.strip()
-                    if len(tok) >= 8 and tok[:8].isdigit():
-                        exdates.add(
-                            datetime.date(int(tok[0:4]), int(tok[4:6]), int(tok[6:8]))
-                        )
+                    if not tok:
+                        continue
+                    with contextlib.suppress(ValueError):
+                        ex_date, _, _ = _parse_ics_dt(tok, params, tz)
+                        exdates.add(ex_date)
             elif name not in prop_map:
                 prop_map[name] = (params, val)
 
@@ -1074,8 +1092,13 @@ def parse_and_sanitize_ics(
         horizon = win_allday_end if all_day else win_regular_end
         occ_dates: list[datetime.date]
         if "RRULE" in prop_map:
+            rrule_exdates = (
+                exdates | overrides_by_uid.get(uid, set())
+                if uid and "RECURRENCE-ID" not in prop_map
+                else exdates
+            )
             occ_dates = _expand_rrule_dates(
-                start_date, prop_map["RRULE"][1], exdates, win_start, horizon
+                start_date, prop_map["RRULE"][1], rrule_exdates, win_start, horizon
             )
         elif win_start <= start_date <= horizon and start_date not in exdates:
             occ_dates = [start_date]
