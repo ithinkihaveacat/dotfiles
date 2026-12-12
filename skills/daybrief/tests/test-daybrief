@@ -857,6 +857,107 @@ def test_ics_recurrence_id_and_exdate_timezones(tmp: Path) -> str:
     return "edited/cancelled/moved RECURRENCE-ID suppressed master RRULE; UTC & TZID EXDATE converted to local date"
 
 
+def test_ics_library_dst_valarm_and_rrule_edge_cases(tmp: Path) -> str:
+    store = tmp / "ics-edge-store"
+    # Ref date 2026-06-01 (BST, UTC+1); window [2026-05-31, 2026-06-22].
+    ref_date = "2026-06-01"
+    ics_lines = (
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Synthetic//Daybrief ICS Edge Test//EN",
+        # 1. Winter GMT weekly series expanded into June BST, with DURATION and VALARM
+        "BEGIN:VEVENT",
+        "UID:dst-weekly@example.test",
+        "ORGANIZER:mailto:alice@example.test",
+        "DTSTART;TZID=Europe/London:20260109T090000",
+        "DURATION:PT45M",
+        "RRULE:FREQ=WEEKLY;BYDAY=FR",
+        "SUMMARY:Weekly engineering sync",
+        "DESCRIPTION:Agenda item one",
+        "BEGIN:VALARM",
+        "ACTION:EMAIL",
+        "DESCRIPTION:VALARM_LEAK_CANARY",
+        "ATTENDEE;PARTSTAT=DECLINED:mailto:alice@example.test",
+        "END:VALARM",
+        "END:VEVENT",
+        # 2. Monthly ordinal BYDAY=2TU (2nd Tuesday of June 2026 is 2026-06-09)
+        "BEGIN:VEVENT",
+        "UID:monthly-2tu@example.test",
+        "ORGANIZER:mailto:alice@example.test",
+        "DTSTART;TZID=Europe/London:20260113T100000",
+        "DTEND;TZID=Europe/London:20260113T110000",
+        "RRULE:FREQ=MONTHLY;BYDAY=2TU",
+        "SUMMARY:Second Tuesday review",
+        "END:VEVENT",
+        # 3. Monthly on the 31st (May 31 is in window [2026-05-31, 2026-06-22])
+        "BEGIN:VEVENT",
+        "UID:monthly-31@example.test",
+        "ORGANIZER:mailto:alice@example.test",
+        "DTSTART;TZID=Europe/London:20260131T160000",
+        "DTEND;TZID=Europe/London:20260131T163000",
+        "RRULE:FREQ=MONTHLY;BYMONTHDAY=31",
+        "SUMMARY:Month-end 31st check",
+        "END:VEVENT",
+        # 4. Windows TZID (GMT Standard Time -> Europe/London BST +01:00 in June)
+        "BEGIN:VEVENT",
+        "UID:win-tz@example.test",
+        "ORGANIZER:mailto:alice@example.test",
+        "DTSTART;TZID=GMT Standard Time:20260615T140000",
+        "DTEND;TZID=GMT Standard Time:20260615T150000",
+        "SUMMARY:Outlook Windows TZ meeting",
+        "END:VEVENT",
+        "END:VCALENDAR",
+        "",
+    )
+    ics_file = tmp / "edge.ics"
+    ics_file.write_text("\r\n".join(ics_lines), encoding="utf-8")
+
+    write_store_config(
+        store,
+        [
+            {
+                "id": "edge-cal",
+                "kind": "ics",
+                "label": "Work",
+                "path": str(ics_file),
+                "trust": "invite_filtered",
+                "description": "Synthetic ICS library edge cases.",
+            }
+        ],
+        owner_emails=["alice@example.test"],
+        timezone="Europe/London",
+    )
+    env = clean_env(tmp, DAYBRIEF_DIR=str(store))
+    proc = run_cli(
+        ["--dir", str(store), "collect", "--date", ref_date, "--json"], env=env
+    )
+    snap = json.loads(proc.stdout)
+    cal = snap["sources"]["calendar"]
+    assert cal["available"] is True
+    events = cal["events"]
+
+    weekly = [e for e in events if e["summary"] == "Weekly engineering sync"]
+    assert [e["date"] for e in weekly] == [
+        "2026-06-05",
+        "2026-06-12",
+        "2026-06-19",
+    ], weekly
+    assert weekly[0]["start"] == "2026-06-05T09:00+01:00", weekly[0]
+    assert weekly[0]["end"] == "2026-06-05T09:45+01:00", weekly[0]
+    assert "VALARM_LEAK_CANARY" not in (weekly[0].get("description") or ""), weekly[0]
+
+    second_tu = [e["date"] for e in events if e["summary"] == "Second Tuesday review"]
+    assert second_tu == ["2026-06-09"], second_tu
+
+    day31 = [e["date"] for e in events if e["summary"] == "Month-end 31st check"]
+    assert day31 == ["2026-05-31"], day31
+
+    win_ev = next(e for e in events if e["summary"] == "Outlook Windows TZ meeting")
+    assert win_ev["start"] == "2026-06-15T14:00+01:00", win_ev
+    assert win_ev["end"] == "2026-06-15T15:00+01:00", win_ev
+    return "DST BST offset, DURATION, VALARM isolation, BYDAY=2TU, day 31, and Windows TZID verified"
+
+
 def test_readonly_sources_and_boundaries(tmp: Path) -> str:
     cli = load_cli()
     ref_date = datetime.date(2026, 11, 28)
@@ -4806,6 +4907,10 @@ def main() -> int:
         case(
             "Stage 1 .ics RECURRENCE-ID overrides/cancellations and timezone-aware EXDATE",
             lambda: test_ics_recurrence_id_and_exdate_timezones(tmp),
+        )
+        case(
+            "Stage 1 .ics DST offsets, DURATION, VALARM isolation, BYDAY=2TU, day 31, Windows TZID",
+            lambda: test_ics_library_dst_valarm_and_rrule_edge_cases(tmp),
         )
         case(
             "read-only Chalk/Pinboard adapters and safe_read_source_file boundaries",
