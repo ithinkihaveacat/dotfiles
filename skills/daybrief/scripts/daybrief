@@ -4266,6 +4266,7 @@ class Store:
         self.config_path = resolve_config_path(self.root, config_path)
         self.db_path = self.root / "memory.db"
         self.lock_path = self.root / ".lock"
+        self._ensured = False
 
     @staticmethod
     def _ensure_private_mode(path: Path, new_mode: int, *, created: bool) -> None:
@@ -4429,6 +4430,7 @@ class Store:
             finally:
                 conn.close()
             self._ensure_private_mode(self.db_path, 0o600, created=db_created)
+            self._ensured = True
 
             return {
                 "dir": str(self.root),
@@ -4436,6 +4438,22 @@ class Store:
                 "constitution_sha": self.constitution_sha()[:12],
                 "guidance_version": self.guidance_version(),
             }
+
+    def _ensure_initialized(self) -> None:
+        if (
+            self._ensured
+            and self.db_path.is_file()
+            and self.constitution_path.is_file()
+            and self.guidance_path.is_file()
+        ):
+            return
+        self.ensure()
+
+    def _read_constitution(self) -> tuple[str, str]:
+        if not self.constitution_path.is_file():
+            return DEFAULT_CONSTITUTION, sha256_text(DEFAULT_CONSTITUTION)
+        raw = self.constitution_path.read_bytes()
+        return raw.decode("utf-8"), sha256_bytes(raw)
 
     def constitution_text(self) -> str:
         if not self.constitution_path.is_file():
@@ -4541,11 +4559,17 @@ class Store:
         return updated
 
     def collect(
-        self, *, ref_date_str: str | None = None, pull: bool = False
+        self,
+        *,
+        ref_date_str: str | None = None,
+        pull: bool = False,
+        _cfg: SourceConfig | None = None,
+        _brands_out: list[str] | None = None,
+        _hashes_out: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        self.ensure()
+        self._ensure_initialized()
         pulled = self.pull_managed_mirrors() if pull else []
-        cfg = load_config(self.root, self.explicit_config)
+        cfg = _cfg if _cfg is not None else load_config(self.root, self.explicit_config)
         tz = ZoneInfo(cfg.timezone)
         ref_date = (
             datetime.date.fromisoformat(ref_date_str)
@@ -4554,6 +4578,8 @@ class Store:
         )
 
         brands, skills_info = extract_profile_brands(cfg.private_skills)
+        if _brands_out is not None:
+            _brands_out.extend(brands)
         taskgo_info = (
             collect_taskgo(cfg.taskgo_root, ref_date)
             if cfg.taskgo_root
@@ -4599,6 +4625,8 @@ class Store:
             "weather": weather_info,
         }
         cur_hashes = extract_entity_hashes(sources_dict)
+        if _hashes_out is not None:
+            _hashes_out.update(cur_hashes)
 
         with self._locked(exclusive=False):
             conn = self._connect()
@@ -4713,7 +4741,7 @@ class Store:
         dry_run: bool = False,
     ) -> dict[str, Any]:
         editor = backend or EditorBackend()
-        self.ensure()
+        self._ensure_initialized()
         started_at = utc_iso()
         started_mono = time.monotonic()
         brief_date = ref_date_str or utc_now().date().isoformat()
@@ -4722,15 +4750,21 @@ class Store:
         sources_summary: dict[str, Any] = {}
 
         try:
-            before_const_sha = self.constitution_sha()
-            constitution = self.constitution_text()
+            constitution, before_const_sha = self._read_constitution()
             guidance = self.guidance_text()
             g_version = self.guidance_version()
             cfg = load_config(self.root, self.explicit_config)
             chosen_model = resolve_model(model, cfg.model)
-            brands, _ = extract_profile_brands(cfg.private_skills)
 
-            snapshot = self.collect(ref_date_str=ref_date_str, pull=pull)
+            brands: list[str] = []
+            entity_hashes: dict[str, dict[str, Any]] = {}
+            snapshot = self.collect(
+                ref_date_str=ref_date_str,
+                pull=pull,
+                _cfg=cfg,
+                _brands_out=brands,
+                _hashes_out=entity_hashes,
+            )
             brief_date = snapshot["date"]
             sources_summary = summarize_sources_for_run(snapshot.get("sources") or {})
 
@@ -4787,7 +4821,6 @@ class Store:
             }
 
             if not dry_run:
-                entity_hashes = extract_entity_hashes(snapshot["sources"])
                 stage1_summary = build_stage1_snapshot_summary(snapshot)
                 suppressed_until = (
                     datetime.date.fromisoformat(brief_date)
@@ -4909,7 +4942,7 @@ class Store:
         item_id: str | None = None,
         include_backstage: bool = True,
     ) -> dict[str, Any]:
-        self.ensure()
+        self._ensure_initialized()
         with self._locked(exclusive=False):
             conn = self._connect()
             try:
@@ -4981,7 +5014,7 @@ class Store:
         return out
 
     def list_briefs(self, *, limit: int = 10) -> list[dict[str, Any]]:
-        self.ensure()
+        self._ensure_initialized()
         cap = max(1, min(50, int(limit)))
         with self._locked(exclusive=False):
             conn = self._connect()
@@ -5048,7 +5081,7 @@ class Store:
 
     def get_brief_detail(self, brief_id: str) -> dict[str, Any]:
         """Return full stored briefing detail (including trace) for the web inspector."""
-        self.ensure()
+        self._ensure_initialized()
         with self._locked(exclusive=False):
             conn = self._connect()
             try:
@@ -5081,7 +5114,7 @@ class Store:
         feedback_limit: int = 100,
     ) -> dict[str, Any]:
         """Return a read-only, secret-redacted state snapshot for the web inspector."""
-        self.ensure()
+        self._ensure_initialized()
         cfg: SourceConfig | None = None
         config_error: str | None = None
         try:
@@ -5095,8 +5128,8 @@ class Store:
         except Exception:
             today_str = utc_now().date().isoformat()
 
-        constitution_md = self.constitution_text()
-        constitution_sha = self.constitution_sha()[:12]
+        constitution_md, constitution_sha_full = self._read_constitution()
+        constitution_sha = constitution_sha_full[:12]
         guidance_error: str | None = None
         try:
             guidance_md = self.guidance_text()
@@ -5279,7 +5312,7 @@ class Store:
         if kind not in FEEDBACK_KINDS:
             raise Error(f"invalid feedback kind: {kind}")
         days = max(1, min(365, int(snooze_days)))
-        self.ensure()
+        self._ensure_initialized()
         stamp = utc_iso()
         snoozed_key: str | None = None
 
@@ -5348,7 +5381,7 @@ class Store:
         }
 
     def rollback_guidance(self) -> dict[str, Any]:
-        self.ensure()
+        self._ensure_initialized()
         with self._locked(exclusive=True):
             versions = self._guidance_versions()
             if len(versions) < 2:
@@ -5374,10 +5407,9 @@ class Store:
         model: str | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        self.ensure()
+        self._ensure_initialized()
         window = max(1, min(90, int(days)))
-        before_const_sha = self.constitution_sha()
-        constitution = self.constitution_text()
+        constitution, before_const_sha = self._read_constitution()
         cur_guidance = self.guidance_text()
         from_ver = self.guidance_version()
         cutoff = (utc_now().date() - datetime.timedelta(days=window)).isoformat()
