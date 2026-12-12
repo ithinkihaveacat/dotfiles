@@ -1,7 +1,10 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11,<3.15"
-# dependencies = []
+# dependencies = [
+#     "icalendar==7.3.2",
+#     "recurring-ical-events==3.8.2",
+# ]
 # ///
 # Tests: skills/daybrief/tests/test-daybrief
 """Generate, inspect, and manage context-aware Daybrief morning briefings."""
@@ -151,16 +154,6 @@ WMO_WEATHER = {
     81: "Mod. showers",
     82: "Heavy showers",
     95: "Thunderstorm",
-}
-
-WEEKDAY_MAP = {
-    "MO": 0,
-    "TU": 1,
-    "WE": 2,
-    "TH": 3,
-    "FR": 4,
-    "SA": 5,
-    "SU": 6,
 }
 
 PRESENTER_RULES = (
@@ -781,78 +774,35 @@ def fetch_cached_bytes(
 # --- iCalendar (.ics) Parser & Upstream Prompt-Injection Sanitizer -----------
 
 
-def _unfold_ics(text: str) -> list[str]:
-    unfolded = re.sub(r"\r?\n[ \t]", "", text)
-    return [line for line in re.split(r"\r?\n", unfolded) if line.strip()]
+def _import_ics_libs() -> tuple[Any, Any]:
+    """Import pinned iCalendar libraries lazily so daybrief-mcp stays decoupled."""
+    import icalendar
+    import recurring_ical_events
+
+    return icalendar, recurring_ical_events
 
 
-def _unescape_ics(val: str) -> str:
-    out: list[str] = []
-    i = 0
-    n = len(val)
-    while i < n:
-        if val[i] == "\\" and i + 1 < n:
-            nxt = val[i + 1]
-            if nxt in ("n", "N"):
-                out.append("\n")
-            elif nxt in ("\\", ";", ","):
-                out.append(nxt)
-            else:
-                out.append(nxt)
-            i += 2
-        else:
-            out.append(val[i])
-            i += 1
-    return "".join(out)
+def _ical_text(component: Any, prop: str, default: str = "") -> str:
+    val = component.get(prop)
+    if val is None:
+        return default
+    return str(val)
 
 
-def _parse_ics_prop(line: str) -> tuple[str, dict[str, str], str]:
-    if ":" not in line:
-        return line.upper(), {}, ""
-    # Split on first ':' outside double quotes.
-    in_quotes = False
-    colon_idx = -1
-    for idx, ch in enumerate(line):
-        if ch == '"':
-            in_quotes = not in_quotes
-        elif ch == ":" and not in_quotes:
-            colon_idx = idx
-            break
-    if colon_idx < 0:
-        return line.upper(), {}, ""
-    left, raw_val = line[:colon_idx], line[colon_idx + 1 :]
-    parts = left.split(";")
-    name = parts[0].strip().upper()
-    params: dict[str, str] = {}
-    for param in parts[1:]:
-        if "=" in param:
-            k, v = param.split("=", 1)
-            params[k.strip().upper()] = v.strip().strip('"')
-    return name, params, raw_val
-
-
-def _parse_ics_dt(
-    raw: str, params: dict[str, str], default_tz: ZoneInfo
-) -> tuple[datetime.date, str | None, bool]:
-    """Return (local_date, iso_start_or_date, is_all_day)."""
-    val = raw.strip()
-    if params.get("VALUE") == "DATE" or re.fullmatch(r"\d{8}", val):
-        d = datetime.date(int(val[0:4]), int(val[4:6]), int(val[6:8]))
-        return d, d.isoformat(), True
-
-    tz = default_tz
-    tzid = params.get("TZID")
-    if tzid:
-        with contextlib.suppress(ZoneInfoNotFoundError):
-            tz = ZoneInfo(tzid)
-
-    is_utc = val.endswith("Z")
-    clean = val.rstrip("Z")
-    dt = datetime.datetime.strptime(clean[:15], "%Y%m%dT%H%M%S").replace(
-        tzinfo=datetime.UTC if is_utc else tz
-    )
-    dt = dt.astimezone(default_tz)
-    return dt.date(), dt.isoformat(timespec="minutes"), False
+def _normalize_ical_dt(
+    raw: Any, default_tz: ZoneInfo
+) -> tuple[datetime.date, str, bool]:
+    """Convert an icalendar decoded date/datetime to (local_date, iso_repr, is_all_day)."""
+    if isinstance(raw, datetime.datetime):
+        dt = (
+            raw.replace(tzinfo=default_tz)
+            if raw.tzinfo is None
+            else raw.astimezone(default_tz)
+        )
+        return dt.date(), dt.isoformat(timespec="minutes"), False
+    if isinstance(raw, datetime.date):
+        return raw, raw.isoformat(), True
+    raise ValueError(f"unsupported iCalendar temporal value: {type(raw).__name__}")
 
 
 def _clean_plain_text(raw: str, max_chars: int, *, strip_urls: bool = False) -> str:
@@ -869,88 +819,6 @@ def _clean_plain_text(raw: str, max_chars: int, *, strip_urls: bool = False) -> 
     return text
 
 
-def _expand_rrule_dates(
-    start_date: datetime.date,
-    rrule_raw: str,
-    exdates: set[datetime.date],
-    window_start: datetime.date,
-    window_end: datetime.date,
-) -> list[datetime.date]:
-    rules: dict[str, str] = {}
-    for part in rrule_raw.split(";"):
-        if "=" in part:
-            k, v = part.split("=", 1)
-            rules[k.strip().upper()] = v.strip().upper()
-    freq = rules.get("FREQ", "")
-    interval = max(1, int(rules.get("INTERVAL", "1") or "1"))
-    count_limit = (
-        int(rules["COUNT"]) if "COUNT" in rules and rules["COUNT"].isdigit() else None
-    )
-    until_date: datetime.date | None = None
-    if "UNTIL" in rules and len(rules["UNTIL"]) >= 8:
-        u = rules["UNTIL"][:8]
-        if u.isdigit():
-            until_date = datetime.date(int(u[0:4]), int(u[4:6]), int(u[6:8]))
-
-    byday_nums: set[int] = set()
-    if "BYDAY" in rules:
-        for token in rules["BYDAY"].split(","):
-            code = token[-2:]
-            if code in WEEKDAY_MAP:
-                byday_nums.add(WEEKDAY_MAP[code])
-
-    results: list[datetime.date] = []
-    emitted = 0
-    cur = start_date
-    steps = 0
-    while cur <= window_end and steps < 2000:
-        steps += 1
-        if until_date and cur > until_date:
-            break
-        if freq == "WEEKLY" and byday_nums:
-            week_monday = cur - datetime.timedelta(days=cur.weekday())
-            for wd in sorted(byday_nums):
-                cand = week_monday + datetime.timedelta(days=wd)
-                if cand < start_date:
-                    continue
-                if until_date and cand > until_date:
-                    break
-                emitted += 1
-                if cand not in exdates and window_start <= cand <= window_end:
-                    results.append(cand)
-                if count_limit and emitted >= count_limit:
-                    return results
-            cur = week_monday + datetime.timedelta(days=7 * interval)
-            continue
-
-        emitted += 1
-        if cur not in exdates and window_start <= cur <= window_end:
-            results.append(cur)
-        if count_limit and emitted >= count_limit:
-            break
-
-        if freq == "DAILY":
-            cur += datetime.timedelta(days=interval)
-        elif freq == "WEEKLY":
-            cur += datetime.timedelta(days=7 * interval)
-        elif freq == "MONTHLY":
-            month_idx = (cur.year * 12 + (cur.month - 1)) + interval
-            y, m = divmod(month_idx, 12)
-            m += 1
-            day = min(start_date.day, 28)
-            cur = datetime.date(y, m, day)
-        elif freq == "YEARLY":
-            try:
-                cur = datetime.date(
-                    cur.year + interval, start_date.month, start_date.day
-                )
-            except ValueError:
-                cur = datetime.date(cur.year + interval, start_date.month, 28)
-        else:
-            break
-    return results
-
-
 def parse_and_sanitize_ics(
     ics_text: str,
     *,
@@ -961,32 +829,23 @@ def parse_and_sanitize_ics(
     explicit_label: bool = False,
     feed_trust: str = "invite_filtered",
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Parse RFC 5545 VEVENTs and enforce upstream prompt-injection sanitization."""
-    lines = _unfold_ics(ics_text)
-    raw_events: list[list[tuple[str, dict[str, str], str]]] = []
-    current: list[tuple[str, dict[str, str], str]] | None = None
-    cal_name = ""
-    for line in lines:
-        name, params, val = _parse_ics_prop(line)
-        if name == "BEGIN" and val.strip().upper() == "VEVENT":
-            current = []
-        elif name == "END" and val.strip().upper() == "VEVENT":
-            if current is not None:
-                raw_events.append(current)
-            current = None
-        elif current is not None:
-            current.append((name, params, val))
-        elif name == "X-WR-CALNAME" and not cal_name:
-            cal_name = _clean_plain_text(_unescape_ics(val), 40)
+    """Parse RFC 5545 VEVENTs via icalendar + recurring-ical-events and sanitize."""
+    icalendar, recurring_ical_events = _import_ics_libs()
+    try:
+        cal = icalendar.Calendar.from_ical(ics_text)
+    except Exception as exc:
+        raise Error(f"invalid .ics feed ({source_label}): {exc}") from exc
 
+    cal_name = _clean_plain_text(_ical_text(cal, "X-WR-CALNAME"), 40)
     effective_label = source_label if (explicit_label or not cal_name) else cal_name
 
     win_start = ref_date - datetime.timedelta(days=1)
     win_regular_end = ref_date + datetime.timedelta(days=21)
     win_allday_end = ref_date + datetime.timedelta(days=45)
 
+    raw_vevent_count = sum(1 for _ in cal.walk("VEVENT"))
     stats = {
-        "parsed_vevents": len(raw_events),
+        "parsed_vevents": raw_vevent_count,
         "dropped_cancelled": 0,
         "dropped_unaccepted_external": 0,
         "sanitized_external": 0,
@@ -994,68 +853,70 @@ def parse_and_sanitize_ics(
     }
     events: list[dict[str, Any]] = []
 
-    # First pass: index RECURRENCE-ID dates per UID across all VEVENTs
-    # (including STATUS:CANCELLED overrides) so master RRULE expansion
-    # suppresses overridden or cancelled occurrences.
-    overrides_by_uid: dict[str, set[datetime.date]] = {}
-    for props in raw_events:
-        ev_uid = ""
-        rec_prop: tuple[dict[str, str], str] | None = None
-        for name, params, val in props:
-            if name == "UID" and not ev_uid:
-                ev_uid = _unescape_ics(val.strip())
-            elif name == "RECURRENCE-ID" and rec_prop is None:
-                rec_prop = (params, val)
-        if ev_uid and rec_prop is not None:
-            with contextlib.suppress(ValueError):
-                rec_date, _, _ = _parse_ics_dt(rec_prop[1], rec_prop[0], tz)
-                overrides_by_uid.setdefault(ev_uid, set()).add(rec_date)
+    win_start_dt = datetime.datetime(
+        win_start.year, win_start.month, win_start.day, 0, 0, tzinfo=tz
+    )
+    win_end_dt = datetime.datetime(
+        win_allday_end.year,
+        win_allday_end.month,
+        win_allday_end.day,
+        23,
+        59,
+        59,
+        tzinfo=tz,
+    )
+    expanded = recurring_ical_events.of(
+        cal, keep_recurrence_attributes=True, skip_bad_series=True
+    ).between(win_start_dt, win_end_dt)
 
-    for props in raw_events:
-        prop_map: dict[str, tuple[dict[str, str], str]] = {}
-        attendees: list[tuple[dict[str, str], str]] = []
-        exdates: set[datetime.date] = set()
-        for name, params, val in props:
-            if name == "ATTENDEE":
-                attendees.append((params, val))
-            elif name == "EXDATE":
-                for tok in val.split(","):
-                    tok = tok.strip()
-                    if not tok:
-                        continue
-                    with contextlib.suppress(ValueError):
-                        ex_date, _, _ = _parse_ics_dt(tok, params, tz)
-                        exdates.add(ex_date)
-            elif name not in prop_map:
-                prop_map[name] = (params, val)
-
-        status = prop_map.get("STATUS", ({}, ""))[1].strip().upper()
+    for ev in expanded:
+        status = _ical_text(ev, "STATUS").strip().upper()
         if status == "CANCELLED":
             stats["dropped_cancelled"] += 1
             continue
 
-        if "DTSTART" not in prop_map:
+        if "DTSTART" not in ev:
             continue
-        dt_params, dt_val = prop_map["DTSTART"]
         try:
-            start_date, start_repr, all_day = _parse_ics_dt(dt_val, dt_params, tz)
-        except ValueError:
+            start_raw = ev.decoded("DTSTART")
+            start_date, start_repr, all_day = _normalize_ical_dt(start_raw, tz)
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        horizon = win_allday_end if all_day else win_regular_end
+        if not (win_start <= start_date <= horizon):
             continue
 
         end_repr: str | None = None
-        if "DTEND" in prop_map:
-            with contextlib.suppress(ValueError):
-                _, end_repr, _ = _parse_ics_dt(
-                    prop_map["DTEND"][1], prop_map["DTEND"][0], tz
-                )
+        if "DTEND" in ev:
+            with contextlib.suppress(Exception):
+                _, cand_end, _ = _normalize_ical_dt(ev.decoded("DTEND"), tz)
+                if cand_end != start_repr:
+                    end_repr = cand_end
+        elif "DURATION" in ev:
+            with contextlib.suppress(Exception):
+                dur = ev.decoded("DURATION")
+                if isinstance(dur, datetime.timedelta):
+                    _, cand_end, _ = _normalize_ical_dt(start_raw + dur, tz)
+                    if cand_end != start_repr:
+                        end_repr = cand_end
 
-        org_raw = prop_map.get("ORGANIZER", ({}, ""))[1].strip().lower()
+        org_raw = _ical_text(ev, "ORGANIZER").strip().lower()
         org_email = org_raw.removeprefix("mailto:").strip()
+        raw_att = ev.get("ATTENDEE")
+        if raw_att is None:
+            attendees: list[Any] = []
+        elif isinstance(raw_att, list):
+            attendees = raw_att
+        else:
+            attendees = [raw_att]
         owner_partstats = [
-            p.get("PARTSTAT", "").upper()
-            for p, v in attendees
+            str(att.params.get("PARTSTAT", "")).strip().upper()
+            if hasattr(att, "params")
+            else ""
+            for att in attendees
             if not owner_emails
-            or v.strip().lower().removeprefix("mailto:") in owner_emails
+            or str(att).strip().lower().removeprefix("mailto:") in owner_emails
         ]
         if feed_trust == "curated":
             if any(ps == "DECLINED" for ps in owner_partstats):
@@ -1073,10 +934,10 @@ def parse_and_sanitize_ics(
                 stats["dropped_unaccepted_external"] += 1
                 continue
 
-        uid = _unescape_ics(prop_map.get("UID", ({}, ""))[1].strip())
-        raw_summary = _unescape_ics(prop_map.get("SUMMARY", ({}, "(Untitled)"))[1])
-        raw_loc = _unescape_ics(prop_map.get("LOCATION", ({}, ""))[1])
-        raw_desc = _unescape_ics(prop_map.get("DESCRIPTION", ({}, ""))[1])
+        uid = _ical_text(ev, "UID").strip()
+        raw_summary = _ical_text(ev, "SUMMARY", "(Untitled)")
+        raw_loc = _ical_text(ev, "LOCATION")
+        raw_desc = _ical_text(ev, "DESCRIPTION")
 
         if trusted:
             summary = _clean_plain_text(raw_summary, 140, strip_urls=False)
@@ -1089,47 +950,26 @@ def parse_and_sanitize_ics(
             description = ""
             sanitized = True
 
-        horizon = win_allday_end if all_day else win_regular_end
-        occ_dates: list[datetime.date]
-        if "RRULE" in prop_map:
-            rrule_exdates = (
-                exdates | overrides_by_uid.get(uid, set())
-                if uid and "RECURRENCE-ID" not in prop_map
-                else exdates
-            )
-            occ_dates = _expand_rrule_dates(
-                start_date, prop_map["RRULE"][1], rrule_exdates, win_start, horizon
-            )
-        elif win_start <= start_date <= horizon and start_date not in exdates:
-            occ_dates = [start_date]
-        else:
-            occ_dates = []
-
-        for occ_date in occ_dates:
-            if sanitized:
-                stats["sanitized_external"] += 1
-            stats["included"] += 1
-            time_suffix = ""
-            if not all_day and start_repr and "T" in start_repr:
-                time_suffix = "T" + start_repr.split("T", 1)[1]
-            occ_start = occ_date.isoformat() + time_suffix
-            event_rec: dict[str, Any] = {
-                "uid_hash": sha256_text(f"{effective_label}:{uid}:{occ_start}")[:12],
-                "date": occ_date.isoformat(),
-                "start": occ_start,
-                "all_day": all_day,
-                "summary": summary or "(Event)",
-                "trusted_organizer": trusted,
-                "sanitized_external": sanitized,
-                "source": effective_label,
-            }
-            if end_repr and occ_date == start_date:
-                event_rec["end"] = end_repr
-            if location:
-                event_rec["location"] = location
-            if description:
-                event_rec["description"] = description
-            events.append(event_rec)
+        if sanitized:
+            stats["sanitized_external"] += 1
+        stats["included"] += 1
+        event_rec: dict[str, Any] = {
+            "uid_hash": sha256_text(f"{effective_label}:{uid}:{start_repr}")[:12],
+            "date": start_date.isoformat(),
+            "start": start_repr,
+            "all_day": all_day,
+            "summary": summary or "(Event)",
+            "trusted_organizer": trusted,
+            "sanitized_external": sanitized,
+            "source": effective_label,
+        }
+        if end_repr:
+            event_rec["end"] = end_repr
+        if location:
+            event_rec["location"] = location
+        if description:
+            event_rec["description"] = description
+        events.append(event_rec)
 
     events.sort(key=lambda e: (e["date"], "" if e["all_day"] else e["start"]))
     return events, stats
@@ -2189,21 +2029,14 @@ def parse_and_sanitize_tripit_ics(
     tz: ZoneInfo,
     source_label: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
-    """Parse TripIt .ics into upcoming (+365d) and compact past (-18m) trips."""
-    lines = _unfold_ics(ics_text)
-    raw_events: list[list[tuple[str, dict[str, str], str]]] = []
-    current: list[tuple[str, dict[str, str], str]] | None = None
-    for line in lines:
-        name, params, val = _parse_ics_prop(line)
-        if name == "BEGIN" and val.strip().upper() == "VEVENT":
-            current = []
-        elif name == "END" and val.strip().upper() == "VEVENT":
-            if current is not None:
-                raw_events.append(current)
-            current = None
-        elif current is not None:
-            current.append((name, params, val))
+    """Parse TripIt .ics via icalendar into upcoming (+365d) and compact past (-18m) trips."""
+    icalendar, _ = _import_ics_libs()
+    try:
+        cal = icalendar.Calendar.from_ical(ics_text)
+    except Exception as exc:
+        raise Error(f"invalid TripIt .ics feed ({source_label}): {exc}") from exc
 
+    raw_events = list(cal.walk("VEVENT"))
     past_floor = ref_date - datetime.timedelta(days=548)
     future_ceil = ref_date + datetime.timedelta(days=365)
     stats = {
@@ -2216,37 +2049,35 @@ def parse_and_sanitize_tripit_ics(
     upcoming: list[dict[str, Any]] = []
     past: list[dict[str, Any]] = []
 
-    for props in raw_events:
-        prop_map: dict[str, tuple[dict[str, str], str]] = {}
-        for name, params, val in props:
-            if name not in prop_map:
-                prop_map[name] = (params, val)
-        if prop_map.get("STATUS", ({}, ""))[1].strip().upper() == "CANCELLED":
+    for ev in raw_events:
+        if _ical_text(ev, "STATUS").strip().upper() == "CANCELLED":
             stats["dropped_cancelled"] += 1
             continue
-        if "DTSTART" not in prop_map:
+        if "DTSTART" not in ev:
             continue
         try:
-            start_date, start_repr, all_day = _parse_ics_dt(
-                prop_map["DTSTART"][1], prop_map["DTSTART"][0], tz
-            )
-        except ValueError:
+            start_raw = ev.decoded("DTSTART")
+            start_date, start_repr, all_day = _normalize_ical_dt(start_raw, tz)
+        except (KeyError, TypeError, ValueError):
             continue
         if start_date < past_floor or start_date > future_ceil:
             continue
 
         end_repr: str | None = None
         end_date = start_date
-        if "DTEND" in prop_map:
-            with contextlib.suppress(ValueError):
-                end_date, end_repr, _ = _parse_ics_dt(
-                    prop_map["DTEND"][1], prop_map["DTEND"][0], tz
-                )
+        if "DTEND" in ev:
+            with contextlib.suppress(Exception):
+                end_date, end_repr, _ = _normalize_ical_dt(ev.decoded("DTEND"), tz)
+        elif "DURATION" in ev:
+            with contextlib.suppress(Exception):
+                dur = ev.decoded("DURATION")
+                if isinstance(dur, datetime.timedelta):
+                    end_date, end_repr, _ = _normalize_ical_dt(start_raw + dur, tz)
 
-        uid = _unescape_ics(prop_map.get("UID", ({}, ""))[1].strip())
-        raw_sum = _unescape_ics(prop_map.get("SUMMARY", ({}, "(Trip item)"))[1])
-        raw_loc = _unescape_ics(prop_map.get("LOCATION", ({}, ""))[1])
-        raw_desc = _unescape_ics(prop_map.get("DESCRIPTION", ({}, ""))[1])
+        uid = _ical_text(ev, "UID").strip()
+        raw_sum = _ical_text(ev, "SUMMARY", "(Trip item)")
+        raw_loc = _ical_text(ev, "LOCATION")
+        raw_desc = _ical_text(ev, "DESCRIPTION")
 
         summary, s_sum = sanitize_tripit_text(raw_sum, 140)
         location, s_loc = sanitize_tripit_text(raw_loc, 120)
@@ -2266,7 +2097,7 @@ def parse_and_sanitize_tripit_ics(
                 "summary": summary or "(Trip item)",
                 "source": source_label,
             }
-            if end_repr:
+            if end_repr and end_repr != start_repr:
                 rec["end"] = end_repr
             if location:
                 rec["location"] = location
