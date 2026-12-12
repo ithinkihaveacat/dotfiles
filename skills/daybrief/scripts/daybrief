@@ -843,12 +843,38 @@ def parse_and_sanitize_ics(
     win_regular_end = ref_date + datetime.timedelta(days=21)
     win_allday_end = ref_date + datetime.timedelta(days=45)
 
-    raw_vevent_count = sum(1 for _ in cal.walk("VEVENT"))
+    raw_vevents = list(cal.walk("VEVENT"))
+    rrule_uids = {
+        _ical_text(raw_ev, "UID").strip()
+        for raw_ev in raw_vevents
+        if "RRULE" in raw_ev and _ical_text(raw_ev, "UID").strip()
+    }
+    override_instances: set[tuple[str, str]] = set()
+    suppressed_by_rec_id = 0
+    for raw_ev in raw_vevents:
+        if "RECURRENCE-ID" not in raw_ev:
+            continue
+        rec_uid = _ical_text(raw_ev, "UID").strip()
+        if not rec_uid:
+            continue
+        with contextlib.suppress(Exception):
+            rec_date, _, rec_all_day = _normalize_ical_dt(
+                raw_ev.decoded("RECURRENCE-ID"), tz
+            )
+            rec_horizon = win_allday_end if rec_all_day else win_regular_end
+            if rec_uid in rrule_uids and win_start <= rec_date <= rec_horizon:
+                suppressed_by_rec_id += 1
+        if "DTSTART" in raw_ev:
+            with contextlib.suppress(Exception):
+                _, ov_start_repr, _ = _normalize_ical_dt(raw_ev.decoded("DTSTART"), tz)
+                override_instances.add((rec_uid, ov_start_repr))
+
     stats = {
-        "parsed_vevents": raw_vevent_count,
+        "parsed_vevents": len(raw_vevents),
         "dropped_cancelled": 0,
         "dropped_unaccepted_external": 0,
         "sanitized_external": 0,
+        "suppressed_by_recurrence_id": suppressed_by_rec_id,
         "included": 0,
     }
     events: list[dict[str, Any]] = []
@@ -953,6 +979,8 @@ def parse_and_sanitize_ics(
         if sanitized:
             stats["sanitized_external"] += 1
         stats["included"] += 1
+        from_rrule = "RRULE" in ev
+        recurrence_override = (uid, start_repr) in override_instances
         event_rec: dict[str, Any] = {
             "uid_hash": sha256_text(f"{effective_label}:{uid}:{start_repr}")[:12],
             "date": start_date.isoformat(),
@@ -961,6 +989,8 @@ def parse_and_sanitize_ics(
             "summary": summary or "(Event)",
             "trusted_organizer": trusted,
             "sanitized_external": sanitized,
+            "from_rrule": from_rrule,
+            "recurrence_override": recurrence_override,
             "source": effective_label,
         }
         if end_repr:
@@ -1926,6 +1956,7 @@ def collect_calendars(
         "dropped_cancelled": 0,
         "dropped_unaccepted_external": 0,
         "sanitized_external": 0,
+        "suppressed_by_recurrence_id": 0,
         "included": 0,
     }
     for idx, feed in enumerate(feeds, 1):
@@ -1959,6 +1990,7 @@ def collect_calendars(
             "dropped_cancelled",
             "dropped_unaccepted_external",
             "sanitized_external",
+            "suppressed_by_recurrence_id",
             "included",
         ):
             agg_stats[k] += st[k]
@@ -3607,6 +3639,15 @@ def summarize_sources_for_run(sources: dict[str, Any]) -> dict[str, Any]:
                 counts[k] = len(val)
         if counts:
             entry["counts"] = counts
+        raw_stats = info.get("stats")
+        if isinstance(raw_stats, dict):
+            scalar_stats = {
+                str(sk): sv
+                for sk, sv in raw_stats.items()
+                if isinstance(sv, (int, float, bool, str))
+            }
+            if scalar_stats:
+                entry["stats"] = scalar_stats
         err = info.get("error")
         if err:
             entry["error"] = redact_secret_url(str(err))[:240]
@@ -3615,6 +3656,158 @@ def summarize_sources_for_run(sources: dict[str, Any]) -> dict[str, Any]:
             entry["errors"] = [redact_secret_url(str(e))[:240] for e in errs[:5]]
         summary[str(name)] = entry
     return summary
+
+
+def _compact_mail_row(row: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k in ("id", "thread_id", "date", "received_at", "from", "sender", "subject"):
+        val = row.get(k)
+        if val is not None and val != "":
+            out[k] = redact_secret_url(str(val))[:200]
+    for list_k in ("labels", "tags"):
+        val = row.get(list_k)
+        if isinstance(val, list) and val:
+            out[list_k] = [str(x)[:60] for x in val[:12]]
+    if "action_needed" in row:
+        out["action_needed"] = bool(row.get("action_needed"))
+    if row.get("withheld"):
+        out["withheld"] = True
+        if row.get("reason"):
+            out["reason"] = str(row["reason"])[:120]
+    elif row.get("snippet"):
+        out["snippet"] = redact_secret_url(str(row["snippet"]))[:160]
+    return out
+
+
+def build_stage1_snapshot_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Build a compact, secret-free Stage 1 snapshot digest for the web inspector."""
+    sources = snapshot.get("sources") or {}
+    digest: dict[str, Any] = {
+        "date": snapshot.get("date"),
+        "generated_at": snapshot.get("generated_at"),
+    }
+
+    cal = sources.get("calendar")
+    if isinstance(cal, dict):
+        cal_events: list[dict[str, Any]] = []
+        for ev in (cal.get("events") or [])[:60]:
+            if not isinstance(ev, dict):
+                continue
+            item: dict[str, Any] = {
+                "date": ev.get("date"),
+                "start": ev.get("start"),
+                "all_day": bool(ev.get("all_day")),
+                "summary": redact_secret_url(str(ev.get("summary") or ""))[:160],
+                "source": str(ev.get("source") or "")[:60],
+                "trusted_organizer": bool(ev.get("trusted_organizer")),
+                "sanitized_external": bool(ev.get("sanitized_external")),
+                "from_rrule": bool(ev.get("from_rrule")),
+                "recurrence_override": bool(ev.get("recurrence_override")),
+            }
+            if ev.get("end"):
+                item["end"] = ev["end"]
+            if ev.get("location"):
+                item["location"] = redact_secret_url(str(ev["location"]))[:120]
+            if ev.get("uid_hash"):
+                item["uid_hash"] = str(ev["uid_hash"])[:16]
+            cal_events.append(item)
+        cal_entry: dict[str, Any] = {
+            "available": bool(cal.get("available")),
+            "events": cal_events,
+        }
+        if isinstance(cal.get("stats"), dict):
+            cal_entry["stats"] = {
+                str(k): v
+                for k, v in cal["stats"].items()
+                if isinstance(v, (int, float, bool, str))
+            }
+        digest["calendar"] = cal_entry
+
+    tripit = sources.get("tripit")
+    if isinstance(tripit, dict):
+        trips: list[dict[str, Any]] = []
+        for tr in (tripit.get("upcoming_trips") or [])[:40]:
+            if not isinstance(tr, dict):
+                continue
+            t_item: dict[str, Any] = {
+                "date": tr.get("date"),
+                "start": tr.get("start"),
+                "all_day": bool(tr.get("all_day")),
+                "summary": redact_secret_url(str(tr.get("summary") or ""))[:160],
+                "source": str(tr.get("source") or "")[:60],
+            }
+            if tr.get("end"):
+                t_item["end"] = tr["end"]
+            if tr.get("location"):
+                t_item["location"] = redact_secret_url(str(tr["location"]))[:120]
+            trips.append(t_item)
+        trip_entry: dict[str, Any] = {
+            "available": bool(tripit.get("available")),
+            "upcoming_trips": trips,
+        }
+        if isinstance(tripit.get("stats"), dict):
+            trip_entry["stats"] = {
+                str(k): v
+                for k, v in tripit["stats"].items()
+                if isinstance(v, (int, float, bool, str))
+            }
+        digest["tripit"] = trip_entry
+
+    mail = sources.get("mail")
+    if isinstance(mail, dict):
+        mail_entry: dict[str, Any] = {
+            "available": bool(mail.get("available")),
+            "label": str(mail.get("label") or "Mail")[:60],
+            "since": mail.get("since"),
+            "action_needed": [
+                _compact_mail_row(r)
+                for r in (mail.get("action_needed") or [])[:25]
+                if isinstance(r, dict)
+            ],
+            "recent_updates": [
+                _compact_mail_row(r)
+                for r in (mail.get("recent_updates") or [])[:20]
+                if isinstance(r, dict)
+            ],
+            "tagged": {
+                str(tag)[:60]: [
+                    _compact_mail_row(r)
+                    for r in (rows or [])[:15]
+                    if isinstance(r, dict)
+                ]
+                for tag, rows in (mail.get("tagged") or {}).items()
+                if isinstance(rows, list)
+            },
+            "withheld_stubs": [
+                _compact_mail_row(r)
+                for r in (mail.get("withheld_stubs") or [])[:20]
+                if isinstance(r, dict)
+            ],
+        }
+        if isinstance(mail.get("structured"), dict):
+            mail_entry["structured_counts"] = {
+                str(k): len(v)
+                for k, v in mail["structured"].items()
+                if isinstance(v, list)
+            }
+        if isinstance(mail.get("gateway_status"), dict):
+            mail_entry["gateway_status"] = {
+                "last_sync_at": mail["gateway_status"].get("last_sync_at"),
+                "counts": mail["gateway_status"].get("counts"),
+            }
+        digest["mail"] = mail_entry
+
+    other_sources = {
+        k: v for k, v in sources.items() if k not in ("calendar", "tripit", "mail")
+    }
+    if other_sources:
+        digest["other_sources"] = summarize_sources_for_run(other_sources)
+
+    changes = snapshot.get("changes")
+    if isinstance(changes, dict) and "delta_since_last_brief" in changes:
+        digest["delta_since_last_brief"] = changes["delta_since_last_brief"]
+
+    return digest
 
 
 # --- Store -------------------------------------------------------------------
@@ -3755,7 +3948,8 @@ class Store:
                         brief_id TEXT PRIMARY KEY,
                         date TEXT NOT NULL,
                         created_at TEXT NOT NULL,
-                        hashes_json TEXT NOT NULL
+                        hashes_json TEXT NOT NULL,
+                        summary_json TEXT NOT NULL DEFAULT '{}'
                     );
                     CREATE INDEX IF NOT EXISTS idx_snapshots_created
                         ON snapshots(created_at DESC);
@@ -3786,6 +3980,14 @@ class Store:
                 if "usage_json" not in cols:
                     conn.execute(
                         "ALTER TABLE run_attempts ADD COLUMN usage_json TEXT NOT NULL DEFAULT '{}'"
+                    )
+                snap_cols = {
+                    r["name"]
+                    for r in conn.execute("PRAGMA table_info(snapshots)").fetchall()
+                }
+                if "summary_json" not in snap_cols:
+                    conn.execute(
+                        "ALTER TABLE snapshots ADD COLUMN summary_json TEXT NOT NULL DEFAULT '{}'"
                     )
                 conn.commit()
             finally:
@@ -4150,6 +4352,7 @@ class Store:
 
             if not dry_run:
                 entity_hashes = extract_entity_hashes(snapshot["sources"])
+                stage1_summary = build_stage1_snapshot_summary(snapshot)
                 suppressed_until = (
                     datetime.date.fromisoformat(brief_date)
                     + datetime.timedelta(days=DEFAULT_COOLDOWN_DAYS)
@@ -4184,14 +4387,16 @@ class Store:
                         )
                         conn.execute(
                             """
-                            INSERT INTO snapshots (brief_id, date, created_at, hashes_json)
-                            VALUES (?, ?, ?, ?)
+                            INSERT INTO snapshots (
+                                brief_id, date, created_at, hashes_json, summary_json
+                            ) VALUES (?, ?, ?, ?, ?)
                             """,
                             (
                                 brief_id,
                                 brief_date,
                                 created,
                                 json.dumps(entity_hashes, ensure_ascii=False),
+                                json.dumps(stage1_summary, ensure_ascii=False),
                             ),
                         )
                         conn.execute(
@@ -4370,7 +4575,24 @@ class Store:
         return out
 
     @staticmethod
-    def _brief_detail_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    def _parse_snapshot_summary(snap_row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if snap_row is None:
+            return None
+        raw = snap_row["summary_json"]
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) and parsed else None
+
+    @staticmethod
+    def _brief_detail_from_row(
+        row: sqlite3.Row,
+        *,
+        stage1_snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         return {
             "brief_id": row["brief_id"],
             "date": row["date"],
@@ -4385,6 +4607,7 @@ class Store:
             "items": json.loads(row["items_json"]),
             "producer_notes": json.loads(row["producer_notes_json"]),
             "trace": json.loads(row["trace_json"]),
+            "stage1_snapshot": stage1_snapshot,
         }
 
     def get_brief_detail(self, brief_id: str) -> dict[str, Any]:
@@ -4397,11 +4620,21 @@ class Store:
                     "SELECT * FROM briefs WHERE brief_id = ?",
                     (brief_id,),
                 ).fetchone()
+                snap_row = (
+                    conn.execute(
+                        "SELECT summary_json FROM snapshots WHERE brief_id = ?",
+                        (brief_id,),
+                    ).fetchone()
+                    if row is not None
+                    else None
+                )
             finally:
                 conn.close()
         if row is None:
             raise NotFoundError(f"no briefing found for {brief_id}")
-        return self._brief_detail_from_row(row)
+        return self._brief_detail_from_row(
+            row, stage1_snapshot=self._parse_snapshot_summary(snap_row)
+        )
 
     def inspector_state(
         self,
@@ -4458,6 +4691,14 @@ class Store:
                     sel_row = conn.execute(
                         "SELECT * FROM briefs ORDER BY date DESC, created_at DESC LIMIT 1"
                     ).fetchone()
+                sel_snap_row = (
+                    conn.execute(
+                        "SELECT summary_json FROM snapshots WHERE brief_id = ?",
+                        (sel_row["brief_id"],),
+                    ).fetchone()
+                    if sel_row is not None
+                    else None
+                )
                 fb_rows = conn.execute(
                     "SELECT id, created_at, brief_id, item_id, kind, text "
                     "FROM feedback ORDER BY id DESC LIMIT ?",
@@ -4574,7 +4815,12 @@ class Store:
             },
             "briefs": briefs,
             "selected_brief": (
-                self._brief_detail_from_row(sel_row) if sel_row is not None else None
+                self._brief_detail_from_row(
+                    sel_row,
+                    stage1_snapshot=self._parse_snapshot_summary(sel_snap_row),
+                )
+                if sel_row is not None
+                else None
             ),
             "feedback": [dict(r) for r in fb_rows],
             "cooldowns": cooldowns,

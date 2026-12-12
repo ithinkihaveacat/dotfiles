@@ -839,17 +839,42 @@ def test_ics_recurrence_id_and_exdate_timezones(tmp: Path) -> str:
     cal = snap["sources"]["calendar"]
     assert cal["available"] is True
     assert cal["stats"]["dropped_cancelled"] == 2, cal["stats"]
+    assert cal["stats"]["suppressed_by_recurrence_id"] == 4, cal["stats"]
 
     events = cal["events"]
     pickup_events = [
-        (e["date"], e["start"], e["summary"])
+        (
+            e["date"],
+            e["start"],
+            e["summary"],
+            e["from_rrule"],
+            e["recurrence_override"],
+        )
         for e in events
         if "pickup" in e["summary"].lower()
     ]
     assert pickup_events == [
-        ("2026-12-11", "2026-12-11T15:15+02:00", "Afternoon pickup (default)"),
-        ("2026-12-18", "2026-12-18T13:45+02:00", "Early pickup (term end)"),
-        ("2026-12-31", "2026-12-31T12:00+02:00", "New Year Eve pickup"),
+        (
+            "2026-12-11",
+            "2026-12-11T15:15+02:00",
+            "Afternoon pickup (default)",
+            True,
+            False,
+        ),
+        (
+            "2026-12-18",
+            "2026-12-18T13:45+02:00",
+            "Early pickup (term end)",
+            False,
+            True,
+        ),
+        (
+            "2026-12-31",
+            "2026-12-31T12:00+02:00",
+            "New Year Eve pickup",
+            False,
+            True,
+        ),
     ], pickup_events
 
     shift_dates = [e["date"] for e in events if e["summary"] == "Early shift check"]
@@ -4760,6 +4785,7 @@ def test_web_inspector_ui_and_run_attempts(
             assert st_js == 200
             js_text = js_bytes.decode("utf-8")
             assert "innerHTML" not in js_text, "inspector JS must not use innerHTML"
+            assert "Stage 1 Inputs" in js_text, "missing Stage 1 Inputs UI section"
 
             st_state, state_hdrs, state_bytes = raw_http_request(
                 port, "GET", "/api/state", headers=owner_hdrs
@@ -4775,6 +4801,11 @@ def test_web_inspector_ui_and_run_attempts(
             assert "deliver_verbatim_md" in payload["selected_brief"]
             assert "producer_notes" in payload["selected_brief"]
             assert "trace" in payload["selected_brief"]
+            s1_snap = payload["selected_brief"].get("stage1_snapshot")
+            assert isinstance(s1_snap, dict), payload["selected_brief"]
+            assert "date" in s1_snap, s1_snap
+            assert "delta_since_last_brief" in s1_snap, s1_snap
+            assert "other_sources" in s1_snap, s1_snap
             assert len(payload["feedback"]) >= 1
             assert len(payload["cooldowns"]) >= 1
             assert len(payload["retro_runs"]) >= 1
@@ -4856,11 +4887,120 @@ def test_web_inspector_ui_and_run_attempts(
                 port, "GET", f"/api/briefs/{brief_id}", headers=owner_hdrs
             )
             assert st_br == 200, st_br
-            assert json.loads(br_bytes)["brief_id"] == brief_id
+            br_json = json.loads(br_bytes)
+            assert br_json["brief_id"] == brief_id
+            assert isinstance(br_json.get("stage1_snapshot"), dict), br_json
             st_404, _, _ = raw_http_request(
                 port, "GET", "/api/briefs/DB-19990101-deadbe", headers=owner_hdrs
             )
             assert st_404 == 404, st_404
+
+            # Verify Stage 1 digest builder + parser stats in sources_summary + secret redaction
+            fake_snap = {
+                "date": "2026-12-12",
+                "generated_at": "2026-12-12T06:30:00Z",
+                "sources": {
+                    "calendar": {
+                        "available": True,
+                        "stats": {
+                            "parsed_vevents": 5,
+                            "dropped_cancelled": 1,
+                            "suppressed_by_recurrence_id": 2,
+                            "included": 3,
+                        },
+                        "events": [
+                            {
+                                "date": "2026-12-18",
+                                "start": "2026-12-18T13:45+00:00",
+                                "all_day": False,
+                                "summary": f"Pickup {secret_url}",
+                                "source": "Family",
+                                "trusted_organizer": True,
+                                "sanitized_external": False,
+                                "from_rrule": False,
+                                "recurrence_override": True,
+                            }
+                        ],
+                    },
+                    "tripit": {
+                        "available": True,
+                        "stats": {"upcoming": 1},
+                        "upcoming_trips": [
+                            {
+                                "date": "2026-12-20",
+                                "start": "2026-12-20T09:00+00:00",
+                                "all_day": False,
+                                "summary": "Flight AY1332",
+                                "source": "TripIt",
+                            }
+                        ],
+                    },
+                    "mail": {
+                        "available": True,
+                        "label": "Mail",
+                        "since": "2026-12-05T00:00:00Z",
+                        "action_needed": [
+                            {
+                                "id": "msg-1",
+                                "thread_id": "thr-1",
+                                "date": "2026-12-11",
+                                "from": "school@example.test",
+                                "subject": "Term end pickup",
+                                "labels": ["INBOX", "UNREAD"],
+                                "action_needed": True,
+                            }
+                        ],
+                        "tagged": {},
+                        "withheld_stubs": [],
+                    },
+                },
+                "changes": {
+                    "delta_since_last_brief": {
+                        "has_previous_snapshot": True,
+                        "new_or_changed": {"calendar": ["abc"]},
+                    }
+                },
+            }
+            s1_digest = cli_mod.build_stage1_snapshot_summary(fake_snap)
+            s1_digest_json = json.dumps(s1_digest)
+            assert secret_token not in s1_digest_json, s1_digest_json
+            assert s1_digest["calendar"]["events"][0]["recurrence_override"] is True
+            assert s1_digest["calendar"]["events"][0]["from_rrule"] is False
+            assert (
+                s1_digest["tripit"]["upcoming_trips"][0]["summary"] == "Flight AY1332"
+            )
+            assert s1_digest["mail"]["action_needed"][0]["thread_id"] == "thr-1"
+            assert s1_digest["mail"]["action_needed"][0]["labels"] == [
+                "INBOX",
+                "UNREAD",
+            ]
+            run_src_sum = cli_mod.summarize_sources_for_run(fake_snap["sources"])
+            assert (
+                run_src_sum["calendar"]["stats"]["suppressed_by_recurrence_id"] == 2
+            ), run_src_sum
+            assert run_src_sum["calendar"]["stats"]["dropped_cancelled"] == 1, (
+                run_src_sum
+            )
+
+            # Verify migration-safe ALTER TABLE on legacy snapshots table without summary_json
+            legacy_dir = tmp / "legacy-snap-store"
+            legacy_dir.mkdir(parents=True, exist_ok=True)
+            legacy_db = legacy_dir / "memory.db"
+            lconn = sqlite3.connect(str(legacy_db))
+            lconn.execute(
+                "CREATE TABLE snapshots ("
+                "brief_id TEXT PRIMARY KEY, date TEXT NOT NULL, "
+                "created_at TEXT NOT NULL, hashes_json TEXT NOT NULL)"
+            )
+            lconn.commit()
+            lconn.close()
+            cli_mod.Store(legacy_dir).ensure()
+            lconn2 = sqlite3.connect(str(legacy_db))
+            lcols = {
+                r[1] for r in lconn2.execute("PRAGMA table_info(snapshots)").fetchall()
+            }
+            lconn2.close()
+            assert "summary_json" in lcols, lcols
 
             # /mcp still works with Bearer auth
             st_mcp, _, _ = raw_http_request(
