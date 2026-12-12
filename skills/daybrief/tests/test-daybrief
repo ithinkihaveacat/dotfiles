@@ -209,12 +209,6 @@ def synthetic_inputs(paths: dict[str, Path]) -> list[dict[str, Any]]:
             "path": str(paths["pinboard"]),
             "description": "Synthetic reading bookmarks.",
         },
-        {
-            "id": "chalk",
-            "kind": "chalk",
-            "path": str(paths["chalk_db"]),
-            "description": "Synthetic retail markdowns.",
-        },
     ]
 
 
@@ -493,93 +487,10 @@ def build_synthetic_sources(root: Path, ref_date: datetime.date) -> dict[str, Pa
         encoding="utf-8",
     )
 
-    # 4. Synthetic Chalk SQLite DB
-    chalk_db = src / "chalk.db"
-    conn = sqlite3.connect(str(chalk_db))
-    try:
-        conn.executescript(
-            """
-            CREATE TABLE products (
-                id TEXT PRIMARY KEY,
-                store TEXT NOT NULL,
-                vendor TEXT,
-                title TEXT NOT NULL,
-                product_type TEXT,
-                url TEXT,
-                available INTEGER NOT NULL
-            );
-            CREATE TABLE variants (
-                id TEXT PRIMARY KEY,
-                product_id TEXT NOT NULL,
-                title TEXT,
-                size TEXT,
-                available INTEGER NOT NULL
-            );
-            CREATE TABLE recent_price_drops (
-                variant_id TEXT NOT NULL,
-                drop_date TEXT NOT NULL,
-                prev_price_cents INTEGER NOT NULL,
-                cur_price_cents INTEGER NOT NULL
-            );
-            """
-        )
-        conn.executemany(
-            "INSERT INTO products VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    "p-nw-1",
-                    "Northwave Craft",
-                    "Northwave Craft",
-                    "Merino Crew Jumper",
-                    "Knitwear",
-                    "https://shop.example.test/nw-merino",
-                    1,
-                ),
-                (
-                    "p-gen-2",
-                    "Generic Outlet",
-                    "Generic Brand",
-                    "Plain Cotton Socks",
-                    "Accessories",
-                    "https://shop.example.test/socks",
-                    1,
-                ),
-                (
-                    "p-tiny-3",
-                    "Veloce Studio",
-                    "Veloce Studio",
-                    "Team Bidon",
-                    "Accessories",
-                    "https://shop.example.test/bidon",
-                    1,
-                ),
-            ],
-        )
-        conn.executemany(
-            "INSERT INTO variants VALUES (?, ?, ?, ?, ?)",
-            [
-                ("v-nw-1", "p-nw-1", "Navy / M", "M", 1),
-                ("v-gen-2", "p-gen-2", "Black / L", "L", 1),
-                ("v-tiny-3", "p-tiny-3", "500ml", "One Size", 1),
-            ],
-        )
-        conn.executemany(
-            "INSERT INTO recent_price_drops VALUES (?, ?, ?, ?)",
-            [
-                ("v-nw-1", ref_date.isoformat(), 20000, 14000),  # 30% preferred match
-                ("v-gen-2", ref_date.isoformat(), 4000, 3000),  # 25% non-preferred
-                ("v-tiny-3", ref_date.isoformat(), 2000, 1900),  # 5% below 15% floor
-            ],
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
     return {
         "taskgo": taskgo,
         "private_skills": pskills,
         "pinboard": pinboard,
-        "chalk_db": chalk_db,
     }
 
 
@@ -1009,32 +920,14 @@ def test_readonly_sources_and_boundaries(tmp: Path) -> str:
         ).stdout
     )
 
-    # Chalk + personal-profile brand extraction
+    # Personal-profile brand extraction (Chalk omitted -> unavailable)
     ps = snap["sources"]["private_skills"]
     assert "Northwave Craft" in ps["sample_brands"]
     assert "Veloce Studio" in ps["sample_brands"]
     assert "Albion Woolworks" in ps["sample_brands"]
 
     chalk = snap["sources"]["chalk"]
-    assert chalk["available"] is True
-    assert len(chalk["drops"]) == 2, chalk["drops"]
-    assert len(chalk["preferred_matches"]) == 1, chalk["preferred_matches"]
-    pref = chalk["preferred_matches"][0]
-    assert pref["vendor"] == "Northwave Craft"
-    assert pref["discount_pct"] == 30.0
-    assert pref["preferred_brand_match"] is True
-
-    # Verify open_readonly_sqlite enforces ?mode=ro&immutable=1 & query_only
-    ro_conn = cli.open_readonly_sqlite(paths["chalk_db"])
-    try:
-        try:
-            ro_conn.execute("DELETE FROM products")
-        except sqlite3.OperationalError:
-            pass
-        else:
-            raise AssertionError("open_readonly_sqlite allowed DELETE")
-    finally:
-        ro_conn.close()
+    assert chalk["available"] is False
 
     # Pinboard offline mirror search without PINBOARD_API_TOKEN
     pb = snap["sources"]["pinboard"]
@@ -1081,7 +974,7 @@ def test_readonly_sources_and_boundaries(tmp: Path) -> str:
         else:
             raise AssertionError(f"safe_read_source_file failed to block {bad_path!r}")
 
-    return "Chalk ro+immutable, Pinboard tokenless mirror, and BoundaryError guards verified"
+    return "Pinboard tokenless mirror and BoundaryError guards verified"
 
 
 def test_http_cache_and_offline_mode(tmp: Path) -> str:
@@ -1528,6 +1421,37 @@ def setup_populated_store_via_mock_gemini(tmp: Path) -> tuple[Path, str, str, st
             self.end_headers()
             self.wfile.write(encoded)
 
+        def do_GET(self) -> None:
+            if not self.path.startswith("/api/products"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            payload = {
+                "rows": [
+                    {
+                        "product_id": "p-nw-1",
+                        "store": "Northwave Craft",
+                        "brand": "Northwave Craft",
+                        "title": "Merino Crew Jumper",
+                        "url": "https://shop.example.test/nw-merino",
+                        "price": 140.0,
+                        "prev_price": 200.0,
+                        "savings_pct": 30.0,
+                        "size_summary": "M",
+                        "sizes": ["M"],
+                        "event_date": today_iso,
+                        "is_drop": True,
+                    }
+                ],
+                "total": 1,
+            }
+            encoded = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
         def log_message(self, *args: Any) -> None:
             pass
 
@@ -1538,7 +1462,10 @@ def setup_populated_store_via_mock_gemini(tmp: Path) -> tuple[Path, str, str, st
 
     write_store_config(
         store,
-        synthetic_inputs(paths),
+        [
+            *synthetic_inputs(paths),
+            {"id": "chalk", "kind": "chalk", "url": f"http://127.0.0.1:{port}"},
+        ],
         model="gemini-test-editor",
     )
     env = clean_env(
@@ -1805,6 +1732,7 @@ def setup_populated_store_via_mock_gemini(tmp: Path) -> tuple[Path, str, str, st
         srv.server_close()
         thread.join(timeout=5)
 
+    write_store_config(store, synthetic_inputs(paths), model="gemini-test-editor")
     return store, today_iso, brief_id, item1_id
 
 
@@ -2934,8 +2862,40 @@ def test_stage1_deltas_and_twice_daily_briefs(tmp: Path) -> str:
 
     editor_snapshots: list[dict[str, Any]] = []
     run_counter = {"n": 0}
+    chalk_state = {"price": 140.0, "savings_pct": 30.0}
 
     class TwiceDailyGeminiHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if not self.path.startswith("/api/products"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            payload = {
+                "rows": [
+                    {
+                        "product_id": "p-nw-1",
+                        "store": "Northwave Craft",
+                        "brand": "Northwave Craft",
+                        "title": "Merino Crew Jumper",
+                        "url": "https://shop.example.test/nw-merino",
+                        "price": chalk_state["price"],
+                        "prev_price": 200.0,
+                        "savings_pct": chalk_state["savings_pct"],
+                        "size_summary": "M",
+                        "sizes": ["M"],
+                        "event_date": ref_iso,
+                        "is_drop": True,
+                    }
+                ],
+                "total": 1,
+            }
+            encoded = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -3002,10 +2962,12 @@ def test_stage1_deltas_and_twice_daily_briefs(tmp: Path) -> str:
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
 
+    cache_dir = tmp / "delta-cache"
     write_store_config(
         store,
         [
             *synthetic_inputs(paths),
+            {"id": "chalk", "kind": "chalk", "url": f"http://127.0.0.1:{port}"},
             {"id": "team-cal", "kind": "ics", "path": str(cal_ics)},
             {"id": "tripit", "kind": "tripit_ics", "path": str(tripit_ics)},
         ],
@@ -3013,6 +2975,7 @@ def test_stage1_deltas_and_twice_daily_briefs(tmp: Path) -> str:
     env = clean_env(
         tmp,
         DAYBRIEF_DIR=str(store),
+        DAYBRIEF_CACHE_DIR=str(cache_dir),
         DAYBRIEF_GEMINI_BASE_URL=f"http://127.0.0.1:{port}/v1beta",
         AGENT_OFFLINE="0",
     )
@@ -3115,14 +3078,9 @@ def test_stage1_deltas_and_twice_daily_briefs(tmp: Path) -> str:
                 )
                 + "\n"
             )
-        chalk_conn = sqlite3.connect(str(paths["chalk_db"]))
-        try:
-            chalk_conn.execute(
-                "UPDATE recent_price_drops SET cur_price_cents = 11000 WHERE variant_id = 'v-nw-1'"
-            )
-            chalk_conn.commit()
-        finally:
-            chalk_conn.close()
+        chalk_state["price"] = 110.0
+        chalk_state["savings_pct"] = 45.0
+        shutil.rmtree(cache_dir, ignore_errors=True)
 
         snap_after = json.loads(
             run_cli(
@@ -3482,7 +3440,7 @@ def test_named_calendars_and_secret_url_hygiene(tmp: Path) -> str:
     return "[[sources.calendars]] labels/trust, X-WR-CALNAME, 0700/0600 modes, and URL redaction verified"
 
 
-def test_chalk_api_and_sqlite_crowding(tmp: Path) -> str:
+def test_chalk_api_and_plain_brands(tmp: Path) -> str:
     cli = load_cli()
 
     # 1. Plain (non-bold) Markdown table rows + link unwrapping + sizing extraction
@@ -3505,80 +3463,7 @@ def test_chalk_api_and_sqlite_crowding(tmp: Path) -> str:
     assert brands == ["Northerly Mills", "Crestline Works", "1799 Studio"], brands
     assert info.get("sizing") == {"tops": "XL", "bottoms": "M / 32"}, info
 
-    # 2. SQLite crowding fix: 250 millisecond-newer unrelated variant rows must NOT
-    # hide earlier same-week preferred-brand drops or Stage 2 brand_filter queries.
-    crowd_db = tmp / "crowd-chalk.db"
-    conn = sqlite3.connect(str(crowd_db))
-    try:
-        conn.executescript(
-            """
-            CREATE TABLE products (
-                id TEXT PRIMARY KEY,
-                store TEXT NOT NULL,
-                vendor TEXT,
-                title TEXT NOT NULL,
-                product_type TEXT,
-                url TEXT,
-                available INTEGER NOT NULL
-            );
-            CREATE TABLE variants (
-                id TEXT PRIMARY KEY,
-                product_id TEXT NOT NULL,
-                title TEXT,
-                size TEXT,
-                available INTEGER NOT NULL
-            );
-            CREATE TABLE recent_price_drops (
-                variant_id TEXT NOT NULL,
-                drop_date TEXT NOT NULL,
-                prev_price_cents INTEGER NOT NULL,
-                cur_price_cents INTEGER NOT NULL
-            );
-            """
-        )
-        conn.execute(
-            "INSERT INTO products VALUES ('p-pref', 'northerly', 'Northerly Mills', "
-            "'Harbour Jacket', 'top', 'https://shop.example.test/harbour', 1)"
-        )
-        for sz in ("M", "L", "XL"):
-            vid = f"v-pref-{sz}"
-            conn.execute(
-                "INSERT INTO variants VALUES (?, 'p-pref', ?, ?, 1)", (vid, sz, sz)
-            )
-            conn.execute(
-                "INSERT INTO recent_price_drops VALUES (?, '2026-11-26T12:00:00.000Z', 24000, 14400)",
-                (vid,),
-            )
-        for idx in range(250):
-            pid = f"p-noise-{idx}"
-            vid = f"v-noise-{idx}"
-            conn.execute(
-                "INSERT INTO products VALUES (?, 'noisestore', 'Noise Label', ?, 'top', 'https://shop.example.test/n', 1)",
-                (pid, f"Noise Tee {idx}"),
-            )
-            conn.execute("INSERT INTO variants VALUES (?, ?, 'S', 'S', 1)", (vid, pid))
-            conn.execute(
-                "INSERT INTO recent_price_drops VALUES (?, ?, 10000, 7000)",
-                (vid, f"2026-11-27T06:14:{idx % 60:02d}.{idx:03d}Z"),
-            )
-        conn.commit()
-    finally:
-        conn.close()
-
-    db_stage1 = cli.query_chalk_db(crowd_db, brands)
-    assert len(db_stage1["preferred_matches"]) == 1, db_stage1
-    pref_hit = db_stage1["preferred_matches"][0]
-    assert pref_hit["vendor"] == "Northerly Mills"
-    assert set(pref_hit["variant"].split(",")) == {"M", "L", "XL"}
-    assert pref_hit["discount_pct"] == 40.0
-
-    db_stage2 = cli.query_chalk_db(
-        crowd_db, [], brand_filter="Northerly", min_discount_pct=25.0
-    )
-    assert len(db_stage2["drops"]) == 1
-    assert db_stage2["drops"][0]["product_id"] == "p-pref"
-
-    # 3. Native Chalk HTTP /api/products endpoint with Host header + my_brand + q
+    # 2. Native Chalk HTTP /api/products endpoint with Host header + my_brand + q
     import urllib.parse
 
     seen_reqs: list[tuple[str, str]] = []
@@ -3666,7 +3551,7 @@ def test_chalk_api_and_sqlite_crowding(tmp: Path) -> str:
         srv.server_close()
         t.join(timeout=5)
 
-    return "plain-table brands/sizing, SQLite grouping/crowding fix, and Chalk /api/products verified"
+    return "plain-table brands/sizing and Chalk /api/products verified"
 
 
 def test_mail_gateway_integration_and_stage2_tools(tmp: Path) -> str:
@@ -5402,7 +5287,6 @@ def test_prompt_compaction_caps_and_telemetry(tmp: Path) -> str:
             taskgo_root=None,
             pinboard_repo=None,
             private_skills=None,
-            chalk_db=None,
             chalk_url=None,
             chalk_headers={},
             calendars=[],
@@ -5641,8 +5525,8 @@ def main() -> int:
             lambda: test_named_calendars_and_secret_url_hygiene(tmp),
         )
         case(
-            "Chalk /api/products HTTP adapter, plain-table brands/sizing, and SQLite crowding fix",
-            lambda: test_chalk_api_and_sqlite_crowding(tmp),
+            "Chalk /api/products HTTP adapter and plain-table brands/sizing",
+            lambda: test_chalk_api_and_plain_brands(tmp),
         )
         case(
             "Prepared Mail Gateway HTTP MCP adapter, 0-budget Stage 1, mail deltas, and Stage 2 caps/withholding",

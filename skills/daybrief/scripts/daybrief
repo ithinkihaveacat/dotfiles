@@ -394,7 +394,6 @@ class SourceConfig:
     pinboard_repo: Path | None
     private_skills: Path | None
     file_roots: dict[str, Path]
-    chalk_db: Path | None
     chalk_url: str | None
     chalk_headers: dict[str, str]
     calendars: list[CalendarFeed]
@@ -494,7 +493,6 @@ def load_config(
     pinboard_repo: Path | None = None
     private_skills: Path | None = None
     file_roots: dict[str, Path] = {}
-    chalk_db: Path | None = None
     chalk_url: str | None = None
     chalk_headers: dict[str, str] = {}
     calendars: list[CalendarFeed] = []
@@ -599,15 +597,12 @@ def load_config(
             if pinboard_repo is None:
                 pinboard_repo = path_val
         elif kind == "chalk":
-            if not url_val and path_val is None:
+            if not url_val:
                 raise Error(
-                    f"invalid config: {ctx} ({inp_id}) kind 'chalk' requires 'url' or 'path'"
+                    f"invalid config: {ctx} ({inp_id}) kind 'chalk' requires 'url'"
                 )
-            if url_val:
-                chalk_url = url_val.rstrip("/")
-                chalk_headers = headers
-            elif path_val is not None:
-                chalk_db = path_val
+            chalk_url = url_val.rstrip("/")
+            chalk_headers = headers
         elif kind == "weather":
             if item.get("latitude") is None or item.get("longitude") is None:
                 raise Error(
@@ -686,7 +681,6 @@ def load_config(
         pinboard_repo=pinboard_repo,
         private_skills=private_skills,
         file_roots=file_roots,
-        chalk_db=chalk_db,
         chalk_url=chalk_url,
         chalk_headers=chalk_headers,
         calendars=calendars,
@@ -1648,17 +1642,6 @@ def search_pinboard_mirror(
     return out
 
 
-def open_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
-    resolved = db_path.expanduser().resolve()
-    if not resolved.is_file():
-        raise Error(f"SQLite database not found: {db_path}")
-    uri = "file:" + urllib.parse.quote(str(resolved)) + "?mode=ro&immutable=1"
-    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA query_only = ON")
-    return conn
-
-
 CHALK_DISCOUNT_BUCKETS = (60, 40, 25, 15, 0)
 
 
@@ -1746,151 +1729,6 @@ def query_chalk_api(
     }
 
 
-def query_chalk_db(
-    db_path: Path | None,
-    preferred_brands: list[str],
-    *,
-    brand_filter: str = "",
-    min_discount_pct: float = 15.0,
-    limit: int = 20,
-) -> dict[str, Any]:
-    if not db_path or not db_path.is_file():
-        return {"available": False}
-    conn = open_readonly_sqlite(db_path)
-    try:
-        tables = {
-            r["name"]
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-        }
-        rows: list[dict[str, Any]] = []
-        if {"recent_price_drops", "variants", "products"}.issubset(tables):
-            max_day_row = conn.execute(
-                "SELECT substr(MAX(drop_date), 1, 10) AS max_day FROM recent_price_drops"
-            ).fetchone()
-            max_day_str = str(max_day_row["max_day"] or "") if max_day_row else ""
-            cutoff_day = ""
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", max_day_str):
-                with contextlib.suppress(ValueError):
-                    cutoff_day = (
-                        datetime.date.fromisoformat(max_day_str)
-                        - datetime.timedelta(days=7)
-                    ).isoformat()
-
-            filt_low = brand_filter.strip().lower()
-            pref_low = [b.lower() for b in preferred_brands if b.strip()]
-
-            def _run_grouped_sql(
-                extra_where: str, params: list[Any], sql_limit: int
-            ) -> list[sqlite3.Row]:
-                where_parts = [
-                    "p.available = 1",
-                    "v.available = 1",
-                    "r.prev_price_cents > r.cur_price_cents",
-                ]
-                q_params: list[Any] = []
-                if cutoff_day:
-                    where_parts.append("substr(r.drop_date, 1, 10) >= ?")
-                    q_params.append(cutoff_day)
-                if extra_where:
-                    where_parts.append(extra_where)
-                    q_params.extend(params)
-                q_params.extend([float(min_discount_pct), int(sql_limit)])
-                sql = f"""
-                    SELECT
-                        p.id AS product_id,
-                        p.store AS store,
-                        COALESCE(p.vendor, p.store) AS vendor,
-                        p.title AS product_title,
-                        p.url AS product_url,
-                        GROUP_CONCAT(DISTINCT COALESCE(v.size, v.title)) AS sizes_csv,
-                        MAX(r.drop_date) AS drop_date,
-                        MAX(r.prev_price_cents) AS prev_cents,
-                        MIN(r.cur_price_cents) AS cur_cents,
-                        ROUND(
-                            (1.0 - (CAST(MIN(r.cur_price_cents) AS REAL) / NULLIF(MAX(r.prev_price_cents), 0))) * 100.0,
-                            1
-                        ) AS discount_pct
-                    FROM recent_price_drops r
-                    JOIN variants v ON v.id = r.variant_id
-                    JOIN products p ON p.id = v.product_id
-                    WHERE {" AND ".join(where_parts)}
-                    GROUP BY p.id
-                    HAVING discount_pct >= ?
-                    ORDER BY substr(MAX(r.drop_date), 1, 10) DESC, discount_pct DESC
-                    LIMIT ?
-                """
-                return conn.execute(sql, q_params).fetchall()
-
-            raw_candidates: list[sqlite3.Row] = []
-            if filt_low:
-                pat = f"%{filt_low}%"
-                raw_candidates = _run_grouped_sql(
-                    "(LOWER(COALESCE(p.vendor, '')) LIKE ? OR LOWER(p.store) LIKE ? OR LOWER(p.title) LIKE ?)",
-                    [pat, pat, pat],
-                    limit * 3,
-                )
-            else:
-                if pref_low:
-                    clauses = []
-                    c_params: list[Any] = []
-                    for b in pref_low[:60]:
-                        clauses.append(
-                            "(LOWER(COALESCE(p.vendor, '')) = ? OR LOWER(p.store) = ? "
-                            "OR LOWER(COALESCE(p.vendor, '')) LIKE ?)"
-                        )
-                        c_params.extend([b, b, f"%{b}%"])
-                    raw_candidates.extend(
-                        _run_grouped_sql(
-                            "(" + " OR ".join(clauses) + ")", c_params, limit
-                        )
-                    )
-                if len(raw_candidates) < limit:
-                    raw_candidates.extend(_run_grouped_sql("", [], limit * 2))
-
-            pref_set = set(pref_low)
-            seen_ids: set[Any] = set()
-            for r in raw_candidates:
-                pid = r["product_id"]
-                if pid in seen_ids:
-                    continue
-                seen_ids.add(pid)
-                pct = float(r["discount_pct"] or 0.0)
-                vendor = str(r["vendor"] or "")
-                store = str(r["store"] or "")
-                title = str(r["product_title"] or "")
-                brand_match = any(
-                    b == vendor.lower() or b in vendor.lower() or b in store.lower()
-                    for b in pref_set
-                )
-                rows.append(
-                    {
-                        "product_id": pid,
-                        "store": store,
-                        "vendor": vendor,
-                        "title": title,
-                        "variant": r["sizes_csv"] or "",
-                        "drop_date": r["drop_date"],
-                        "prev_price": round(int(r["prev_cents"]) / 100.0, 2),
-                        "cur_price": round(int(r["cur_cents"]) / 100.0, 2),
-                        "discount_pct": pct,
-                        "preferred_brand_match": brand_match,
-                        "url": r["product_url"],
-                    }
-                )
-                if len(rows) >= limit:
-                    break
-        return {
-            "available": True,
-            "mode": "sqlite",
-            "drops": rows,
-            "preferred_matches": [r for r in rows if r["preferred_brand_match"]],
-        }
-    finally:
-        conn.close()
-
-
 def query_chalk(
     cfg: SourceConfig,
     preferred_brands: list[str],
@@ -1899,18 +1737,12 @@ def query_chalk(
     min_discount_pct: float = 15.0,
     limit: int = 20,
 ) -> dict[str, Any]:
-    if cfg.chalk_url:
-        return query_chalk_api(
-            cfg.chalk_url,
-            preferred_brands,
-            chalk_headers=cfg.chalk_headers,
-            brand_filter=brand_filter,
-            min_discount_pct=min_discount_pct,
-            limit=limit,
-        )
-    return query_chalk_db(
-        cfg.chalk_db,
+    if not cfg.chalk_url:
+        return {"available": False}
+    return query_chalk_api(
+        cfg.chalk_url,
         preferred_brands,
+        chalk_headers=cfg.chalk_headers,
         brand_filter=brand_filter,
         min_discount_pct=min_discount_pct,
         limit=limit,
@@ -2947,9 +2779,7 @@ def build_editor_tool_declarations(
         },
         {
             "name": "query_price_drops",
-            "description": (
-                "Query verified price drops from Chalk (HTTP API or read-only SQLite)."
-            ),
+            "description": "Query verified price drops from Chalk's HTTP API.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -5754,15 +5584,7 @@ class Store:
                             f"Input '{inp.id}' ({inp.kind}) path missing: {inp.path}",
                         )
                 elif inp.kind == "chalk":
-                    if inp.url:
-                        add("PASS", f"Input '{inp.id}' (chalk API): {inp.url}")
-                    elif inp.path and inp.path.exists():
-                        add("PASS", f"Input '{inp.id}' (chalk SQLite): {inp.path}")
-                    else:
-                        add(
-                            "WARN",
-                            f"Input '{inp.id}' (chalk SQLite) path missing: {inp.path}",
-                        )
+                    add("PASS", f"Input '{inp.id}' (chalk API): {inp.url}")
                 elif inp.kind in {"ics", "tripit_ics"}:
                     if inp.path and not inp.url and not inp.path.is_file():
                         add(
