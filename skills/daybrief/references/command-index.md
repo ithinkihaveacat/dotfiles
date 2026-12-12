@@ -208,7 +208,8 @@ Options:
 ```text
 Usage: daybrief mcp [-h] [--dir DIR] [--http] [--host HOST] [--port PORT]
                     [--allow-host HOST] [--bearer-token TOKEN]
-                    [--access-team HOST] [--access-aud AUD] [--log FILE]
+                    [--access-team HOST] [--access-aud AUD] [--ui-email EMAIL]
+                    [--log FILE]
 
 Serve stored Daybrief morning briefings and Producer's Packets over MCP, and record explicit owner feedback.
 
@@ -227,6 +228,9 @@ Options:
                         DAYBRIEF_MCP_ACCESS_TEAM)
   --access-aud AUD      Cloudflare Access application audience tag (default:
                         DAYBRIEF_MCP_ACCESS_AUD)
+  --ui-email EMAIL      Allowed Cloudflare Access email(s) for inspector UI
+                        (default: $DAYBRIEF_MCP_UI_EMAIL; fail-closed when
+                        Access is enabled)
   --log FILE            Request log (default: $DAYBRIEF_MCP_LOG)
 
 Tools:
@@ -242,6 +246,7 @@ Environment:
   DAYBRIEF_MCP_ACCESS_TEAM      Cloudflare Access team domain
   DAYBRIEF_MCP_ACCESS_AUD       Cloudflare Access application audience tag
   DAYBRIEF_MCP_ACCESS_CERTS_URL Team certificate URL, for testing
+  DAYBRIEF_MCP_UI_EMAIL         Allowed Cloudflare Access email(s) for GET / (fail-closed if unset)
 
 Examples:
   claude mcp add daybrief -- daybrief mcp
