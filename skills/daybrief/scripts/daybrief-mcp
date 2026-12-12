@@ -53,6 +53,18 @@ CALLER_CLAIMS = ("sub", "email", "client_id", "azp")
 DIR_ENV = "DAYBRIEF_DIR"
 LOG_ENV = "DAYBRIEF_MCP_LOG"
 BEARER_ENV = "DAYBRIEF_MCP_BEARER_TOKEN"
+UI_EMAIL_ENV = "DAYBRIEF_MCP_UI_EMAIL"
+UI_CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; "
+    "connect-src 'self'; img-src 'self' data:; base-uri 'none'; "
+    "form-action 'none'; frame-ancestors 'none'"
+)
+UI_SECURITY_HEADERS = {
+    "content-security-policy": UI_CSP,
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "cache-control": "no-store",
+}
 LOG_ARGS = (
     "date",
     "id_or_date",
@@ -419,9 +431,23 @@ async def reply(
     await send({"type": "http.response.body", "body": b"" if head else body})
 
 
+def is_ui_path(path: str) -> bool:
+    return path in ("/", "/app.css", "/app.js", "/api/state") or path.startswith(
+        "/api/briefs/"
+    )
+
+
+def parse_ui_emails(raw: str | None) -> frozenset[str]:
+    if not raw:
+        return frozenset()
+    return frozenset(p.strip().lower() for p in raw.split(",") if p.strip())
+
+
 def method_allowed(path: str, method: str) -> tuple[bool, str]:
     if path == MCP_PATH:
         return method == "POST", "POST"
+    if is_ui_path(path):
+        return method in ("GET", "HEAD"), "GET, HEAD"
     return True, ""
 
 
@@ -448,10 +474,12 @@ class Gate:
         log: RequestLog,
         allowed_hosts: list[str],
         bearer: BearerVerifier | None = None,
+        ui_emails: frozenset[str] = frozenset(),
     ):
         self.app, self.verifier, self.log = app, verifier, log
         self.bearer = bearer
         self.allowed_hosts = allowed_hosts
+        self.ui_emails = ui_emails
         health = {"status": "ok", "version": VERSION, "commit": source_commit()}
         self.health = json.dumps(health).encode()
 
@@ -487,23 +515,42 @@ class Gate:
             refusal: tuple[int, str, Any] | None = None
             if self.bearer is not None or self.verifier is not None:
                 authed_caller: str | None = None
-                auth_hdr = headers.get(AUTH_HEADER, "").strip()
-                if self.bearer is not None and auth_hdr.lower().startswith("bearer "):
-                    cand = auth_hdr[7:].strip()
-                    if cand:
-                        authed_caller = self.bearer.verify(cand)
-                if authed_caller is None and self.verifier is not None:
+                if is_ui_path(path) and self.verifier is not None:
                     presented = headers.get(ACCESS_HEADER, "").strip()
+                    claims: dict[str, Any] | None = None
                     if presented:
                         with contextlib.suppress(AccessError):
                             claims = self.verifier.verify(presented)
-                            authed_caller = caller_key(
-                                *(claims.get(c) for c in CALLER_CLAIMS)
-                            )
-                if authed_caller is None:
-                    refusal = 401, "unauthorized", ()
+                    if claims is None:
+                        refusal = 401, "unauthorized", ()
+                    else:
+                        email = str(claims.get("email") or "").strip().lower()
+                        authed_caller = caller_key(
+                            *(claims.get(c) for c in CALLER_CLAIMS)
+                        )
+                        event.caller = authed_caller
+                        if not email or email not in self.ui_emails:
+                            refusal = 403, "forbidden", ()
                 else:
-                    event.caller = authed_caller
+                    auth_hdr = headers.get(AUTH_HEADER, "").strip()
+                    if self.bearer is not None and auth_hdr.lower().startswith(
+                        "bearer "
+                    ):
+                        cand = auth_hdr[7:].strip()
+                        if cand:
+                            authed_caller = self.bearer.verify(cand)
+                    if authed_caller is None and self.verifier is not None:
+                        presented = headers.get(ACCESS_HEADER, "").strip()
+                        if presented:
+                            with contextlib.suppress(AccessError):
+                                claims = self.verifier.verify(presented)
+                                authed_caller = caller_key(
+                                    *(claims.get(c) for c in CALLER_CLAIMS)
+                                )
+                    if authed_caller is None:
+                        refusal = 401, "unauthorized", ()
+                    else:
+                        event.caller = authed_caller
             if refusal is None and not allowed:
                 refusal = 405, "method not allowed", (("allow", allow),)
 
@@ -831,13 +878,995 @@ def sdk_server(store: Any, log: RequestLog) -> Any:
     return sdk
 
 
+# --- Read-only Web Inspector UI ----------------------------------------------
+
+INSPECTOR_HTML = """\
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Daybrief Inspector</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-main">
+      <div class="brand">
+        <h1>Daybrief Inspector</h1>
+        <span class="badge badge-muted">read-only</span>
+      </div>
+      <div class="controls">
+        <label class="sr-only" for="brief-select">Select briefing</label>
+        <select id="brief-select" aria-label="Select briefing"></select>
+        <button id="refresh-btn" type="button">Refresh</button>
+      </div>
+    </div>
+    <div id="summary-strip" class="summary-strip"></div>
+    <nav class="tabs" role="tablist" aria-label="Inspector sections">
+      <button type="button" class="tab active" data-tab="briefing" role="tab" aria-selected="true">Briefing &amp; Decisions</button>
+      <button type="button" class="tab" data-tab="feedback" role="tab" aria-selected="false">Recorded Memory</button>
+      <button type="button" class="tab" data-tab="cooldowns" role="tab" aria-selected="false">Cooldowns</button>
+      <button type="button" class="tab" data-tab="guidance" role="tab" aria-selected="false">Guidance &amp; Retros</button>
+      <button type="button" class="tab" data-tab="health" role="tab" aria-selected="false">Inputs &amp; Run Health</button>
+    </nav>
+  </header>
+  <main id="app" class="container">
+    <p class="loading">Loading Daybrief state…</p>
+  </main>
+  <script src="/app.js" defer></script>
+</body>
+</html>
+"""
+
+INSPECTOR_CSS = """\
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #f0f2f6;
+  --border: #d8dee6;
+  --text: #18202c;
+  --muted: #5a6577;
+  --accent: #2563eb;
+  --accent-soft: #dbeafe;
+  --ok: #15803d;
+  --ok-soft: #dcfce7;
+  --warn: #b45309;
+  --warn-soft: #fef3c7;
+  --err: #b91c1c;
+  --err-soft: #fee2e2;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1318;
+    --surface: #171c23;
+    --surface-2: #1f2630;
+    --border: #2c3542;
+    --text: #e6ecf5;
+    --muted: #9aa6b8;
+    --accent: #60a5fa;
+    --accent-soft: #1e3a5f;
+    --ok: #4ade80;
+    --ok-soft: #143624;
+    --warn: #fbbf24;
+    --warn-soft: #3d2c12;
+    --err: #f87171;
+    --err-soft: #3f181c;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+.topbar {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+.topbar-main, .summary-strip, .tabs, .container {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding-left: 16px;
+  padding-right: 16px;
+}
+.topbar-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 12px;
+  padding-bottom: 8px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.brand h1 {
+  font-size: 18px;
+  margin: 0;
+  font-weight: 650;
+}
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+select, input[type="search"], button {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 10px;
+}
+button {
+  cursor: pointer;
+}
+button:hover {
+  border-color: var(--accent);
+}
+.summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding-bottom: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.tabs {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  border-top: 1px solid var(--border);
+  padding-top: 4px;
+}
+.tab {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 8px 12px;
+  color: var(--muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.tab:hover {
+  color: var(--text);
+  border-color: transparent;
+}
+.tab.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+.container {
+  padding-top: 20px;
+  padding-bottom: 48px;
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+  margin-bottom: 16px;
+}
+.card h2 {
+  font-size: 15px;
+  margin: 0 0 10px 0;
+}
+.card h3 {
+  font-size: 14px;
+  margin: 0 0 6px 0;
+}
+.meta-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.meta-grid strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.mono {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.badge {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: lowercase;
+  vertical-align: middle;
+}
+.badge-muted { background: var(--surface-2); color: var(--muted); }
+.badge-ok { background: var(--ok-soft); color: var(--ok); }
+.badge-warn { background: var(--warn-soft); color: var(--warn); }
+.badge-err { background: var(--err-soft); color: var(--err); }
+.badge-accent { background: var(--accent-soft); color: var(--accent); }
+.markdown h1, .markdown h2, .markdown h3 { margin: 12px 0 6px 0; }
+.markdown p { margin: 0 0 10px 0; }
+.markdown ul, .markdown ol { margin: 0 0 10px 0; padding-left: 20px; }
+.markdown li { margin-bottom: 4px; }
+.markdown blockquote {
+  margin: 0 0 10px 0;
+  padding: 4px 12px;
+  border-left: 3px solid var(--border);
+  color: var(--muted);
+}
+.markdown code {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--surface-2);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+a:hover {
+  text-decoration: underline;
+}
+.item-card {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 12px;
+  margin-bottom: 10px;
+  background: var(--surface-2);
+}
+.item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.item-title {
+  font-weight: 650;
+}
+.kv {
+  margin: 6px 0;
+}
+.kv-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+  font-weight: 650;
+}
+.kv-val {
+  margin-top: 2px;
+  white-space: pre-wrap;
+}
+.table-wrap {
+  overflow-x: auto;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+th, td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+th {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+}
+pre {
+  margin: 8px 0 0 0;
+  padding: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--accent);
+}
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 12px;
+  text-decoration: underline;
+}
+.error-box {
+  background: var(--err-soft);
+  color: var(--err);
+  border: 1px solid var(--err);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  white-space: pre-wrap;
+}
+.empty {
+  color: var(--muted);
+  font-style: italic;
+}
+"""
+
+INSPECTOR_JS = """\
+(() => {
+  "use strict";
+
+  const state = {
+    data: null,
+    tab: "briefing",
+    feedbackKind: "all",
+    feedbackQuery: "",
+    cooldownFilter: "active",
+  };
+
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === "class") node.className = String(v);
+        else if (k.startsWith("on") && typeof v === "function") {
+          node.addEventListener(k.slice(2).toLowerCase(), v);
+        } else if (k === "value") node.value = String(v);
+        else if (k === "checked") node.checked = Boolean(v);
+        else node.setAttribute(k, String(v));
+      }
+    }
+    for (const child of children) {
+      if (child === null || child === undefined || child === false) continue;
+      if (Array.isArray(child)) {
+        for (const c of child) {
+          if (c !== null && c !== undefined && c !== false) {
+            node.appendChild(typeof c === "string" || typeof c === "number" ? document.createTextNode(String(c)) : c);
+          }
+        }
+      } else if (typeof child === "string" || typeof child === "number") {
+        node.appendChild(document.createTextNode(String(child)));
+      } else {
+        node.appendChild(child);
+      }
+    }
+    return node;
+  }
+
+  function badge(text, tone = "muted") {
+    return el("span", { class: `badge badge-${tone}` }, text);
+  }
+
+  function safeUrl(raw) {
+    try {
+      const u = new URL(String(raw));
+      if (u.protocol === "https:" || u.protocol === "http:") return u.href;
+    } catch (_) {}
+    return null;
+  }
+
+  function appendInlineMarkdown(parent, text) {
+    const tokenRe = /(\\[[^\\]]+\\]\\([^\\s)]+\\)|`[^`]+`|\\*\\*[^*]+\\*\\*|\\*[^*]+\\*)/g;
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(text)) !== null) {
+      if (m.index > last) {
+        parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+      }
+      const tok = m[0];
+      if (tok.startsWith("[")) {
+        const sep = tok.indexOf("](");
+        const label = tok.slice(1, sep);
+        const url = safeUrl(tok.slice(sep + 2, -1));
+        if (url) {
+          parent.appendChild(el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, label));
+        } else {
+          parent.appendChild(document.createTextNode(label));
+        }
+      } else if (tok.startsWith("`")) {
+        parent.appendChild(el("code", null, tok.slice(1, -1)));
+      } else if (tok.startsWith("**")) {
+        parent.appendChild(el("strong", null, tok.slice(2, -2)));
+      } else if (tok.startsWith("*")) {
+        parent.appendChild(el("em", null, tok.slice(1, -1)));
+      }
+      last = tokenRe.lastIndex;
+    }
+    if (last < text.length) {
+      parent.appendChild(document.createTextNode(text.slice(last)));
+    }
+  }
+
+  function renderMarkdown(md) {
+    const box = el("div", { class: "markdown" });
+    const lines = String(md || "").replace(/\\r\\n/g, "\\n").split("\\n");
+    let listEl = null;
+    let listType = null;
+    const flushList = () => {
+      if (listEl) {
+        box.appendChild(listEl);
+        listEl = null;
+        listType = null;
+      }
+    };
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      if (!line.trim()) {
+        flushList();
+        continue;
+      }
+      const h = line.match(/^(#{1,3})\\s+(.*)$/);
+      if (h) {
+        flushList();
+        const tag = `h${h[1].length}`;
+        const hEl = el(tag);
+        appendInlineMarkdown(hEl, h[2]);
+        box.appendChild(hEl);
+        continue;
+      }
+      const ul = line.match(/^\\s*[-*]\\s+(.*)$/);
+      if (ul) {
+        if (listType !== "ul") {
+          flushList();
+          listEl = el("ul");
+          listType = "ul";
+        }
+        const li = el("li");
+        appendInlineMarkdown(li, ul[1]);
+        listEl.appendChild(li);
+        continue;
+      }
+      const ol = line.match(/^\\s*\\d+\\.\\s+(.*)$/);
+      if (ol) {
+        if (listType !== "ol") {
+          flushList();
+          listEl = el("ol");
+          listType = "ol";
+        }
+        const li = el("li");
+        appendInlineMarkdown(li, ol[1]);
+        listEl.appendChild(li);
+        continue;
+      }
+      const bq = line.match(/^>\\s?(.*)$/);
+      if (bq) {
+        flushList();
+        const q = el("blockquote");
+        appendInlineMarkdown(q, bq[1]);
+        box.appendChild(q);
+        continue;
+      }
+      flushList();
+      const p = el("p");
+      appendInlineMarkdown(p, line);
+      box.appendChild(p);
+    }
+    flushList();
+    return box;
+  }
+
+  function kv(label, value) {
+    if (value === null || value === undefined || value === "") return null;
+    return el("div", { class: "kv" },
+      el("div", { class: "kv-label" }, label),
+      el("div", { class: "kv-val" }, String(value))
+    );
+  }
+
+  function briefLink(briefId) {
+    if (!briefId) return el("span", { class: "muted" }, "—");
+    return el("button", {
+      type: "button",
+      class: "link-btn",
+      onclick: () => selectBrief(briefId, true),
+    }, briefId);
+  }
+
+  function renderSummaryStrip() {
+    const strip = document.getElementById("summary-strip");
+    strip.replaceChildren();
+    const d = state.data;
+    if (!d) return;
+    const activeCd = (d.cooldowns || []).filter((c) => c.active).length;
+    const fbCount = (d.feedback || []).length;
+    const recentErrors = (d.run_attempts || []).filter((r) => r.status === "error").length;
+    strip.appendChild(el("span", null, `Today (${d.timezone}): `, el("strong", null, d.today)));
+    strip.appendChild(el("span", null, "Briefs stored: ", el("strong", null, String((d.briefs || []).length))));
+    strip.appendChild(el("span", null, "Recorded feedback: ", el("strong", null, String(fbCount))));
+    strip.appendChild(el("span", null, "Active cooldowns: ", el("strong", null, String(activeCd))));
+    strip.appendChild(el("span", null, "Guidance: ", el("strong", null, `v${d.guidance?.version ?? "?"}`)));
+    if (recentErrors > 0) {
+      strip.appendChild(badge(`${recentErrors} failed run${recentErrors === 1 ? "" : "s"}`, "err"));
+    }
+  }
+
+  function renderBriefSelector() {
+    const sel = document.getElementById("brief-select");
+    sel.replaceChildren();
+    const briefs = (state.data && state.data.briefs) || [];
+    if (!briefs.length) {
+      sel.appendChild(el("option", { value: "" }, "No briefings stored"));
+      return;
+    }
+    const curId = state.data.selected_brief ? state.data.selected_brief.brief_id : briefs[0].brief_id;
+    for (const b of briefs) {
+      const opt = el(
+        "option",
+        { value: b.brief_id },
+        `${b.date} · ${b.brief_id} (${b.status}, ${b.item_count} items)`
+      );
+      if (b.brief_id === curId) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  }
+
+  function renderBriefingTab(root) {
+    const b = state.data.selected_brief;
+    if (!b) {
+      root.appendChild(el("div", { class: "card" }, el("p", { class: "empty" }, "No briefings recorded yet.")));
+      return;
+    }
+    const statusTone = b.status === "ready" ? "ok" : b.status === "quiet" ? "muted" : "warn";
+    root.appendChild(el("div", { class: "card" },
+      el("h2", null, "Briefing Metadata ", badge(b.status, statusTone)),
+      el("div", { class: "meta-grid" },
+        el("span", null, "ID: ", el("strong", { class: "mono" }, b.brief_id)),
+        el("span", null, "Date: ", el("strong", null, b.date)),
+        el("span", null, "Created: ", el("strong", { class: "mono" }, b.created_at)),
+        el("span", null, "Model: ", el("strong", { class: "mono" }, b.model)),
+        el("span", null, "Harness: ", el("strong", { class: "mono" }, b.harness)),
+        el("span", null, "Guidance: ", el("strong", null, `v${b.guidance_version}`)),
+        el("span", null, "Constitution: ", el("strong", { class: "mono" }, b.constitution_sha)),
+        el("span", null, "Snapshot: ", el("strong", { class: "mono" }, b.snapshot_sha)),
+      )
+    ));
+
+    root.appendChild(el("div", { class: "card" },
+      el("h2", null, "Delivered Briefing (deliver_verbatim_md)"),
+      renderMarkdown(b.deliver_verbatim_md)
+    ));
+
+    const pn = b.producer_notes || {};
+    const dossiersById = new Map();
+    for (const d of pn.item_dossiers || []) {
+      if (d && d.item_id) dossiersById.set(d.item_id, d);
+    }
+
+    const itemsCard = el("div", { class: "card" },
+      el("h2", null, `Items & Provenance (${(b.items || []).length})`)
+    );
+    if (!(b.items || []).length) {
+      itemsCard.appendChild(el("p", { class: "empty" }, "No items in this briefing."));
+    } else {
+      for (const item of b.items) {
+        const dossier = dossiersById.get(item.id) || {};
+        const refs = Array.isArray(item.provenance_refs) ? item.provenance_refs.join(", ") : "";
+        const urls = Array.isArray(dossier.urls_and_paths) ? dossier.urls_and_paths : [];
+        const card = el("div", { class: "item-card" },
+          el("div", { class: "item-head" },
+            el("span", { class: "item-title" }, item.title || "(untitled)"),
+            item.kind ? badge(item.kind, "accent") : null,
+            item.id ? el("span", { class: "mono" }, item.id) : null,
+          ),
+          kv("Summary", item.summary),
+          kv("Why now", item.why_now),
+          kv("Why generated & provenance", dossier.why_generated_and_provenance),
+          kv("Backing facts & figures", dossier.backing_facts_and_figures),
+          kv("Trade-offs & rejected options", dossier.tradeoffs_and_rejected_options),
+          kv("Delegation context", dossier.delegation_context),
+          kv("Assistance offer", item.assistance_offer),
+          kv("High-leverage question", item.high_leverage_question),
+          kv("Provenance refs", refs),
+          el("div", { class: "meta-grid" },
+            item.cooldown_key ? el("span", null, "Cooldown key: ", el("strong", { class: "mono" }, item.cooldown_key)) : null,
+            item.source_hash ? el("span", null, "Source hash: ", el("strong", { class: "mono" }, item.source_hash)) : null,
+          ),
+        );
+        if (urls.length) {
+          const ul = el("ul");
+          for (const u of urls) {
+            const safe = safeUrl(u);
+            ul.appendChild(el("li", { class: "mono" }, safe ? el("a", { href: safe, target: "_blank", rel: "noopener noreferrer" }, u) : String(u)));
+          }
+          card.appendChild(el("div", { class: "kv" }, el("div", { class: "kv-label" }, "URLs & paths"), ul));
+        }
+        itemsCard.appendChild(card);
+      }
+    }
+    root.appendChild(itemsCard);
+
+    const omitted = pn.checked_and_omitted || [];
+    const omittedCard = el("div", { class: "card" }, el("h2", null, `Checked & Omitted (${omitted.length})`));
+    if (!omitted.length) {
+      omittedCard.appendChild(el("p", { class: "empty" }, "None recorded."));
+    } else {
+      const tbody = el("tbody");
+      for (const o of omitted) {
+        tbody.appendChild(el("tr", null,
+          el("td", null, el("strong", null, o.source_or_topic || "")),
+          el("td", null, o.reason_omitted || ""),
+        ));
+      }
+      omittedCard.appendChild(el("div", { class: "table-wrap" },
+        el("table", null, el("thead", null, el("tr", null, el("th", null, "Source / Topic"), el("th", null, "Reason Omitted"))), tbody)
+      ));
+    }
+    root.appendChild(omittedCard);
+
+    const assumptions = pn.assumptions_and_unknowns || [];
+    const secNotes = pn.security_and_sanitization_notes || [];
+    const notesCard = el("div", { class: "card" }, el("h2", null, "Assumptions, Unknowns & Sanitization"));
+    if (assumptions.length) {
+      notesCard.appendChild(el("h3", null, "Assumptions & unknowns"));
+      notesCard.appendChild(el("ul", null, assumptions.map((a) => el("li", null, String(a)))));
+    } else {
+      notesCard.appendChild(el("p", { class: "empty" }, "No assumptions or unknowns recorded."));
+    }
+    if (secNotes.length) {
+      notesCard.appendChild(el("h3", null, "Security & sanitization notes"));
+      notesCard.appendChild(el("ul", null, secNotes.map((s) => el("li", null, String(s)))));
+    }
+    root.appendChild(notesCard);
+
+    const scoutAudit = pn.scout_audit || [];
+    const trace = b.trace || [];
+    const traceCard = el("div", { class: "card" }, el("h2", null, `Execution Trace (${trace.length} tool calls) & Scout Audit (${scoutAudit.length})`));
+    if (scoutAudit.length) {
+      traceCard.appendChild(el("h3", null, "Scout audit"));
+      const tbody = el("tbody");
+      for (const s of scoutAudit) {
+        tbody.appendChild(el("tr", null,
+          el("td", null, s.accepted ? badge("accepted", "ok") : badge("rejected", "err")),
+          el("td", null, s.query || s.reason || ""),
+          el("td", null, s.ok === undefined ? "—" : (s.ok ? badge("ok", "ok") : badge("error", "err"))),
+        ));
+      }
+      traceCard.appendChild(el("div", { class: "table-wrap" },
+        el("table", null, el("thead", null, el("tr", null, el("th", null, "Decision"), el("th", null, "Query / Reason"), el("th", null, "Result"))), tbody)
+      ));
+    }
+    if (trace.length) {
+      const tbody = el("tbody");
+      for (const t of trace) {
+        tbody.appendChild(el("tr", null,
+          el("td", { class: "mono" }, String(t.step ?? "")),
+          el("td", { class: "mono" }, String(t.tool ?? "")),
+          el("td", null, t.ok ? badge("ok", "ok") : badge("error", "err")),
+          el("td", { class: "mono" }, JSON.stringify(t.args ?? {})),
+        ));
+      }
+      traceCard.appendChild(el("div", { class: "table-wrap" },
+        el("table", null, el("thead", null, el("tr", null, el("th", null, "Step"), el("th", null, "Tool"), el("th", null, "Status"), el("th", null, "Arguments"))), tbody)
+      ));
+    } else {
+      traceCard.appendChild(el("p", { class: "empty" }, "No tool calls recorded in trace_json."));
+    }
+    root.appendChild(traceCard);
+  }
+
+  function renderFeedbackTab(root) {
+    const all = state.data.feedback || [];
+    const kinds = ["all", "preference", "answer", "outcome", "snooze", "note"];
+    const card = el("div", { class: "card" }, el("h2", null, `Recorded Memory (${all.length})`));
+    const select = el("select", {
+      "aria-label": "Filter by feedback kind",
+      onchange: (e) => { state.feedbackKind = e.target.value; render(); },
+    }, kinds.map((k) => {
+      const o = el("option", { value: k }, k === "all" ? "All kinds" : k);
+      if (k === state.feedbackKind) o.selected = true;
+      return o;
+    }));
+    const search = el("input", {
+      type: "search",
+      placeholder: "Filter text or brief ID…",
+      value: state.feedbackQuery,
+      oninput: (e) => { state.feedbackQuery = e.target.value; render(); },
+    });
+    card.appendChild(el("div", { class: "filter-bar" }, select, search));
+
+    const q = state.feedbackQuery.trim().toLowerCase();
+    const filtered = all.filter((f) => {
+      if (state.feedbackKind !== "all" && f.kind !== state.feedbackKind) return false;
+      if (q && !`${f.text || ""} ${f.brief_id || ""} ${f.item_id || ""}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    if (!filtered.length) {
+      card.appendChild(el("p", { class: "empty" }, "No matching feedback records."));
+    } else {
+      const tbody = el("tbody");
+      for (const f of filtered) {
+        const tone = f.kind === "preference" ? "accent" : f.kind === "snooze" ? "warn" : f.kind === "outcome" ? "ok" : "muted";
+        tbody.appendChild(el("tr", null,
+          el("td", { class: "mono" }, `#${f.id}`),
+          el("td", { class: "mono" }, f.created_at || ""),
+          el("td", null, badge(f.kind || "note", tone)),
+          el("td", null, f.text || ""),
+          el("td", null, briefLink(f.brief_id), f.item_id ? el("div", { class: "mono" }, f.item_id) : null),
+        ));
+      }
+      card.appendChild(el("div", { class: "table-wrap" },
+        el("table", null, el("thead", null, el("tr", null,
+          el("th", null, "ID"), el("th", null, "Created"), el("th", null, "Kind"), el("th", null, "Recorded Text"), el("th", null, "Brief / Item")
+        )), tbody)
+      ));
+    }
+    root.appendChild(card);
+  }
+
+  function renderCooldownsTab(root) {
+    const all = state.data.cooldowns || [];
+    const card = el("div", { class: "card" }, el("h2", null, `Cooldowns (${all.length} total)`));
+    const sel = el("select", {
+      "aria-label": "Filter cooldowns",
+      onchange: (e) => { state.cooldownFilter = e.target.value; render(); },
+    }, [
+      el("option", { value: "active", ...(state.cooldownFilter === "active" ? { selected: "selected" } : {}) }, "Active only"),
+      el("option", { value: "all", ...(state.cooldownFilter === "all" ? { selected: "selected" } : {}) }, "All cooldowns"),
+    ]);
+    card.appendChild(el("div", { class: "filter-bar" }, sel));
+
+    const rows = state.cooldownFilter === "active" ? all.filter((c) => c.active) : all;
+    if (!rows.length) {
+      card.appendChild(el("p", { class: "empty" }, "No cooldowns match this filter."));
+    } else {
+      const tbody = el("tbody");
+      for (const c of rows) {
+        tbody.appendChild(el("tr", null,
+          el("td", { class: "mono" }, c.cooldown_key),
+          el("td", null, c.active ? badge("active", "warn") : badge("expired", "muted")),
+          el("td", { class: "mono" }, c.suppressed_until),
+          el("td", { class: "mono" }, c.last_shown_date),
+          el("td", { class: "mono" }, String(c.times_shown)),
+          el("td", null, briefLink(c.last_brief_id)),
+          el("td", { class: "mono" }, c.source_hash || "—"),
+        ));
+      }
+      card.appendChild(el("div", { class: "table-wrap" },
+        el("table", null, el("thead", null, el("tr", null,
+          el("th", null, "Cooldown Key"), el("th", null, "State"), el("th", null, "Suppressed Until"),
+          el("th", null, "Last Shown"), el("th", null, "Times"), el("th", null, "Last Brief"), el("th", null, "Source Hash")
+        )), tbody)
+      ));
+    }
+    root.appendChild(card);
+  }
+
+  function renderGuidanceTab(root) {
+    const g = state.data.guidance || {};
+    const c = state.data.constitution || {};
+    const gCard = el("div", { class: "card" },
+      el("h2", null, `Active Editorial Guidance `, badge(`v${g.version ?? "?"}`, "accent"), ` (${g.chars ?? 0}/${g.max_chars ?? 0} chars)`),
+      g.error ? el("div", { class: "error-box" }, g.error) : null,
+      el("pre", null, g.text || "(empty)")
+    );
+    root.appendChild(gCard);
+
+    root.appendChild(el("div", { class: "card" },
+      el("details", null,
+        el("summary", null, `Constitution (${c.sha || "—"}, ${c.chars ?? 0} chars)`),
+        el("pre", null, c.text || "")
+      )
+    ));
+
+    const retros = state.data.retro_runs || [];
+    const rCard = el("div", { class: "card" }, el("h2", null, `Retrospective Runs (${retros.length})`));
+    if (!retros.length) {
+      rCard.appendChild(el("p", { class: "empty" }, "No retrospective runs recorded yet."));
+    } else {
+      for (const r of retros) {
+        rCard.appendChild(el("div", { class: "item-card" },
+          el("div", { class: "item-head" },
+            el("span", { class: "mono" }, `#${r.id} · ${r.created_at}`),
+            badge(`v${r.from_version} -> v${r.to_version}`, "accent"),
+            r.applied ? badge("applied", "ok") : badge("no-op", "muted"),
+            el("span", { class: "mono" }, `${r.window_days}d window`),
+          ),
+          kv("Rationale", r.rationale),
+          kv("Uncertainty", r.uncertainty),
+          (r.evidence && r.evidence.length) ? el("div", { class: "kv" },
+            el("div", { class: "kv-label" }, "Evidence cited"),
+            el("ul", null, r.evidence.map((e) => el("li", null, String(e))))
+          ) : null,
+          (r.proposals && r.proposals.length) ? el("div", { class: "kv" },
+            el("div", { class: "kv-label" }, "Constitutional proposals"),
+            el("ul", null, r.proposals.map((p) => el("li", null, String(p))))
+          ) : null,
+        ));
+      }
+    }
+    root.appendChild(rCard);
+  }
+
+  function renderHealthTab(root) {
+    if (state.data.config_error) {
+      root.appendChild(el("div", { class: "error-box" }, `Config error: ${state.data.config_error}`));
+    }
+    const runs = state.data.run_attempts || [];
+    const runsCard = el("div", { class: "card" }, el("h2", null, `Recent Run Attempts (${runs.length})`));
+    if (!runs.length) {
+      runsCard.appendChild(el("p", { class: "empty" }, "No run attempts logged yet (runs recorded after upgrading Daybrief)."));
+    } else {
+      const tbody = el("tbody");
+      for (const r of runs) {
+        const tone = r.status === "error" ? "err" : r.status === "ready" ? "ok" : "muted";
+        const srcKeys = Object.keys(r.sources_summary || {});
+        const detailCell = el("td");
+        if (r.error) {
+          detailCell.appendChild(el("div", { class: "error-box" }, r.error));
+        }
+        if (srcKeys.length) {
+          detailCell.appendChild(el("details", null,
+            el("summary", null, `${srcKeys.length} sources`),
+            el("pre", null, JSON.stringify(r.sources_summary, null, 2))
+          ));
+        } else if (!r.error) {
+          detailCell.appendChild(el("span", { class: "empty" }, "—"));
+        }
+        tbody.appendChild(el("tr", null,
+          el("td", { class: "mono" }, r.started_at),
+          el("td", { class: "mono" }, r.date),
+          el("td", null, badge(r.status, tone)),
+          el("td", { class: "mono" }, `${r.duration_ms} ms`),
+          el("td", { class: "mono" }, r.model),
+          el("td", null, briefLink(r.brief_id)),
+          detailCell,
+        ));
+      }
+      runsCard.appendChild(el("div", { class: "table-wrap" },
+        el("table", null, el("thead", null, el("tr", null,
+          el("th", null, "Started"), el("th", null, "Date"), el("th", null, "Status"),
+          el("th", null, "Duration"), el("th", null, "Model"), el("th", null, "Brief"), el("th", null, "Error / Sources")
+        )), tbody)
+      ));
+    }
+    root.appendChild(runsCard);
+
+    const inputs = state.data.inputs || [];
+    const inCard = el("div", { class: "card" },
+      el("h2", null, `Configured Inputs (${inputs.length}, secrets & URLs redacted)`),
+      el("div", { class: "meta-grid" },
+        el("span", null, "Timezone: ", el("strong", null, state.data.timezone || "UTC")),
+        el("span", null, "Default model: ", el("strong", { class: "mono" }, state.data.default_model || "")),
+      )
+    );
+    if (!inputs.length) {
+      inCard.appendChild(el("p", { class: "empty" }, "No configured inputs."));
+    } else {
+      const tbody = el("tbody");
+      for (const inp of inputs) {
+        tbody.appendChild(el("tr", null,
+          el("td", { class: "mono" }, inp.id || ""),
+          el("td", null, badge(inp.kind || "", "accent")),
+          el("td", null, inp.label || ""),
+          el("td", null, inp.description || "—"),
+          el("td", { class: "mono" }, (inp.tags || []).join(", ") || (inp.browsable_files ? "browsable" : "—")),
+        ));
+      }
+      inCard.appendChild(el("div", { class: "table-wrap" },
+        el("table", null, el("thead", null, el("tr", null,
+          el("th", null, "ID"), el("th", null, "Kind"), el("th", null, "Label"), el("th", null, "Description"), el("th", null, "Details")
+        )), tbody)
+      ));
+    }
+    root.appendChild(inCard);
+  }
+
+  function render() {
+    const root = document.getElementById("app");
+    root.replaceChildren();
+    if (!state.data) {
+      root.appendChild(el("p", { class: "loading" }, "Loading Daybrief state…"));
+      return;
+    }
+    renderSummaryStrip();
+    renderBriefSelector();
+    for (const btn of document.querySelectorAll(".tab")) {
+      const active = btn.dataset.tab === state.tab;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    }
+    if (state.tab === "briefing") renderBriefingTab(root);
+    else if (state.tab === "feedback") renderFeedbackTab(root);
+    else if (state.tab === "cooldowns") renderCooldownsTab(root);
+    else if (state.tab === "guidance") renderGuidanceTab(root);
+    else if (state.tab === "health") renderHealthTab(root);
+  }
+
+  async function selectBrief(briefId, switchTab = false) {
+    if (!briefId) return;
+    try {
+      const resp = await fetch(`/api/briefs/${encodeURIComponent(briefId)}`, { credentials: "same-origin" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      state.data.selected_brief = await resp.json();
+      if (switchTab) state.tab = "briefing";
+      render();
+    } catch (err) {
+      const root = document.getElementById("app");
+      root.prepend(el("div", { class: "error-box" }, `Failed to load briefing ${briefId}: ${err.message}`));
+    }
+  }
+
+  async function loadState() {
+    const root = document.getElementById("app");
+    try {
+      const curId = state.data && state.data.selected_brief ? state.data.selected_brief.brief_id : "";
+      const qs = curId ? `?brief_id=${encodeURIComponent(curId)}` : "";
+      const resp = await fetch(`/api/state${qs}`, { credentials: "same-origin" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      state.data = await resp.json();
+      render();
+    } catch (err) {
+      root.replaceChildren(el("div", { class: "error-box" }, `Failed to load Daybrief state: ${err.message}`));
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    for (const btn of document.querySelectorAll(".tab")) {
+      btn.addEventListener("click", () => {
+        state.tab = btn.dataset.tab;
+        render();
+      });
+    }
+    document.getElementById("brief-select").addEventListener("change", (e) => {
+      selectBrief(e.target.value, false);
+    });
+    document.getElementById("refresh-btn").addEventListener("click", () => {
+      loadState();
+    });
+    loadState();
+  });
+})();
+"""
+
+
 def build_app(
     store: Any,
     verifier: AccessVerifier | None,
     log: RequestLog,
     allow_hosts: list[str],
     bearer: BearerVerifier | None = None,
+    ui_emails: frozenset[str] = frozenset(),
 ) -> Any:
+    import anyio
     from mcp.server.transport_security import TransportSecuritySettings
     from starlette.applications import Starlette
     from starlette.responses import JSONResponse, Response
@@ -865,14 +1894,62 @@ def build_app(
             {"status": "ok", "version": VERSION, "commit": source_commit()}
         )
 
+    async def ui_index(request: Any) -> Response:
+        return Response(
+            INSPECTOR_HTML,
+            media_type="text/html; charset=utf-8",
+            headers=UI_SECURITY_HEADERS,
+        )
+
+    async def ui_css(request: Any) -> Response:
+        return Response(
+            INSPECTOR_CSS,
+            media_type="text/css; charset=utf-8",
+            headers=UI_SECURITY_HEADERS,
+        )
+
+    async def ui_js(request: Any) -> Response:
+        return Response(
+            INSPECTOR_JS,
+            media_type="application/javascript; charset=utf-8",
+            headers=UI_SECURITY_HEADERS,
+        )
+
+    async def api_state(request: Any) -> Response:
+        brief_id = (request.query_params.get("brief_id") or "").strip() or None
+        payload = await anyio.to_thread.run_sync(
+            lambda: store.inspector_state(brief_id=brief_id)
+        )
+        return JSONResponse(payload, headers=UI_SECURITY_HEADERS)
+
+    async def api_brief(request: Any) -> Response:
+        brief_id = str(request.path_params["brief_id"])
+        try:
+            payload = await anyio.to_thread.run_sync(
+                lambda: store.get_brief_detail(brief_id)
+            )
+        except cli.NotFoundError as e:
+            return JSONResponse(
+                {"error": str(e)}, status_code=404, headers=UI_SECURITY_HEADERS
+            )
+        return JSONResponse(payload, headers=UI_SECURITY_HEADERS)
+
     @contextlib.asynccontextmanager
     async def lifespan(app: Any) -> Any:
         async with sdk.session_manager.run():
             yield
 
-    routes = [Route("/up", health, methods=["GET", "HEAD"]), *mcp_app.routes]
+    routes = [
+        Route("/up", health, methods=["GET", "HEAD"]),
+        Route("/", ui_index, methods=["GET", "HEAD"]),
+        Route("/app.css", ui_css, methods=["GET", "HEAD"]),
+        Route("/app.js", ui_js, methods=["GET", "HEAD"]),
+        Route("/api/state", api_state, methods=["GET", "HEAD"]),
+        Route("/api/briefs/{brief_id}", api_brief, methods=["GET", "HEAD"]),
+        *mcp_app.routes,
+    ]
     app = Starlette(routes=routes, lifespan=lifespan)
-    return Gate(app, verifier, log, hosts, bearer=bearer)
+    return Gate(app, verifier, log, hosts, bearer=bearer, ui_emails=ui_emails)
 
 
 def serve_http(
@@ -883,6 +1960,7 @@ def serve_http(
     log: RequestLog,
     allow_hosts: list[str],
     bearer: BearerVerifier | None = None,
+    ui_emails: frozenset[str] = frozenset(),
 ) -> None:
     import uvicorn
 
@@ -893,10 +1971,12 @@ def serve_http(
         modes.append(f"Access {verifier.team}")
     auth = " + ".join(modes) if modes else "no authentication"
     log_line(
-        f"serving {MCP_PATH} on http://{host}:{port} ({auth}); request log {log.path}"
+        f"serving {MCP_PATH} and / on http://{host}:{port} ({auth}); request log {log.path}"
     )
     uvicorn.run(
-        build_app(store, verifier, log, allow_hosts, bearer=bearer),
+        build_app(
+            store, verifier, log, allow_hosts, bearer=bearer, ui_emails=ui_emails
+        ),
         host=host,
         port=port,
         log_level="warning",
@@ -948,6 +2028,7 @@ Environment:
   DAYBRIEF_MCP_ACCESS_TEAM      Cloudflare Access team domain
   DAYBRIEF_MCP_ACCESS_AUD       Cloudflare Access application audience tag
   DAYBRIEF_MCP_ACCESS_CERTS_URL Team certificate URL, for testing
+  DAYBRIEF_MCP_UI_EMAIL         Allowed Cloudflare Access email(s) for GET / (fail-closed if unset)
 
 Examples:
   claude mcp add daybrief -- daybrief mcp
@@ -1034,6 +2115,11 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: DAYBRIEF_MCP_ACCESS_AUD)",
     )
     parser.add_argument(
+        "--ui-email",
+        metavar="EMAIL",
+        help=f"Allowed Cloudflare Access email(s) for inspector UI (default: ${UI_EMAIL_ENV}; fail-closed when Access is enabled)",
+    )
+    parser.add_argument(
         "--log", metavar="FILE", help=f"Request log (default: ${LOG_ENV})"
     )
     return parser
@@ -1075,6 +2161,9 @@ def main() -> int:
     elif args.access_team or args.access_aud or args.bearer_token:
         die("--bearer-token, --access-team, and --access-aud apply only to --http")
 
+    ui_emails = parse_ui_emails(
+        args.ui_email if args.ui_email is not None else os.environ.get(UI_EMAIL_ENV)
+    )
     path = args.dir or os.environ.get(DIR_ENV) or cli.default_dir()
     store = cli.Store(path)
     store.ensure()
@@ -1087,6 +2176,7 @@ def main() -> int:
             log,
             args.allow_host,
             bearer=bearer,
+            ui_emails=ui_emails,
         )
     else:
         serve_stdio(store, log)

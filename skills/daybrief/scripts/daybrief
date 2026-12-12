@@ -3694,6 +3694,41 @@ class EditorBackend:
         )
 
 
+def summarize_sources_for_run(sources: dict[str, Any]) -> dict[str, Any]:
+    """Return a secret-free per-source health/count summary for run_attempts."""
+    summary: dict[str, Any] = {}
+    list_keys = (
+        "projects",
+        "events",
+        "upcoming_trips",
+        "action_needed",
+        "recent_updates",
+        "bookmarks",
+        "deals",
+        "locations",
+        "skills",
+    )
+    for name, info in (sources or {}).items():
+        if not isinstance(info, dict):
+            continue
+        entry: dict[str, Any] = {"available": bool(info.get("available"))}
+        counts: dict[str, int] = {}
+        for k in list_keys:
+            val = info.get(k)
+            if isinstance(val, list):
+                counts[k] = len(val)
+        if counts:
+            entry["counts"] = counts
+        err = info.get("error")
+        if err:
+            entry["error"] = redact_secret_url(str(err))[:240]
+        errs = info.get("errors")
+        if isinstance(errs, list) and errs:
+            entry["errors"] = [redact_secret_url(str(e))[:240] for e in errs[:5]]
+        summary[str(name)] = entry
+    return summary
+
+
 # --- Store -------------------------------------------------------------------
 
 
@@ -3836,6 +3871,23 @@ class Store:
                     );
                     CREATE INDEX IF NOT EXISTS idx_snapshots_created
                         ON snapshots(created_at DESC);
+
+                    CREATE TABLE IF NOT EXISTS run_attempts (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        started_at TEXT NOT NULL,
+                        finished_at TEXT NOT NULL,
+                        date TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        model TEXT NOT NULL,
+                        harness TEXT NOT NULL,
+                        pull INTEGER NOT NULL DEFAULT 0,
+                        duration_ms INTEGER NOT NULL DEFAULT 0,
+                        brief_id TEXT,
+                        error TEXT,
+                        sources_summary_json TEXT NOT NULL DEFAULT '{}'
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_run_attempts_started
+                        ON run_attempts(started_at DESC);
                     """
                 )
                 conn.commit()
@@ -4060,6 +4112,60 @@ class Store:
             },
         }
 
+    def _record_run_attempt(
+        self,
+        *,
+        started_at: str,
+        finished_at: str,
+        date_str: str,
+        status: str,
+        model: str,
+        harness: str,
+        pull: bool,
+        duration_ms: int,
+        brief_id: str | None = None,
+        error: str | None = None,
+        sources_summary: dict[str, Any] | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        safe_err = redact_secret_url(error)[:500] if error else None
+        payload = (
+            started_at,
+            finished_at,
+            date_str,
+            status,
+            model,
+            harness,
+            1 if pull else 0,
+            max(0, int(duration_ms)),
+            brief_id,
+            safe_err,
+            json.dumps(sources_summary or {}, ensure_ascii=False),
+        )
+        sql_insert = """
+            INSERT INTO run_attempts (
+                started_at, finished_at, date, status, model, harness,
+                pull, duration_ms, brief_id, error, sources_summary_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        sql_prune = """
+            DELETE FROM run_attempts WHERE id NOT IN (
+                SELECT id FROM run_attempts ORDER BY id DESC LIMIT 100
+            )
+        """
+        if conn is not None:
+            conn.execute(sql_insert, payload)
+            conn.execute(sql_prune)
+            return
+        with self._locked(exclusive=True):
+            c = self._connect()
+            try:
+                c.execute(sql_insert, payload)
+                c.execute(sql_prune)
+                c.commit()
+            finally:
+                c.close()
+
     def generate(
         self,
         *,
@@ -4071,143 +4177,185 @@ class Store:
     ) -> dict[str, Any]:
         editor = backend or EditorBackend()
         self.ensure()
-        before_const_sha = self.constitution_sha()
-        constitution = self.constitution_text()
-        guidance = self.guidance_text()
-        g_version = self.guidance_version()
-        cfg = load_config(self.root, self.explicit_config)
-        brands, _ = extract_profile_brands(cfg.private_skills)
-
-        snapshot = self.collect(ref_date_str=ref_date_str, pull=pull)
-        brief_date = snapshot["date"]
-        chosen_model = resolve_model(model, cfg.model)
-
-        raw_brief, trace = editor.run(
-            model=chosen_model,
-            constitution=constitution,
-            guidance=guidance,
-            snapshot=snapshot,
-            cfg=cfg,
-            preferred_brands=brands,
-            brief_date=brief_date,
-        )
+        started_at = utc_iso()
+        started_mono = time.monotonic()
+        brief_date = ref_date_str or utc_now().date().isoformat()
+        chosen_model = model or DEFAULT_MODEL
         harness = editor.name
+        sources_summary: dict[str, Any] = {}
 
-        after_const_sha = self.constitution_sha()
-        if after_const_sha != before_const_sha:
-            raise BoundaryError("constitution.md changed during briefing generation")
+        try:
+            before_const_sha = self.constitution_sha()
+            constitution = self.constitution_text()
+            guidance = self.guidance_text()
+            g_version = self.guidance_version()
+            cfg = load_config(self.root, self.explicit_config)
+            chosen_model = resolve_model(model, cfg.model)
+            brands, _ = extract_profile_brands(cfg.private_skills)
 
-        created = utc_iso()
-        short_hash = sha256_text(f"{brief_date}:{created}:{raw_brief}")[:6]
-        brief_id = f"DB-{brief_date.replace('-', '')}-{short_hash}"
-        status = str(raw_brief.get("status") or "ready")
-        if status not in ("ready", "quiet"):
-            status = "ready"
-        deliver_md = str(raw_brief.get("deliver_verbatim_to_user") or "").strip()
-        if not deliver_md:
-            raise Error("editor produced an empty deliver_verbatim_to_user")
-        items = raw_brief.get("items") or []
-        backstage = raw_brief.get("backstage_context_for_followups_only") or {
-            "item_dossiers": [],
-            "checked_and_omitted": [],
-            "assumptions_and_unknowns": [],
-        }
-        snap_sha = sha256_text(json.dumps(snapshot, sort_keys=True))[:16]
+            snapshot = self.collect(ref_date_str=ref_date_str, pull=pull)
+            brief_date = snapshot["date"]
+            sources_summary = summarize_sources_for_run(snapshot.get("sources") or {})
 
-        record = {
-            "brief_id": brief_id,
-            "date": brief_date,
-            "created_at": created,
-            "status": status,
-            "harness": harness,
-            "model": chosen_model,
-            "constitution_sha": after_const_sha[:12],
-            "guidance_version": g_version,
-            "snapshot_sha": snap_sha,
-            "deliver_verbatim_to_user": deliver_md,
-            "items": items,
-            "backstage_context_for_followups_only": backstage,
-            "trace": trace,
-            "dry_run": dry_run,
-        }
+            raw_brief, trace = editor.run(
+                model=chosen_model,
+                constitution=constitution,
+                guidance=guidance,
+                snapshot=snapshot,
+                cfg=cfg,
+                preferred_brands=brands,
+                brief_date=brief_date,
+            )
 
-        if not dry_run:
-            entity_hashes = extract_entity_hashes(snapshot["sources"])
-            suppressed_until = (
-                datetime.date.fromisoformat(brief_date)
-                + datetime.timedelta(days=DEFAULT_COOLDOWN_DAYS)
-            ).isoformat()
-            with self._locked(exclusive=True):
-                conn = self._connect()
-                try:
-                    conn.execute(
-                        """
-                        INSERT INTO briefs (
-                            brief_id, date, created_at, status, harness, model,
-                            constitution_sha, guidance_version, snapshot_sha,
-                            deliver_verbatim_md, items_json, producer_notes_json, trace_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            brief_id,
-                            brief_date,
-                            created,
-                            status,
-                            harness,
-                            chosen_model,
-                            after_const_sha[:12],
-                            g_version,
-                            snap_sha,
-                            deliver_md,
-                            json.dumps(items, ensure_ascii=False),
-                            json.dumps(backstage, ensure_ascii=False),
-                            json.dumps(trace, ensure_ascii=False),
-                        ),
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO snapshots (brief_id, date, created_at, hashes_json)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (
-                            brief_id,
-                            brief_date,
-                            created,
-                            json.dumps(entity_hashes, ensure_ascii=False),
-                        ),
-                    )
-                    conn.execute(
-                        """
-                        DELETE FROM snapshots WHERE brief_id NOT IN (
-                            SELECT brief_id FROM snapshots ORDER BY created_at DESC LIMIT 20
-                        )
-                        """
-                    )
-                    for item in items:
-                        ckey = str(item.get("cooldown_key") or "").strip()
-                        if not ckey:
-                            continue
-                        shash = str(item.get("source_hash") or "").strip()
+            after_const_sha = self.constitution_sha()
+            if after_const_sha != before_const_sha:
+                raise BoundaryError(  # noqa: TRY301
+                    "constitution.md changed during briefing generation"
+                )
+
+            created = utc_iso()
+            short_hash = sha256_text(f"{brief_date}:{created}:{raw_brief}")[:6]
+            brief_id = f"DB-{brief_date.replace('-', '')}-{short_hash}"
+            status = str(raw_brief.get("status") or "ready")
+            if status not in ("ready", "quiet"):
+                status = "ready"
+            deliver_md = str(raw_brief.get("deliver_verbatim_to_user") or "").strip()
+            if not deliver_md:
+                raise Error(  # noqa: TRY301
+                    "editor produced an empty deliver_verbatim_to_user"
+                )
+            items = raw_brief.get("items") or []
+            backstage = raw_brief.get("backstage_context_for_followups_only") or {
+                "item_dossiers": [],
+                "checked_and_omitted": [],
+                "assumptions_and_unknowns": [],
+            }
+            snap_sha = sha256_text(json.dumps(snapshot, sort_keys=True))[:16]
+
+            record = {
+                "brief_id": brief_id,
+                "date": brief_date,
+                "created_at": created,
+                "status": status,
+                "harness": harness,
+                "model": chosen_model,
+                "constitution_sha": after_const_sha[:12],
+                "guidance_version": g_version,
+                "snapshot_sha": snap_sha,
+                "deliver_verbatim_to_user": deliver_md,
+                "items": items,
+                "backstage_context_for_followups_only": backstage,
+                "trace": trace,
+                "dry_run": dry_run,
+            }
+
+            if not dry_run:
+                entity_hashes = extract_entity_hashes(snapshot["sources"])
+                suppressed_until = (
+                    datetime.date.fromisoformat(brief_date)
+                    + datetime.timedelta(days=DEFAULT_COOLDOWN_DAYS)
+                ).isoformat()
+                duration_ms = int((time.monotonic() - started_mono) * 1000)
+                with self._locked(exclusive=True):
+                    conn = self._connect()
+                    try:
                         conn.execute(
                             """
-                            INSERT INTO cooldowns (
-                                cooldown_key, last_shown_date, last_brief_id,
-                                source_hash, suppressed_until, times_shown
-                            ) VALUES (?, ?, ?, ?, ?, 1)
-                            ON CONFLICT(cooldown_key) DO UPDATE SET
-                                last_shown_date = excluded.last_shown_date,
-                                last_brief_id = excluded.last_brief_id,
-                                source_hash = excluded.source_hash,
-                                suppressed_until = excluded.suppressed_until,
-                                times_shown = cooldowns.times_shown + 1
+                            INSERT INTO briefs (
+                                brief_id, date, created_at, status, harness, model,
+                                constitution_sha, guidance_version, snapshot_sha,
+                                deliver_verbatim_md, items_json, producer_notes_json, trace_json
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (ckey, brief_date, brief_id, shash, suppressed_until),
+                            (
+                                brief_id,
+                                brief_date,
+                                created,
+                                status,
+                                harness,
+                                chosen_model,
+                                after_const_sha[:12],
+                                g_version,
+                                snap_sha,
+                                deliver_md,
+                                json.dumps(items, ensure_ascii=False),
+                                json.dumps(backstage, ensure_ascii=False),
+                                json.dumps(trace, ensure_ascii=False),
+                            ),
                         )
-                    conn.commit()
-                finally:
-                    conn.close()
+                        conn.execute(
+                            """
+                            INSERT INTO snapshots (brief_id, date, created_at, hashes_json)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (
+                                brief_id,
+                                brief_date,
+                                created,
+                                json.dumps(entity_hashes, ensure_ascii=False),
+                            ),
+                        )
+                        conn.execute(
+                            """
+                            DELETE FROM snapshots WHERE brief_id NOT IN (
+                                SELECT brief_id FROM snapshots ORDER BY created_at DESC LIMIT 20
+                            )
+                            """
+                        )
+                        for item in items:
+                            ckey = str(item.get("cooldown_key") or "").strip()
+                            if not ckey:
+                                continue
+                            shash = str(item.get("source_hash") or "").strip()
+                            conn.execute(
+                                """
+                                INSERT INTO cooldowns (
+                                    cooldown_key, last_shown_date, last_brief_id,
+                                    source_hash, suppressed_until, times_shown
+                                ) VALUES (?, ?, ?, ?, ?, 1)
+                                ON CONFLICT(cooldown_key) DO UPDATE SET
+                                    last_shown_date = excluded.last_shown_date,
+                                    last_brief_id = excluded.last_brief_id,
+                                    source_hash = excluded.source_hash,
+                                    suppressed_until = excluded.suppressed_until,
+                                    times_shown = cooldowns.times_shown + 1
+                                """,
+                                (ckey, brief_date, brief_id, shash, suppressed_until),
+                            )
+                        self._record_run_attempt(
+                            started_at=started_at,
+                            finished_at=created,
+                            date_str=brief_date,
+                            status=status,
+                            model=chosen_model,
+                            harness=harness,
+                            pull=pull,
+                            duration_ms=duration_ms,
+                            brief_id=brief_id,
+                            sources_summary=sources_summary,
+                            conn=conn,
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
 
-        return record
+            return record
+        except Exception as exc:
+            if not dry_run:
+                with contextlib.suppress(Exception):
+                    self._record_run_attempt(
+                        started_at=started_at,
+                        finished_at=utc_iso(),
+                        date_str=brief_date,
+                        status="error",
+                        model=chosen_model,
+                        harness=harness,
+                        pull=pull,
+                        duration_ms=int((time.monotonic() - started_mono) * 1000),
+                        error=f"{type(exc).__name__}: {exc}",
+                        sources_summary=sources_summary,
+                    )
+            raise
 
     def get_brief(
         self,
@@ -4316,6 +4464,218 @@ class Store:
                 }
             )
         return out
+
+    @staticmethod
+    def _brief_detail_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "brief_id": row["brief_id"],
+            "date": row["date"],
+            "created_at": row["created_at"],
+            "status": row["status"],
+            "harness": row["harness"],
+            "model": row["model"],
+            "constitution_sha": row["constitution_sha"],
+            "guidance_version": row["guidance_version"],
+            "snapshot_sha": row["snapshot_sha"],
+            "deliver_verbatim_md": row["deliver_verbatim_md"],
+            "items": json.loads(row["items_json"]),
+            "producer_notes": json.loads(row["producer_notes_json"]),
+            "trace": json.loads(row["trace_json"]),
+        }
+
+    def get_brief_detail(self, brief_id: str) -> dict[str, Any]:
+        """Return full stored briefing detail (including trace) for the web inspector."""
+        self.ensure()
+        with self._locked(exclusive=False):
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM briefs WHERE brief_id = ?",
+                    (brief_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+        if row is None:
+            raise NotFoundError(f"no briefing found for {brief_id}")
+        return self._brief_detail_from_row(row)
+
+    def inspector_state(
+        self,
+        *,
+        brief_id: str | None = None,
+        briefs_limit: int = 30,
+        runs_limit: int = 30,
+        feedback_limit: int = 100,
+    ) -> dict[str, Any]:
+        """Return a read-only, secret-redacted state snapshot for the web inspector."""
+        self.ensure()
+        cfg: SourceConfig | None = None
+        config_error: str | None = None
+        try:
+            cfg = load_config(self.root, self.explicit_config)
+        except Exception as exc:
+            config_error = redact_secret_url(str(exc))[:240]
+
+        tz_name = cfg.timezone if cfg is not None else "UTC"
+        try:
+            today_str = datetime.datetime.now(ZoneInfo(tz_name)).date().isoformat()
+        except Exception:
+            today_str = utc_now().date().isoformat()
+
+        constitution_md = self.constitution_text()
+        constitution_sha = self.constitution_sha()[:12]
+        guidance_error: str | None = None
+        try:
+            guidance_md = self.guidance_text()
+        except Exception as exc:
+            guidance_md = ""
+            guidance_error = redact_secret_url(str(exc))[:240]
+        g_version = self.guidance_version()
+
+        b_cap = max(1, min(100, int(briefs_limit)))
+        r_cap = max(1, min(100, int(runs_limit)))
+        f_cap = max(1, min(200, int(feedback_limit)))
+
+        with self._locked(exclusive=False):
+            conn = self._connect()
+            try:
+                brief_rows = conn.execute(
+                    "SELECT brief_id, date, created_at, status, harness, model, "
+                    "constitution_sha, guidance_version, snapshot_sha, items_json "
+                    "FROM briefs ORDER BY date DESC, created_at DESC LIMIT ?",
+                    (b_cap,),
+                ).fetchall()
+                if brief_id:
+                    sel_row = conn.execute(
+                        "SELECT * FROM briefs WHERE brief_id = ?",
+                        (brief_id,),
+                    ).fetchone()
+                else:
+                    sel_row = conn.execute(
+                        "SELECT * FROM briefs ORDER BY date DESC, created_at DESC LIMIT 1"
+                    ).fetchone()
+                fb_rows = conn.execute(
+                    "SELECT id, created_at, brief_id, item_id, kind, text "
+                    "FROM feedback ORDER BY id DESC LIMIT ?",
+                    (f_cap,),
+                ).fetchall()
+                cd_rows = conn.execute(
+                    "SELECT cooldown_key, last_shown_date, last_brief_id, "
+                    "source_hash, suppressed_until, times_shown "
+                    "FROM cooldowns ORDER BY suppressed_until DESC, cooldown_key ASC"
+                ).fetchall()
+                retro_rows = conn.execute(
+                    "SELECT id, created_at, from_version, to_version, window_days, "
+                    "applied, rationale, evidence_json, uncertainty, proposals_json "
+                    "FROM retro_runs ORDER BY id DESC LIMIT 30"
+                ).fetchall()
+                run_rows = conn.execute(
+                    "SELECT id, started_at, finished_at, date, status, model, harness, "
+                    "pull, duration_ms, brief_id, error, sources_summary_json "
+                    "FROM run_attempts ORDER BY id DESC LIMIT ?",
+                    (r_cap,),
+                ).fetchall()
+            finally:
+                conn.close()
+
+        briefs: list[dict[str, Any]] = []
+        for r in brief_rows:
+            items = json.loads(r["items_json"])
+            briefs.append(
+                {
+                    "brief_id": r["brief_id"],
+                    "date": r["date"],
+                    "created_at": r["created_at"],
+                    "status": r["status"],
+                    "harness": r["harness"],
+                    "model": r["model"],
+                    "constitution_sha": r["constitution_sha"],
+                    "guidance_version": r["guidance_version"],
+                    "snapshot_sha": r["snapshot_sha"],
+                    "item_count": len(items),
+                    "titles": [i.get("title") for i in items],
+                }
+            )
+
+        cooldowns = [
+            {
+                "cooldown_key": r["cooldown_key"],
+                "last_shown_date": r["last_shown_date"],
+                "last_brief_id": r["last_brief_id"],
+                "source_hash": r["source_hash"],
+                "suppressed_until": r["suppressed_until"],
+                "times_shown": r["times_shown"],
+                "active": str(r["suppressed_until"]) >= today_str,
+            }
+            for r in cd_rows
+        ]
+
+        retros = [
+            {
+                "id": r["id"],
+                "created_at": r["created_at"],
+                "from_version": r["from_version"],
+                "to_version": r["to_version"],
+                "window_days": r["window_days"],
+                "applied": bool(r["applied"]),
+                "rationale": r["rationale"],
+                "evidence": json.loads(r["evidence_json"]),
+                "uncertainty": r["uncertainty"],
+                "proposals": json.loads(r["proposals_json"]),
+            }
+            for r in retro_rows
+        ]
+
+        runs = [
+            {
+                "id": r["id"],
+                "started_at": r["started_at"],
+                "finished_at": r["finished_at"],
+                "date": r["date"],
+                "status": r["status"],
+                "model": r["model"],
+                "harness": r["harness"],
+                "pull": bool(r["pull"]),
+                "duration_ms": r["duration_ms"],
+                "brief_id": r["brief_id"],
+                "error": r["error"],
+                "sources_summary": json.loads(r["sources_summary_json"] or "{}"),
+            }
+            for r in run_rows
+        ]
+
+        inputs_manifest = (
+            build_public_inputs_manifest(cfg.inputs) if cfg is not None else []
+        )
+
+        return {
+            "generated_at": utc_iso(),
+            "today": today_str,
+            "timezone": tz_name,
+            "default_model": resolve_model(None, cfg.model if cfg else None),
+            "config_error": config_error,
+            "inputs": inputs_manifest,
+            "constitution": {
+                "sha": constitution_sha,
+                "chars": len(constitution_md),
+                "text": constitution_md,
+            },
+            "guidance": {
+                "version": g_version,
+                "chars": len(guidance_md),
+                "max_chars": MAX_GUIDANCE_CHARS,
+                "text": guidance_md,
+                "error": guidance_error,
+            },
+            "briefs": briefs,
+            "selected_brief": (
+                self._brief_detail_from_row(sel_row) if sel_row is not None else None
+            ),
+            "feedback": [dict(r) for r in fb_rows],
+            "cooldowns": cooldowns,
+            "retro_runs": retros,
+            "run_attempts": runs,
+        }
 
     def record_feedback(
         self,
