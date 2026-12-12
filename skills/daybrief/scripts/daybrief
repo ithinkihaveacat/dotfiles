@@ -46,7 +46,8 @@ DEFAULT_TIMEZONE = "Europe/London"
 GEMINI_BASE_DEFAULT = "https://generativelanguage.googleapis.com/v1beta"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 MAX_GUIDANCE_CHARS = 2000
-MAX_SOURCE_READ_BYTES = 16 * 1024
+MAX_SOURCE_READ_BYTES = 8 * 1024
+MAX_LIST_SOURCE_FILES = 60
 MAX_SCOUT_CALLS = 3
 MAX_SCOUT_QUERY_CHARS = 120
 MAX_EDITOR_STEPS = 10
@@ -57,6 +58,10 @@ MIN_MAIL_LOOKBACK_DAYS = 1
 MAX_MAIL_LOOKBACK_DAYS = 30
 MAX_MAIL_READS_PER_RUN = 5
 MAX_MAIL_MAPS_PER_RUN = 2
+MAX_MAIL_READ_BODY_CHARS = 8_000
+MAX_MAIL_ATTACHMENT_CHARS = 3_000
+MAX_MAIL_ATTACHMENTS_PER_READ = 3
+MAX_STAGE1_MAIL_STRUCTURED_ITEMS = 10
 MAIL_STAGE1_TABLES = ("orders", "invoices", "shipping", "travel", "threads")
 MAIL_STRUCTURED_TABLES = (*MAIL_STAGE1_TABLES, "auth_or_secret")
 MAIL_CATEGORIES = (*MAIL_STRUCTURED_TABLES, "other")
@@ -2600,7 +2605,7 @@ def safe_list_source_files(
     source: str,
     subdir: str = "",
     *,
-    limit: int = 120,
+    limit: int = MAX_LIST_SOURCE_FILES,
 ) -> list[str]:
     root = source_roots.get(source)
     if root is None or not root.is_dir():
@@ -3096,7 +3101,8 @@ class MailToolSession:
             raw_b = args.get(bool_key)
             if isinstance(raw_b, bool):
                 mcp_args[bool_key] = raw_b
-        return call_mail_mcp_tool(self.spec, "list_messages", mcp_args)
+        res = call_mail_mcp_tool(self.spec, "list_messages", mcp_args)
+        return _compact_mail_list_response(res)
 
     def query_mail_structured(self, args: dict[str, Any]) -> dict[str, Any]:
         table = str(args.get("table") or "").strip()
@@ -3110,7 +3116,8 @@ class MailToolSession:
             raw_v = args.get(str_key)
             if isinstance(raw_v, str) and raw_v.strip():
                 mcp_args[str_key] = raw_v.strip()
-        return call_mail_mcp_tool(self.spec, "query_structured", mcp_args)
+        res = call_mail_mcp_tool(self.spec, "query_structured", mcp_args)
+        return _compact_mail_list_response(res)
 
     def read_mail_message(self, args: dict[str, Any]) -> dict[str, Any]:
         mid = str(args.get("message_id") or "").strip()
@@ -3126,6 +3133,7 @@ class MailToolSession:
         res = call_mail_mcp_tool(self.spec, "read_message", {"message_id": mid})
         if "error" not in res:
             self.reads_used += 1
+            return _compact_mail_read_response(res)
         return res
 
     def extract_from_mail(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -3163,12 +3171,356 @@ class MailToolSession:
         return res
 
 
-def _accumulate_usage(acc: dict[str, int], resp: dict[str, Any]) -> None:
+def _strip_empty_fields(
+    obj: dict[str, Any],
+    *,
+    drop_keys: frozenset[str] = frozenset(),
+    drop_false_keys: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in obj.items():
+        if k in drop_keys:
+            continue
+        if v is None or v == "" or v == [] or v == {}:
+            continue
+        if k in drop_false_keys and v is False:
+            continue
+        out[k] = v
+    return out
+
+
+def _compact_mail_item(
+    item: dict[str, Any], *, keep_rfc822: bool = False
+) -> dict[str, Any]:
+    is_withheld = bool(item.get("withheld"))
+    drop_keys = {"id", "internal_date_ms", "body_withheld", "labels"}
+    if not keep_rfc822 and not is_withheld:
+        drop_keys.add("rfc822_message_id")
+    out = _strip_empty_fields(
+        item,
+        drop_keys=frozenset(drop_keys),
+        drop_false_keys=frozenset({"is_bulk", "withheld", "action_needed"}),
+    )
+    labels = item.get("labels")
+    if isinstance(labels, list) and "UNREAD" in labels:
+        out["unread"] = True
+    return out
+
+
+def _compact_mail_list_response(res: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(res, dict) or "error" in res:
+        return res
+    items = res.get("items")
+    if not isinstance(items, list):
+        return res
+    out = dict(res)
+    out["items"] = [
+        _compact_mail_item(it, keep_rfc822=bool(it.get("withheld")))
+        if isinstance(it, dict)
+        else it
+        for it in items
+    ]
+    return out
+
+
+def _compact_mail_read_response(res: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(res, dict) or "error" in res:
+        return res
+    out = _compact_mail_item(res, keep_rfc822=bool(res.get("withheld")))
+    out.pop("budget", None)
+    if out.get("redacted_urls_count") == 0:
+        out.pop("redacted_urls_count", None)
+    if out.get("hidden_content_stripped") == 0:
+        out.pop("hidden_content_stripped", None)
+    body = out.get("normalized_text")
+    if isinstance(body, str) and len(body) > MAX_MAIL_READ_BODY_CHARS:
+        out["normalized_text"] = body[:MAX_MAIL_READ_BODY_CHARS] + "\n… [truncated]"
+    raw_atts = out.get("attachments")
+    if isinstance(raw_atts, list):
+        slim_atts: list[Any] = []
+        for att in raw_atts[:MAX_MAIL_ATTACHMENTS_PER_READ]:
+            if not isinstance(att, dict):
+                slim_atts.append(att)
+                continue
+            a_copy = _strip_empty_fields(att)
+            for tkey in ("text", "extracted_text"):
+                tval = a_copy.get(tkey)
+                if isinstance(tval, str) and len(tval) > MAX_MAIL_ATTACHMENT_CHARS:
+                    a_copy[tkey] = tval[:MAX_MAIL_ATTACHMENT_CHARS] + "\n… [truncated]"
+            slim_atts.append(a_copy)
+        if slim_atts:
+            out["attachments"] = slim_atts
+        else:
+            out.pop("attachments", None)
+    return out
+
+
+def _compact_mail_source(mail: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(mail, dict) or not mail.get("available"):
+        return mail
+    out: dict[str, Any] = {
+        k: v
+        for k, v in mail.items()
+        if k
+        not in {
+            "structured",
+            "action_needed",
+            "tagged",
+            "withheld_stubs",
+            "gateway_status",
+        }
+    }
+    gw = mail.get("gateway_status")
+    if isinstance(gw, dict) and gw.get("last_sync_at"):
+        out["last_sync_at"] = gw["last_sync_at"]
+
+    structured = mail.get("structured")
+    if isinstance(structured, dict):
+        slim_struct: dict[str, list[dict[str, Any]]] = {}
+        for tbl, rows in structured.items():
+            if not isinstance(rows, list):
+                continue
+            seen_mids: set[str] = set()
+            compacted: list[dict[str, Any]] = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                mid = str(row.get("message_id") or "")
+                if mid and mid in seen_mids:
+                    continue
+                if mid:
+                    seen_mids.add(mid)
+                compacted.append(_compact_mail_item(row))
+                if len(compacted) >= MAX_STAGE1_MAIL_STRUCTURED_ITEMS:
+                    break
+            if compacted:
+                slim_struct[tbl] = compacted
+        if slim_struct:
+            out["structured"] = slim_struct
+
+    action_mids: set[str] = set()
+    raw_action = mail.get("action_needed")
+    if isinstance(raw_action, list):
+        slim_action: list[dict[str, Any]] = []
+        for row in raw_action:
+            if not isinstance(row, dict):
+                continue
+            mid = str(row.get("message_id") or "")
+            if mid:
+                action_mids.add(mid)
+            slim_action.append(_compact_mail_item(row))
+        if slim_action:
+            out["action_needed"] = slim_action
+
+    raw_tagged = mail.get("tagged")
+    if isinstance(raw_tagged, dict):
+        slim_tagged: dict[str, list[dict[str, Any]]] = {}
+        for tag, rows in raw_tagged.items():
+            if not isinstance(rows, list):
+                continue
+            compacted_tag: list[dict[str, Any]] = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                mid = str(row.get("message_id") or "")
+                if mid and mid in action_mids:
+                    compacted_tag.append({"message_id": mid, "in_action_needed": True})
+                else:
+                    compacted_tag.append(_compact_mail_item(row))
+            if compacted_tag:
+                slim_tagged[tag] = compacted_tag
+        if slim_tagged:
+            out["tagged"] = slim_tagged
+
+    raw_stubs = mail.get("withheld_stubs")
+    if isinstance(raw_stubs, list) and raw_stubs:
+        out["withheld_stubs"] = [
+            _compact_mail_item(st, keep_rfc822=True) if isinstance(st, dict) else st
+            for st in raw_stubs
+        ]
+    return out
+
+
+def compact_snapshot_for_editor(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Return a slimmed copy of the Stage 1 snapshot for the editor prompt.
+
+    Removes duplicate top-level mail, redundant/internal hash fields,
+    empty/false-default keys, and duplicate cross-bucket entries while
+    preserving all actionable facts and URLs.
+    """
+    out: dict[str, Any] = {}
+    sources = snapshot.get("sources")
+    has_sources_mail = isinstance(sources, dict) and "mail" in sources
+
+    for k, v in snapshot.items():
+        if k == "mail" and has_sources_mail:
+            continue
+        if k == "pulled_mirrors" and not v:
+            continue
+        if k == "mail" and isinstance(v, dict):
+            out[k] = _compact_mail_source(v)
+            continue
+        if k == "sources" and isinstance(v, dict):
+            slim_sources: dict[str, Any] = {}
+            for sk, sv in v.items():
+                if not isinstance(sv, dict):
+                    slim_sources[sk] = sv
+                    continue
+                if sk == "mail":
+                    slim_sources[sk] = _compact_mail_source(sv)
+                elif sk == "taskgo" and sv.get("available"):
+                    tg = dict(sv)
+                    if isinstance(tg.get("projects"), list):
+                        slim_projs: list[dict[str, Any]] = []
+                        for p in tg["projects"]:
+                            if not isinstance(p, dict):
+                                continue
+                            pc = _strip_empty_fields(
+                                p, drop_false_keys=frozenset({"dormant"})
+                            )
+                            if pc.get("open_tasks", 0) == 0:
+                                pc.pop("links", None)
+                                if (
+                                    isinstance(pc.get("summary"), str)
+                                    and len(pc["summary"]) > 120
+                                ):
+                                    pc["summary"] = pc["summary"][:119].rstrip() + "…"
+                            slim_projs.append(pc)
+                        tg["projects"] = slim_projs
+                    seen_tids: set[str] = set()
+                    for bucket in ("in_progress", "ready"):
+                        rows = tg.get(bucket)
+                        if not isinstance(rows, list):
+                            continue
+                        slim_rows: list[dict[str, Any]] = []
+                        for r in rows:
+                            if not isinstance(r, dict):
+                                continue
+                            tid = str(r.get("id") or "")
+                            if tid:
+                                seen_tids.add(tid)
+                            slim_rows.append(
+                                _strip_empty_fields(
+                                    r, drop_keys=frozenset({"state_hash"})
+                                )
+                            )
+                        tg[bucket] = slim_rows
+                    if isinstance(tg.get("due_soon"), list):
+                        slim_due: list[dict[str, Any]] = []
+                        for r in tg["due_soon"]:
+                            if not isinstance(r, dict):
+                                continue
+                            tid = str(r.get("id") or "")
+                            if tid and tid in seen_tids:
+                                slim_due.append(
+                                    _strip_empty_fields(
+                                        {
+                                            "id": tid,
+                                            "project": r.get("project"),
+                                            "due": r.get("due"),
+                                            "days_until_due": r.get("days_until_due"),
+                                        }
+                                    )
+                                )
+                            else:
+                                slim_due.append(
+                                    _strip_empty_fields(
+                                        r, drop_keys=frozenset({"state_hash"})
+                                    )
+                                )
+                        tg["due_soon"] = slim_due
+                    slim_sources[sk] = _strip_empty_fields(tg)
+                elif sk == "calendar" and sv.get("available"):
+                    cal = dict(sv)
+                    if isinstance(cal.get("events"), list):
+                        cal["events"] = [
+                            _strip_empty_fields(
+                                ev,
+                                drop_keys=frozenset({"uid_hash"}),
+                                drop_false_keys=frozenset(
+                                    {"all_day", "from_rrule", "recurrence_override"}
+                                ),
+                            )
+                            if isinstance(ev, dict)
+                            else ev
+                            for ev in cal["events"]
+                        ]
+                    slim_sources[sk] = cal
+                elif sk == "tripit" and sv.get("available"):
+                    tr = dict(sv)
+                    if isinstance(tr.get("upcoming_trips"), list):
+                        tr["upcoming_trips"] = [
+                            _strip_empty_fields(
+                                item,
+                                drop_keys=frozenset({"uid_hash"}),
+                                drop_false_keys=frozenset({"all_day"}),
+                            )
+                            if isinstance(item, dict)
+                            else item
+                            for item in tr["upcoming_trips"]
+                        ]
+                    slim_sources[sk] = tr
+                elif sk == "pinboard" and sv.get("available"):
+                    pb = dict(sv)
+                    seen_bm: set[str] = set()
+                    for bucket in ("recent", "toread", "contextual_matches"):
+                        rows = pb.get(bucket)
+                        if not isinstance(rows, list):
+                            continue
+                        slim_bms: list[dict[str, Any]] = []
+                        for bm in rows:
+                            if not isinstance(bm, dict):
+                                continue
+                            key = str(bm.get("hash") or bm.get("url") or "")
+                            if key and key in seen_bm:
+                                continue
+                            if key:
+                                seen_bm.add(key)
+                            slim_bms.append(
+                                _strip_empty_fields(
+                                    bm,
+                                    drop_keys=frozenset({"hash"}),
+                                    drop_false_keys=frozenset({"toread"}),
+                                )
+                            )
+                        pb[bucket] = slim_bms
+                    slim_sources[sk] = _strip_empty_fields(pb)
+                elif sk == "chalk" and sv.get("available"):
+                    ck = dict(sv)
+                    ck.pop("preferred_matches", None)
+                    if isinstance(ck.get("drops"), list):
+                        ck["drops"] = [
+                            _strip_empty_fields(
+                                d,
+                                drop_false_keys=frozenset({"preferred_brand_match"}),
+                            )
+                            if isinstance(d, dict)
+                            else d
+                            for d in ck["drops"]
+                        ]
+                    slim_sources[sk] = _strip_empty_fields(ck)
+                else:
+                    slim_sources[sk] = sv
+            out[k] = slim_sources
+            continue
+        if k == "operational_memory" and isinstance(v, dict):
+            om = _strip_empty_fields(v)
+            if om:
+                out[k] = om
+            continue
+        out[k] = v
+    return out
+
+
+def _accumulate_usage(
+    acc: dict[str, Any], resp: dict[str, Any], *, phase: str = "investigate"
+) -> dict[str, Any] | None:
     """Sum Gemini usageMetadata token counts across investigation + synthesis calls."""
     meta = resp.get("usageMetadata")
     if not isinstance(meta, dict):
-        return
-    acc["calls"] = acc.get("calls", 0) + 1
+        return None
+    acc["calls"] = int(acc.get("calls", 0)) + 1
+    turn: dict[str, Any] = {"call": acc["calls"], "phase": phase}
     for dst, src in (
         ("prompt_tokens", "promptTokenCount"),
         ("output_tokens", "candidatesTokenCount"),
@@ -3178,7 +3530,13 @@ def _accumulate_usage(acc: dict[str, int], resp: dict[str, Any]) -> None:
     ):
         val = meta.get(src)
         if isinstance(val, int) and val >= 0:
-            acc[dst] = acc.get(dst, 0) + val
+            acc[dst] = int(acc.get(dst, 0)) + val
+            if dst != "total_tokens":
+                turn[dst] = val
+    turns = acc.setdefault("turns", [])
+    if isinstance(turns, list):
+        turns.append(turn)
+    return turn
 
 
 def _gemini_post(
@@ -3324,7 +3682,10 @@ EDITOR_SYSTEM_PROMPT = (
     "`query_mail_structured`, `read_mail_message`, `extract_from_mail`) "
     "BEFORE issuing `web_scout`. `web_scout` is single-wave (<=120 chars, up "
     "to 3 parallel queries in one turn; unavailable on later turns once web "
-    "results enter context).\n"
+    "results enter context). Be selective with Stage 2 tool calls: inspect "
+    "only files or emails needed to verify a candidate briefing item, and "
+    "avoid reading large design specs or reference docs unless directly "
+    "relevant to an upcoming deadline or change.\n"
     "- Inline links & URL provenance: in `deliver_verbatim_to_user`, embed "
     "concise, natural inline Markdown links (`[Anchor](https://...)`) directly "
     "on concrete web items whenever a verified `https://` URL is present in "
@@ -3384,11 +3745,17 @@ def run_gemini_editor(
         compact_date=brief_date.replace("-", ""),
     )
 
+    observed_urls = collect_observed_urls(snapshot)
+    raw_snap_json = json.dumps(snapshot, ensure_ascii=False, indent=2)
+    editor_snapshot = compact_snapshot_for_editor(snapshot)
+    compact_snap_json = json.dumps(
+        editor_snapshot, ensure_ascii=False, separators=(",", ":")
+    )
+
     user_prompt = (
         "Here is today's Stage 1 read-only orientation snapshot (JSON). "
         "Inspect the most promising cross-source intersections using your "
-        "read-only tools, then produce today's Daybrief JSON.\n\n"
-        + json.dumps(snapshot, ensure_ascii=False, indent=2)
+        "read-only tools, then produce today's Daybrief JSON.\n\n" + compact_snap_json
     )
 
     contents: list[dict[str, Any]] = [
@@ -3396,15 +3763,17 @@ def run_gemini_editor(
     ]
     trace: list[dict[str, Any]] = []
     scout_audit: list[dict[str, Any]] = []
-    usage: dict[str, int] = {
+    usage: dict[str, Any] = {
         "calls": 0,
         "prompt_tokens": 0,
         "output_tokens": 0,
         "thought_tokens": 0,
         "cached_tokens": 0,
         "total_tokens": 0,
+        "stage1_raw_chars": len(raw_snap_json),
+        "stage1_prompt_chars": len(user_prompt),
+        "turns": [],
     }
-    observed_urls = collect_observed_urls(snapshot)
     scout_calls = 0
     scout_wave_completed = False
     local_only_tools = [t for t in all_tools if t["name"] != "web_scout"]
@@ -3515,7 +3884,7 @@ def run_gemini_editor(
             "generationConfig": {"temperature": 0.3},
         }
         resp = _gemini_post(model, payload)
-        _accumulate_usage(usage, resp)
+        turn_rec = _accumulate_usage(usage, resp, phase="investigate")
         candidates = resp.get("candidates") or []
         if not candidates:
             raise Error("Gemini returned no candidates during editor investigation")
@@ -3531,6 +3900,7 @@ def run_gemini_editor(
         contents.append(model_content)
         fn_responses: list[dict[str, Any]] = []
         turn_ran_scout = False
+        turn_tool_chars = 0
         for fc in fcalls:
             fname = str(fc.get("name", ""))
             fargs = fc.get("args") or {}
@@ -3538,6 +3908,8 @@ def run_gemini_editor(
                 turn_ran_scout = True
             out = execute_tool(fname, fargs if isinstance(fargs, dict) else {})
             collect_observed_urls(out, observed_urls)
+            resp_chars = len(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+            turn_tool_chars += resp_chars
             trace.append(
                 {
                     "step": step + 1,
@@ -3548,14 +3920,20 @@ def run_gemini_editor(
                         else fargs
                     ),
                     "ok": "error" not in out,
+                    "response_chars": resp_chars,
                 }
             )
             fn_responses.append({"functionResponse": {"name": fname, "response": out}})
+        if turn_rec is not None:
+            turn_rec["tool_calls"] = len(fcalls)
+            turn_rec["tool_response_chars"] = turn_tool_chars
         if turn_ran_scout and scout_calls > 0:
             scout_wave_completed = True
         contents.append({"role": "user", "parts": fn_responses})
 
     # Final structured Producer's Packet pass (no tools, strict responseSchema).
+    # Keep implicit caching enabled here so the final turn reuses the cached
+    # multi-turn investigation prefix instead of paying uncached input rates.
     contents.append(
         {
             "role": "user",
@@ -3581,10 +3959,9 @@ def run_gemini_editor(
             "responseMimeType": "application/json",
             "responseSchema": BRIEF_RESPONSE_SCHEMA,
         },
-        "cacheControl": {"mode": "OFF"},
     }
     final_resp = _gemini_post(model, final_payload)
-    _accumulate_usage(usage, final_resp)
+    _accumulate_usage(usage, final_resp, phase="synthesize")
     cands = final_resp.get("candidates") or []
     if not cands:
         raise Error("Gemini returned no candidates on structured synthesis")

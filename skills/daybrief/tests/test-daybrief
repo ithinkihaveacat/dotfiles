@@ -5032,6 +5032,393 @@ def test_web_inspector_ui_and_run_attempts(
     return "inspector UI, strict Access email check, CSP, secret redaction, and run_attempts verified"
 
 
+def test_prompt_compaction_caps_and_telemetry(tmp: Path) -> str:
+    """Verify Stage 1 compaction, Stage 2 caps, cache reuse, and per-turn telemetry."""
+    cli = load_cli()
+    mail_block = {
+        "available": True,
+        "status": "ok",
+        "id": "mail",
+        "label": "Mail",
+        "since": "2026-12-01",
+        "lookback_days": 14,
+        "gateway_status": {
+            "last_sync_at": "2026-12-12T06:00:00Z",
+            "counts": {"total": 100},
+            "budget": {"daily_remaining": 190},
+        },
+        "structured": {
+            "orders": [
+                {
+                    "id": i,
+                    "message_id": f"m-ord-{i}",
+                    "gmail_url": f"https://mail.google.com/mail/#all/m-ord-{i}",
+                    "internal_date_ms": 1797000000000 + i,
+                    "internal_date": "2026-12-11T10:00:00Z",
+                    "rfc822_message_id": f"<ord-{i}@example.test>",
+                    "vendor": "Acme",
+                    "order_number": "",
+                    "summary": f"Order {i}",
+                }
+                for i in range(15)
+            ]
+        },
+        "action_needed": [
+            {
+                "message_id": "m-act-1",
+                "thread_id": "t-act-1",
+                "gmail_url": "https://mail.google.com/mail/#all/m-act-1",
+                "internal_date_ms": 1797000001000,
+                "internal_date": "2026-12-11T11:00:00Z",
+                "rfc822_message_id": "<act-1@example.test>",
+                "labels": ["INBOX", "UNREAD"],
+                "is_bulk": False,
+                "withheld": False,
+                "body_withheld": True,
+                "action_needed": True,
+                "tags": [],
+                "subject": "Please confirm time",
+            }
+        ],
+        "tagged": {
+            "family": [
+                {
+                    "message_id": "m-act-1",
+                    "subject": "Please confirm time",
+                    "internal_date_ms": 1797000001000,
+                },
+                {
+                    "message_id": "m-tag-2",
+                    "internal_date_ms": 1797000002000,
+                    "internal_date": "2026-12-11T12:00:00Z",
+                    "rfc822_message_id": "<tag-2@example.test>",
+                    "labels": ["INBOX"],
+                    "subject": "Weekend plan",
+                },
+            ]
+        },
+        "withheld_stubs": [
+            {
+                "message_id": "m-auth-1",
+                "rfc822_message_id": "<auth-1@example.test>",
+                "gmail_url": "https://mail.google.com/mail/#all/m-auth-1",
+                "withheld": True,
+                "reason": "auth_or_secret",
+            }
+        ],
+    }
+    task_row = {
+        "id": "TASK-AAA11",
+        "project": "demo",
+        "status": "in-progress",
+        "title": "Ship compaction",
+        "goal": "Cut prompt size",
+        "due": "2026-12-14",
+        "stale_after": None,
+        "blocked_by": [],
+        "wait_for": [],
+        "path": "demo/tasks/TASK-AAA11.md",
+        "state_hash": "deadbeef1234",
+    }
+    raw_snap = {
+        "date": "2026-12-12",
+        "timezone": "Europe/London",
+        "pulled_mirrors": [],
+        "mail": mail_block,
+        "sources": {
+            "mail": mail_block,
+            "taskgo": {
+                "available": True,
+                "projects": [
+                    {
+                        "project": "idle",
+                        "summary": "x" * 200,
+                        "open_tasks": 0,
+                        "done_tasks": 3,
+                        "dormant": False,
+                        "links": [{"text": "ref", "url": "https://example.test/ref"}],
+                    }
+                ],
+                "in_progress": [task_row],
+                "ready": [],
+                "due_soon": [{**task_row, "days_until_due": 2}],
+            },
+            "chalk": {
+                "available": True,
+                "drops": [
+                    {
+                        "vendor": "Norse",
+                        "cur_price": 50.0,
+                        "preferred_brand_match": True,
+                    },
+                    {
+                        "vendor": "Other",
+                        "cur_price": 40.0,
+                        "preferred_brand_match": False,
+                    },
+                ],
+                "preferred_matches": [
+                    {
+                        "vendor": "Norse",
+                        "cur_price": 50.0,
+                        "preferred_brand_match": True,
+                    }
+                ],
+            },
+            "pinboard": {
+                "available": True,
+                "recent": [
+                    {
+                        "hash": "bm1",
+                        "url": "https://example.test/1",
+                        "title": "One",
+                        "notes": "",
+                        "tags": [],
+                        "toread": False,
+                    }
+                ],
+                "toread": [
+                    {
+                        "hash": "bm1",
+                        "url": "https://example.test/1",
+                        "title": "One",
+                        "notes": "",
+                        "tags": [],
+                        "toread": True,
+                    }
+                ],
+                "contextual_matches": [],
+            },
+        },
+        "operational_memory": {"active_cooldowns": [], "recent_feedback": []},
+    }
+
+    compacted = cli.compact_snapshot_for_editor(raw_snap)
+    assert "mail" not in compacted, "duplicate top-level mail must be removed"
+    assert "pulled_mirrors" not in compacted
+    assert "operational_memory" not in compacted
+
+    cm = compacted["sources"]["mail"]
+    assert len(cm["structured"]["orders"]) == cli.MAX_STAGE1_MAIL_STRUCTURED_ITEMS
+    ord0 = cm["structured"]["orders"][0]
+    assert "rfc822_message_id" not in ord0
+    assert "internal_date_ms" not in ord0
+    assert "id" not in ord0
+    assert "order_number" not in ord0
+    act0 = cm["action_needed"][0]
+    assert act0.get("unread") is True
+    assert "labels" not in act0
+    assert "rfc822_message_id" not in act0
+    assert cm["tagged"]["family"][0] == {
+        "message_id": "m-act-1",
+        "in_action_needed": True,
+    }
+    stub0 = cm["withheld_stubs"][0]
+    assert stub0["rfc822_message_id"] == "<auth-1@example.test>"
+    assert stub0["gmail_url"] == "https://mail.google.com/mail/#all/m-auth-1"
+
+    ctg = compacted["sources"]["taskgo"]
+    assert "state_hash" not in ctg["in_progress"][0]
+    assert "blocked_by" not in ctg["in_progress"][0]
+    assert "links" not in ctg["projects"][0]
+    assert len(ctg["projects"][0]["summary"]) <= 120
+    assert set(ctg["due_soon"][0].keys()) == {
+        "id",
+        "project",
+        "due",
+        "days_until_due",
+    }
+
+    cck = compacted["sources"]["chalk"]
+    assert "preferred_matches" not in cck
+    assert "preferred_brand_match" not in cck["drops"][1]
+    assert cck["drops"][0]["preferred_brand_match"] is True
+
+    cpb = compacted["sources"]["pinboard"]
+    assert len(cpb["recent"]) == 1
+    assert "hash" not in cpb["recent"][0]
+    assert "toread" not in cpb
+
+    # Stage 2 read caps: file read <= 8 KiB, mail body <= 8000 chars, attachment <= 3000.
+    big_root = tmp / "big-src"
+    big_root.mkdir(parents=True, exist_ok=True)
+    (big_root / "huge.md").write_text("A" * 20_000, encoding="utf-8")
+    read_txt = cli.safe_read_source_file({"big": big_root}, "big", "huge.md")
+    assert read_txt.endswith("… [truncated]")
+    assert len(read_txt.encode("utf-8")) <= cli.MAX_SOURCE_READ_BYTES + 32
+
+    big_mail = cli._compact_mail_read_response(
+        {
+            "message_id": "m-big",
+            "rfc822_message_id": "<big@example.test>",
+            "internal_date_ms": 1797000009000,
+            "normalized_text": "B" * 20_000,
+            "attachments": [
+                {"filename": f"a{i}.txt", "text": "C" * 6_000} for i in range(5)
+            ],
+            "budget": {"daily_remaining": 100},
+            "redacted_urls_count": 0,
+            "hidden_content_stripped": 0,
+        }
+    )
+    assert "budget" not in big_mail
+    assert "rfc822_message_id" not in big_mail
+    assert big_mail["normalized_text"].endswith("… [truncated]")
+    assert len(big_mail["normalized_text"]) <= cli.MAX_MAIL_READ_BODY_CHARS + 32
+    assert len(big_mail["attachments"]) == cli.MAX_MAIL_ATTACHMENTS_PER_READ
+    assert big_mail["attachments"][0]["text"].endswith("… [truncated]")
+
+    # End-to-end mock Gemini check: compact JSON, no cacheControl=OFF on final turn,
+    # per-turn usage + trace response_chars recorded.
+    captured_payloads: list[dict[str, Any]] = []
+
+    class TelemetryGeminiHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            captured_payloads.append(body)
+            idx = len(captured_payloads)
+            if idx == 1:
+                resp = {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {
+                                        "functionCall": {
+                                            "name": "read_source_file",
+                                            "args": {
+                                                "source": "big",
+                                                "rel_path": "huge.md",
+                                            },
+                                        }
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 1200,
+                        "candidatesTokenCount": 40,
+                        "thoughtsTokenCount": 80,
+                        "cachedContentTokenCount": 0,
+                        "totalTokenCount": 1320,
+                    },
+                }
+            elif idx == 2:
+                resp = {
+                    "candidates": [
+                        {"content": {"role": "model", "parts": [{"text": "Done."}]}}
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 2400,
+                        "candidatesTokenCount": 20,
+                        "thoughtsTokenCount": 30,
+                        "cachedContentTokenCount": 1100,
+                        "totalTokenCount": 2450,
+                    },
+                }
+            else:
+                brief_obj = {
+                    "status": "quiet",
+                    "deliver_verbatim_to_user": "Nothing urgent today.",
+                    "items": [],
+                    "backstage_context_for_followups_only": {
+                        "assumptions_and_unknowns": [],
+                        "why_generated_and_provenance": ["Checked demo snapshot."],
+                        "security_and_sanitization_notes": [],
+                    },
+                }
+                resp = {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [{"text": json.dumps(brief_obj)}],
+                            }
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 2500,
+                        "candidatesTokenCount": 90,
+                        "thoughtsTokenCount": 50,
+                        "cachedContentTokenCount": 2350,
+                        "totalTokenCount": 2640,
+                    },
+                }
+            data = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), TelemetryGeminiHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    old_base = os.environ.get("DAYBRIEF_GEMINI_BASE_URL")
+    try:
+        os.environ["DAYBRIEF_GEMINI_BASE_URL"] = f"http://127.0.0.1:{port}"
+        cfg = cli.SourceConfig(
+            timezone="Europe/London",
+            model="gemini-4-hydrogen",
+            owner_emails=[],
+            inputs=[],
+            taskgo_root=None,
+            pinboard_repo=None,
+            private_skills=None,
+            chalk_db=None,
+            chalk_url=None,
+            chalk_headers={},
+            calendars=[],
+            tripit_feeds=[],
+            weather_specs=[],
+            file_roots={"big": big_root},
+        )
+        parsed, trace = cli.run_gemini_editor(
+            model="gemini-4-hydrogen",
+            constitution="Test constitution",
+            guidance="Test guidance",
+            snapshot=raw_snap,
+            cfg=cfg,
+            preferred_brands=[],
+            brief_date="2026-12-12",
+        )
+    finally:
+        if old_base is None:
+            os.environ.pop("DAYBRIEF_GEMINI_BASE_URL", None)
+        else:
+            os.environ["DAYBRIEF_GEMINI_BASE_URL"] = old_base
+        srv.shutdown()
+        srv.server_close()
+
+    assert len(captured_payloads) == 3, len(captured_payloads)
+    first_prompt = captured_payloads[0]["contents"][0]["parts"][0]["text"]
+    assert '\n  "date":' not in first_prompt, "Stage 1 prompt must be compact JSON"
+    assert "cacheControl" not in captured_payloads[-1], (
+        "final synthesis pass must not disable cache"
+    )
+    assert len(trace) == 1
+    assert trace[0]["response_chars"] > 8000
+    usage = parsed["backstage_context_for_followups_only"]["usage"]
+    assert usage["stage1_prompt_chars"] < usage["stage1_raw_chars"]
+    assert len(usage["turns"]) == 3
+    assert usage["turns"][0]["phase"] == "investigate"
+    assert usage["turns"][0]["tool_calls"] == 1
+    assert usage["turns"][0]["tool_response_chars"] == trace[0]["response_chars"]
+    assert usage["turns"][-1]["phase"] == "synthesize"
+    assert usage["turns"][-1]["cached_tokens"] == 2350
+    return (
+        f"Stage 1 {usage['stage1_raw_chars']}->{usage['stage1_prompt_chars']} chars, "
+        "8KiB caps, cache reuse, 3-turn telemetry"
+    )
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="daybrief-test."))
     populated: tuple[Path, str, str, str] | None = None
@@ -5127,6 +5514,10 @@ def main() -> int:
             lambda: test_web_inspector_ui_and_run_attempts(
                 tmp, require_populated()[0], require_populated()[2]
             ),
+        )
+        case(
+            "Stage 1 prompt compaction, Stage 2 read/mail caps, synthesis cache reuse, and per-turn telemetry",
+            lambda: test_prompt_compaction_caps_and_telemetry(tmp),
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
