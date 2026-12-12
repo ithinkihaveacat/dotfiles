@@ -866,6 +866,7 @@ def main() -> int:
                 "messages",
                 "budget_events",
                 "map_cache",
+                "thread_replies",
             }, tables
 
             old_ms = int(clock_sec * 1000) - 4 * 3600 * 1000
@@ -2553,6 +2554,228 @@ def main() -> int:
     case(
         "stub text/plain falls back to HTML and MJML font-size:0/bgcolor inheritance preserves visible text",
         test_stub_plain_fallback_and_mjml_css_inheritance,
+    )
+
+    # 12. Thread-level action_needed resolution, owner SENT replies, and UNREAD label refresh.
+    def test_thread_level_action_needed_and_unread_refresh() -> None:
+        now_ms = int(time.time() * 1000)
+        td_obj = tempfile.TemporaryDirectory()
+        tmp = Path(td_obj.name)
+        try:
+            _run_thread_level_test(tmp, now_ms)
+        finally:
+            td_obj.cleanup()
+
+    def _run_thread_level_test(tmp: Path, now_ms: int) -> None:
+        now_sec = now_ms / 1000.0
+        t_store = core.MailStore(
+            tmp / "thread-res-store",
+            clock=lambda: now_sec,
+        )
+        t_store.init()
+
+        def _mk_msg(
+            mid: str,
+            tid: str,
+            age_hours: float,
+            *,
+            subject: str,
+            labels: list[str] | None = None,
+        ) -> dict[str, Any]:
+            ms = int(now_ms - age_hours * 3600 * 1000)
+            return {
+                "id": mid,
+                "threadId": tid,
+                "internalDate": str(ms),
+                "labelIds": labels if labels is not None else ["INBOX", "UNREAD"],
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Sender <sender@example.test>"},
+                        {"name": "To", "value": "Owner <owner@example.test>"},
+                        {"name": "Subject", "value": subject},
+                    ],
+                    "mimeType": "text/plain",
+                    "body": {
+                        "data": base64.urlsafe_b64encode(
+                            f"Body for {mid}".encode()
+                        ).decode("ascii")
+                    },
+                },
+            }
+
+        def _cls_action(flag: bool) -> Any:
+            return lambda _p, _t: {
+                "category": "personal",
+                "action_needed": flag,
+                "is_auth_or_secret": False,
+                "tags": [],
+                "structured": {},
+            }
+
+        # 1. Thread resolved by a newer non-actionable message in the same thread_id
+        t_store.ingest_message(
+            _mk_msg("m-res-1", "thr-resolved", 48, subject="Can you confirm Friday?"),
+            classifier=_cls_action(True),
+        )
+        t_store.ingest_message(
+            _mk_msg(
+                "m-res-2", "thr-resolved", 24, subject="Re: Can you confirm Friday?"
+            ),
+            classifier=_cls_action(False),
+        )
+
+        # 2. Thread with two action_needed=True messages deduplicates to the newest
+        t_store.ingest_message(
+            _mk_msg("m-dup-1", "thr-followup", 36, subject="Invoice question"),
+            classifier=_cls_action(True),
+        )
+        t_store.ingest_message(
+            _mk_msg("m-dup-2", "thr-followup", 12, subject="Re: Invoice question"),
+            classifier=_cls_action(True),
+        )
+
+        # 3. Thread resolved later by an owner SENT reply
+        t_store.ingest_message(
+            _mk_msg("m-sent-1", "thr-replied", 30, subject="Need your sign-off"),
+            classifier=_cls_action(True),
+        )
+
+        # 4. Thread whose newer message is <30m old (age floor must not be pierced)
+        t_store.ingest_message(
+            _mk_msg("m-rec-1", "thr-recent", 20, subject="Pending question"),
+            classifier=_cls_action(True),
+        )
+        t_store.ingest_message(
+            _mk_msg("m-rec-2", "thr-recent", 0.1, subject="Re: Pending question"),
+            classifier=_cls_action(False),
+        )
+
+        before = t_store.list_messages(action_needed=True, limit=20)["items"]
+        before_ids = [m["message_id"] for m in before]
+        assert before_ids == ["m-dup-2", "m-rec-1", "m-sent-1"], before_ids
+
+        # Recording an owner SENT reply newer than m-sent-1 (and >=30m old) resolves thr-replied
+        t_store.record_thread_reply(
+            "thr-replied", "sent-msg-1", int(now_ms - 10 * 3600 * 1000)
+        )
+        after = t_store.list_messages(action_needed=True, limit=20)["items"]
+        after_ids = [m["message_id"] for m in after]
+        assert after_ids == ["m-dup-2", "m-rec-1"], after_ids
+
+        # 5. End-to-end sync_from_gmail against a loopback mock Gmail server:
+        #    verifies UNREAD label refresh + SENT reply resolution on second sync.
+        g_store = core.MailStore(tmp / "gmail-refresh-store", clock=lambda: now_sec)
+        g_store.init()
+        msg_live_1 = _mk_msg(
+            "g-live-1",
+            "thr-live-1",
+            40,
+            subject="Please reply",
+            labels=["INBOX", "UNREAD"],
+        )
+        msg_live_2 = _mk_msg(
+            "g-live-2", "thr-live-2", 20, subject="FYI note", labels=["INBOX", "UNREAD"]
+        )
+        g_store.ingest_message(msg_live_1, classifier=_cls_action(True))
+        g_store.ingest_message(msg_live_2, classifier=_cls_action(False))
+
+        sent_live_ms = int(now_ms - 5 * 3600 * 1000)
+
+        class MockSyncGmailHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0]
+                if parsed.path.endswith("/labels"):
+                    payload: dict[str, Any] = {
+                        "labels": [
+                            {"id": "INBOX", "name": "INBOX"},
+                            {"id": "UNREAD", "name": "UNREAD"},
+                        ]
+                    }
+                elif parsed.path.endswith("/messages") and "is:unread" in q:
+                    # g-live-1 has been read in Gmail; only g-live-2 remains UNREAD
+                    payload = {
+                        "messages": [{"id": "g-live-2", "threadId": "thr-live-2"}]
+                    }
+                elif (
+                    parsed.path.endswith("/messages")
+                    and "in:sent" in q
+                    and "-in:sent" not in q
+                ):
+                    payload = {
+                        "messages": [{"id": "sent-live-1", "threadId": "thr-live-1"}]
+                    }
+                elif parsed.path.endswith("/messages"):
+                    payload = {
+                        "messages": [
+                            {"id": "g-live-1", "threadId": "thr-live-1"},
+                            {"id": "g-live-2", "threadId": "thr-live-2"},
+                        ]
+                    }
+                elif parsed.path.endswith("/messages/sent-live-1"):
+                    payload = {
+                        "id": "sent-live-1",
+                        "threadId": "thr-live-1",
+                        "labelIds": ["SENT"],
+                        "internalDate": str(sent_live_ms),
+                    }
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockSyncGmailHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        old_offline = os.environ.pop("AGENT_OFFLINE", None)
+        try:
+            client = core.GmailReadOnlyClient(
+                client_id="cid",
+                client_secret="csec",
+                refresh_token="rtok",
+                api_base=f"http://127.0.0.1:{port}",
+            )
+            client._access_token = "tok"
+            client._token_expiry = time.time() + 3600
+
+            sync_res = core.sync_from_gmail(g_store, lookback_days=30, client=client)
+            assert sync_res["skipped"] == 2, sync_res
+            assert sync_res["unread_refreshed"] == {
+                "cleared_unread": 1,
+                "marked_unread": 0,
+            }, sync_res
+            assert sync_res["thread_replies_recorded"] == 1, sync_res
+
+            # g-live-1 no longer has UNREAD; g-live-2 retains UNREAD
+            all_msgs = {
+                m["message_id"]: m for m in g_store.list_messages(limit=20)["items"]
+            }
+            assert "UNREAD" not in all_msgs["g-live-1"]["labels"], all_msgs["g-live-1"]
+            assert "UNREAD" in all_msgs["g-live-2"]["labels"], all_msgs["g-live-2"]
+
+            # thr-live-1 is now resolved by sent-live-1 and no longer surfaces
+            act_items = g_store.list_messages(action_needed=True, limit=20)["items"]
+            assert act_items == [], act_items
+        finally:
+            if old_offline is not None:
+                os.environ["AGENT_OFFLINE"] = old_offline
+            srv.shutdown()
+            srv.server_close()
+
+    case(
+        "thread-level action_needed resolution, owner SENT replies, and UNREAD label refresh",
+        test_thread_level_action_needed_and_unread_refresh,
     )
 
     print(f"1..{NUMBER}", flush=True)

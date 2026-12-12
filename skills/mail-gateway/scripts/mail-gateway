@@ -2246,6 +2246,74 @@ class GmailReadOnlyClient:
             f"messages/{urllib.parse.quote(message_id, safe='')}", {"format": "full"}
         )
 
+    def get_message_minimal(self, message_id: str) -> dict[str, Any]:
+        return self._get(
+            f"messages/{urllib.parse.quote(message_id, safe='')}", {"format": "minimal"}
+        )
+
+    def list_unread_message_ids(
+        self,
+        *,
+        lookback_days: int,
+        max_messages: int = 500,
+        extra_query: str = "",
+    ) -> set[str]:
+        if lookback_days < 1:
+            raise UsageError("lookback_days must be >= 1")
+        if max_messages < 1:
+            raise UsageError("max_messages must be >= 1")
+        ids: set[str] = set()
+        page_token: str | None = None
+        query = f"newer_than:{lookback_days}d is:unread -in:sent -in:drafts -in:spam -in:trash"
+        if extra_query.strip():
+            query = f"{query} {extra_query.strip()}"
+        while len(ids) < max_messages:
+            params: dict[str, Any] = {
+                "q": query,
+                "maxResults": min(100, max_messages - len(ids)),
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            data = self._get("messages", params)
+            for item in data.get("messages") or []:
+                ids.add(str(item["id"]))
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+        return ids
+
+    def list_sent_messages(
+        self,
+        *,
+        lookback_days: int,
+        max_messages: int = 500,
+    ) -> list[tuple[str, str]]:
+        """Return (message_id, thread_id) pairs for recent sent mail (newest first)."""
+        if lookback_days < 1:
+            raise UsageError("lookback_days must be >= 1")
+        if max_messages < 1:
+            raise UsageError("max_messages must be >= 1")
+        pairs: list[tuple[str, str]] = []
+        page_token: str | None = None
+        query = f"newer_than:{lookback_days}d in:sent -in:drafts -in:trash"
+        while len(pairs) < max_messages:
+            params: dict[str, Any] = {
+                "q": query,
+                "maxResults": min(100, max_messages - len(pairs)),
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            data = self._get("messages", params)
+            for item in data.get("messages") or []:
+                mid = str(item.get("id") or "")
+                tid = str(item.get("threadId") or "")
+                if mid and tid:
+                    pairs.append((mid, tid))
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+        return pairs
+
     def get_attachment(self, message_id: str, attachment_id: str) -> bytes:
         data = self._get(
             f"messages/{urllib.parse.quote(message_id, safe='')}/attachments/"
@@ -2300,6 +2368,14 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_internal_date ON messages(internal_date_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_category ON messages(category, internal_date_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(from_email, internal_date_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_thread_date ON messages(thread_id, internal_date_ms DESC);
+
+CREATE TABLE IF NOT EXISTS thread_replies (
+    thread_id TEXT PRIMARY KEY,
+    last_sent_message_id TEXT NOT NULL,
+    last_sent_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS budget_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2927,6 +3003,99 @@ class MailStore:
         with self._db(immediate=True) as conn:
             self._increment_usage_conn(conn, usage)
 
+    def record_thread_reply(
+        self, thread_id: str, message_id: str, sent_ms: int
+    ) -> None:
+        """Record the newest owner SENT message timestamp for a thread (no body stored)."""
+        tid = thread_id.strip()
+        mid = message_id.strip()
+        if not tid or not mid or sent_ms <= 0:
+            return
+        now = self._now_ms()
+        with self._db(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO thread_replies (
+                    thread_id, last_sent_message_id, last_sent_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    last_sent_message_id = CASE
+                        WHEN excluded.last_sent_ms >= thread_replies.last_sent_ms
+                        THEN excluded.last_sent_message_id
+                        ELSE thread_replies.last_sent_message_id
+                    END,
+                    last_sent_ms = MAX(thread_replies.last_sent_ms, excluded.last_sent_ms),
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (tid, mid, int(sent_ms), now),
+            )
+
+    def open_action_needed_threads(
+        self, *, since_ms: int
+    ) -> dict[str, tuple[int, str | None]]:
+        """Return {thread_id: (max_action_ms, recorded_last_sent_mid)} for open threads."""
+        with self._db() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.thread_id, MAX(m.internal_date_ms) AS max_ms,
+                       tr.last_sent_message_id
+                FROM messages m
+                LEFT JOIN thread_replies tr ON tr.thread_id = m.thread_id
+                WHERE m.internal_date_ms >= ?
+                  AND m.withheld = 0
+                  AND m.action_needed = 1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM messages m2
+                      WHERE m2.thread_id = m.thread_id
+                        AND m2.withheld = 0
+                        AND m2.internal_date_ms > m.internal_date_ms
+                  )
+                GROUP BY m.thread_id
+                """,
+                (int(since_ms),),
+            ).fetchall()
+        return {
+            str(r["thread_id"]): (
+                int(r["max_ms"]),
+                str(r["last_sent_message_id"])
+                if r["last_sent_message_id"] is not None
+                else None,
+            )
+            for r in rows
+        }
+
+    def refresh_unread_labels(
+        self, unread_ids: set[str], *, since_ms: int
+    ) -> dict[str, int]:
+        """Reconcile stored UNREAD labels for messages within since_ms against Gmail."""
+        cleared = 0
+        marked = 0
+        with self._db(immediate=True) as conn:
+            rows = conn.execute(
+                "SELECT message_id, labels_json FROM messages WHERE internal_date_ms >= ?",
+                (int(since_ms),),
+            ).fetchall()
+            for r in rows:
+                mid = str(r["message_id"])
+                labels = json.loads(r["labels_json"] or "[]")
+                has_unread = "UNREAD" in labels
+                is_unread = mid in unread_ids
+                if has_unread and not is_unread:
+                    updated = [lbl for lbl in labels if lbl != "UNREAD"]
+                    conn.execute(
+                        "UPDATE messages SET labels_json = ? WHERE message_id = ?",
+                        (json.dumps(updated, ensure_ascii=False), mid),
+                    )
+                    cleared += 1
+                elif not has_unread and is_unread:
+                    updated = [*labels, "UNREAD"]
+                    conn.execute(
+                        "UPDATE messages SET labels_json = ? WHERE message_id = ?",
+                        (json.dumps(updated, ensure_ascii=False), mid),
+                    )
+                    marked += 1
+        return {"cleared_unread": cleared, "marked_unread": marked}
+
     def record_sync_meta(
         self,
         synced_count: int,
@@ -3271,9 +3440,22 @@ class MailStore:
             params.extend([cutoff_ms, tag])
         if action_needed:
             where.append(
-                "(withheld = 0 AND internal_date_ms <= ? AND action_needed = 1)"
+                "(withheld = 0 AND internal_date_ms <= ? AND action_needed = 1 "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM messages m2 "
+                "WHERE m2.thread_id = messages.thread_id "
+                "AND m2.withheld = 0 "
+                "AND m2.internal_date_ms <= ? "
+                "AND m2.internal_date_ms > messages.internal_date_ms"
+                ") "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM thread_replies tr "
+                "WHERE tr.thread_id = messages.thread_id "
+                "AND tr.last_sent_ms <= ? "
+                "AND tr.last_sent_ms > messages.internal_date_ms"
+                "))"
             )
-            params.append(cutoff_ms)
+            params.extend([cutoff_ms, cutoff_ms, cutoff_ms])
         if exclude_bulk:
             where.append("is_bulk = 0")
         if q:
@@ -4140,9 +4322,22 @@ def sync_from_fixture(
     ingested = 0
     skipped = 0
     withheld = 0
+    replies_recorded = 0
     usage = new_usage()
     for item in raw_items:
         mid = str(item.get("id") or "") if isinstance(item, dict) else ""
+        if isinstance(item, dict):
+            raw_lbls = item.get("labelIds") or item.get("labels") or []
+            if any(str(lbl).upper() == "SENT" for lbl in raw_lbls):
+                tid = str(item.get("threadId") or "")
+                try:
+                    sent_ms = int(item.get("internalDate") or 0)
+                except (TypeError, ValueError):
+                    sent_ms = 0
+                if mid and tid and sent_ms > 0:
+                    store.record_thread_reply(tid, mid, sent_ms)
+                    replies_recorded += 1
+                continue
         if not reclassify and mid and mid in existing:
             skipped += 1
             continue
@@ -4156,6 +4351,7 @@ def sync_from_fixture(
         "ingested": ingested,
         "skipped": skipped,
         "withheld": withheld,
+        "thread_replies_recorded": replies_recorded,
         "usage": format_usage_summary(usage, include_map=False),
     }
 
@@ -4168,6 +4364,7 @@ def sync_from_gmail(
     reclassify: bool = False,
     stop_event: threading.Event | None = None,
     write_lock: threading.Lock | None = None,
+    client: GmailReadOnlyClient | None = None,
 ) -> dict[str, Any]:
     """Sync bounded recent history from Gmail API (read-only)."""
     require_online("Gmail sync")
@@ -4176,7 +4373,7 @@ def sync_from_gmail(
     if max_messages < 1:
         raise UsageError("--max-messages must be >= 1")
     store.init()
-    client = GmailReadOnlyClient.from_env()
+    client = client or GmailReadOnlyClient.from_env()
     labels = client.list_labels()
     days = min(
         lookback_days or store.policy.max_lookback_days, store.policy.max_lookback_days
@@ -4194,6 +4391,8 @@ def sync_from_gmail(
     ingested = 0
     skipped = 0
     withheld = 0
+    unread_stats = {"cleared_unread": 0, "marked_unread": 0}
+    replies_recorded = 0
     usage = new_usage()
     stopped = False
     try:
@@ -4219,6 +4418,48 @@ def sync_from_gmail(
             ingested += 1
             if res["withheld"]:
                 withheld += 1
+
+        if not stopped:
+            since_ms = store._now_ms() - days * 86_400 * 1000
+            unread_ids = client.list_unread_message_ids(
+                lookback_days=days,
+                max_messages=max_messages,
+                extra_query=store.config.gmail_query,
+            )
+            cm = write_lock if write_lock is not None else contextlib.nullcontext()
+            with cm:
+                unread_stats = store.refresh_unread_labels(
+                    unread_ids, since_ms=since_ms
+                )
+                open_threads = store.open_action_needed_threads(since_ms=since_ms)
+
+            if open_threads:
+                sent_pairs = client.list_sent_messages(
+                    lookback_days=days, max_messages=max_messages
+                )
+                newest_sent_by_thread: dict[str, str] = {}
+                for sent_mid, sent_tid in sent_pairs:
+                    if (
+                        sent_tid in open_threads
+                        and sent_tid not in newest_sent_by_thread
+                    ):
+                        newest_sent_by_thread[sent_tid] = sent_mid
+                for sent_tid, sent_mid in newest_sent_by_thread.items():
+                    if stop_event is not None and stop_event.is_set():
+                        stopped = True
+                        break
+                    _, prev_sent_mid = open_threads[sent_tid]
+                    if prev_sent_mid == sent_mid:
+                        continue
+                    meta_msg = client.get_message_minimal(sent_mid)
+                    try:
+                        sent_ms = int(meta_msg.get("internalDate") or 0)
+                    except (TypeError, ValueError):
+                        sent_ms = 0
+                    if sent_ms > 0:
+                        with cm:
+                            store.record_thread_reply(sent_tid, sent_mid, sent_ms)
+                        replies_recorded += 1
     finally:
         cm = write_lock if write_lock is not None else contextlib.nullcontext()
         with cm:
@@ -4229,6 +4470,8 @@ def sync_from_gmail(
         "ingested": ingested,
         "skipped": skipped,
         "withheld": withheld,
+        "unread_refreshed": unread_stats,
+        "thread_replies_recorded": replies_recorded,
         "usage": format_usage_summary(usage, include_map=False),
     }
 
