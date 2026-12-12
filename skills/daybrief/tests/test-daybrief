@@ -745,6 +745,118 @@ def test_ics_sanitization_and_rrule(tmp: Path) -> str:
     return "owner HTML stripped, NEEDS-ACTION injection dropped, external sanitized, RRULE+EXDATE expanded"
 
 
+def test_ics_recurrence_id_and_exdate_timezones(tmp: Path) -> str:
+    store = tmp / "ics-recurrence-store"
+    # 2026-12-12 is Saturday; Fridays in window [2026-12-11, 2027-01-02] are:
+    # 2026-12-11, 2026-12-18, 2026-12-25, 2027-01-01.
+    ref_date = "2026-12-12"
+    ics_lines = (
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Synthetic//Daybrief Recurrence Test//EN",
+        # Edited RECURRENCE-ID placed BEFORE master VEVENT to test order independence
+        "BEGIN:VEVENT",
+        "UID:weekly-pickup@example.test",
+        "RECURRENCE-ID;TZID=Europe/Helsinki:20261218T151500",
+        "ORGANIZER:mailto:alice@example.test",
+        "DTSTART;TZID=Europe/Helsinki:20261218T134500",
+        "DTEND;TZID=Europe/Helsinki:20261218T141500",
+        "SUMMARY:Early pickup (term end)",
+        "END:VEVENT",
+        # Master weekly Friday series
+        "BEGIN:VEVENT",
+        "UID:weekly-pickup@example.test",
+        "ORGANIZER:mailto:alice@example.test",
+        "DTSTART;TZID=Europe/Helsinki:20261204T151500",
+        "RRULE:FREQ=WEEKLY;BYDAY=FR;UNTIL=20270102T235959Z",
+        "SUMMARY:Afternoon pickup (default)",
+        "END:VEVENT",
+        # STATUS:CANCELLED RECURRENCE-ID override for Fri 2026-12-25
+        "BEGIN:VEVENT",
+        "UID:weekly-pickup@example.test",
+        "RECURRENCE-ID;TZID=Europe/Helsinki:20261225T151500",
+        "STATUS:CANCELLED",
+        "ORGANIZER:mailto:alice@example.test",
+        "DTSTART;TZID=Europe/Helsinki:20261225T151500",
+        "SUMMARY:Afternoon pickup (default)",
+        "END:VEVENT",
+        # Edited RECURRENCE-ID moving Fri 2027-01-01 to Thu 2026-12-31
+        "BEGIN:VEVENT",
+        "UID:weekly-pickup@example.test",
+        "RECURRENCE-ID;TZID=Europe/Helsinki:20270101T151500",
+        "ORGANIZER:mailto:alice@example.test",
+        "DTSTART;TZID=Europe/Helsinki:20261231T120000",
+        "SUMMARY:New Year Eve pickup",
+        "END:VEVENT",
+        # Daily 00:30 Europe/Helsinki (+02:00) series for Dec 12..16 with UTC/TZID
+        # EXDATE and UTC RECURRENCE-ID crossing midnight from the prior UTC day
+        "BEGIN:VEVENT",
+        "UID:early-shift@example.test",
+        "ORGANIZER:mailto:alice@example.test",
+        "DTSTART;TZID=Europe/Helsinki:20261212T003000",
+        "RRULE:FREQ=DAILY;COUNT=5",
+        # 2026-12-12T22:30Z == 2026-12-13T00:30+02:00 (excludes Dec 13, not Dec 12)
+        "EXDATE:20261212T223000Z",
+        # 2026-12-14T17:30 America/New_York (-05:00) == 2026-12-15T00:30+02:00 (excludes Dec 15)
+        "EXDATE;TZID=America/New_York:20261214T173000",
+        "SUMMARY:Early shift check",
+        "END:VEVENT",
+        # 2026-12-15T22:30Z == 2026-12-16T00:30+02:00 (cancels Dec 16, not Dec 15)
+        "BEGIN:VEVENT",
+        "UID:early-shift@example.test",
+        "RECURRENCE-ID:20261215T223000Z",
+        "STATUS:CANCELLED",
+        "ORGANIZER:mailto:alice@example.test",
+        "DTSTART:20261215T223000Z",
+        "SUMMARY:Early shift check",
+        "END:VEVENT",
+        "END:VCALENDAR",
+        "",
+    )
+    ics_file = tmp / "recurrence.ics"
+    ics_file.write_text("\r\n".join(ics_lines), encoding="utf-8")
+
+    write_store_config(
+        store,
+        [
+            {
+                "id": "family-cal",
+                "kind": "ics",
+                "label": "Family",
+                "path": str(ics_file),
+                "trust": "curated",
+                "description": "Synthetic recurrence test calendar.",
+            }
+        ],
+        owner_emails=["alice@example.test"],
+        timezone="Europe/Helsinki",
+    )
+    env = clean_env(tmp, DAYBRIEF_DIR=str(store))
+    proc = run_cli(
+        ["--dir", str(store), "collect", "--date", ref_date, "--json"], env=env
+    )
+    snap = json.loads(proc.stdout)
+    cal = snap["sources"]["calendar"]
+    assert cal["available"] is True
+    assert cal["stats"]["dropped_cancelled"] == 2, cal["stats"]
+
+    events = cal["events"]
+    pickup_events = [
+        (e["date"], e["start"], e["summary"])
+        for e in events
+        if "pickup" in e["summary"].lower()
+    ]
+    assert pickup_events == [
+        ("2026-12-11", "2026-12-11T15:15+02:00", "Afternoon pickup (default)"),
+        ("2026-12-18", "2026-12-18T13:45+02:00", "Early pickup (term end)"),
+        ("2026-12-31", "2026-12-31T12:00+02:00", "New Year Eve pickup"),
+    ], pickup_events
+
+    shift_dates = [e["date"] for e in events if e["summary"] == "Early shift check"]
+    assert shift_dates == ["2026-12-12", "2026-12-14"], shift_dates
+    return "edited/cancelled/moved RECURRENCE-ID suppressed master RRULE; UTC & TZID EXDATE converted to local date"
+
+
 def test_readonly_sources_and_boundaries(tmp: Path) -> str:
     cli = load_cli()
     ref_date = datetime.date(2026, 11, 28)
@@ -4690,6 +4802,10 @@ def main() -> int:
         case(
             "Stage 1 .ics prompt-injection sanitization and RRULE/EXDATE expansion",
             lambda: test_ics_sanitization_and_rrule(tmp),
+        )
+        case(
+            "Stage 1 .ics RECURRENCE-ID overrides/cancellations and timezone-aware EXDATE",
+            lambda: test_ics_recurrence_id_and_exdate_timezones(tmp),
         )
         case(
             "read-only Chalk/Pinboard adapters and safe_read_source_file boundaries",
