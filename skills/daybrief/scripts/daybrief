@@ -722,7 +722,6 @@ def fetch_cached_bytes(
     cache_root = default_cache_dir()
     cdir = cache_root / cache_namespace
     data_path = cdir / f"{key}.dat"
-    meta_path = cdir / f"{key}.json"
     now = time.time()
 
     if is_offline():
@@ -768,11 +767,6 @@ def fetch_cached_bytes(
         tmp.write_bytes(body)
         tmp.chmod(0o600)
         os.replace(tmp, data_path)
-        meta_path.write_text(
-            json.dumps({"fetched_at": utc_iso(), "bytes": len(body)}) + "\n",
-            encoding="utf-8",
-        )
-        meta_path.chmod(0o600)
     return body, {"cached": False, "age_seconds": 0}
 
 
@@ -1228,11 +1222,67 @@ def collect_taskgo(root: Path, ref_date: datetime.date) -> dict[str, Any]:
     done_ids: set[str] = set()
     all_open_rows: list[dict[str, Any]] = []
 
-    for child in sorted(root.iterdir()):
-        if not child.is_dir() or child.name.startswith("."):
-            continue
-        if not ((child / "README.md").is_file() or (child / "STATUS.md").is_file()):
-            continue
+    proj_dirs = [
+        child
+        for child in sorted(root.iterdir())
+        if child.is_dir()
+        and not child.name.startswith(".")
+        and ((child / "README.md").is_file() or (child / "STATUS.md").is_file())
+    ]
+
+    last_commit_ts: dict[str, int] = {}
+    if proj_dirs and (root / ".git").exists():
+        remaining = {child.name for child in proj_dirs}
+        with contextlib.suppress(OSError, ValueError, subprocess.TimeoutExpired):
+            proc = subprocess.Popen(
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "-c",
+                    "core.quotePath=false",
+                    "log",
+                    "--format=%x00%ct",
+                    "--name-only",
+                    "--",
+                    *sorted(remaining),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            try:
+                assert proc.stdout is not None
+                cur_ts: int | None = None
+                for line in proc.stdout:
+                    stripped = line.rstrip("\r\n")
+                    if not stripped:
+                        continue
+                    if stripped.startswith("\x00"):
+                        ts_str = stripped[1:].strip()
+                        cur_ts = int(ts_str) if ts_str.isdigit() else None
+                        continue
+                    if cur_ts is not None:
+                        top = stripped.split("/", 1)[0]
+                        if top in remaining:
+                            last_commit_ts[top] = cur_ts
+                            remaining.remove(top)
+                            if not remaining:
+                                break
+            finally:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+
+    for child in proj_dirs:
         proj_name = child.name
         summary = ""
         status_links: list[dict[str, str]] = []
@@ -1249,29 +1299,11 @@ def collect_taskgo(root: Path, ref_date: datetime.date) -> dict[str, Any]:
                 summary = re.sub(r"\s+", " ", m.group(1)).strip()[:320]
 
         last_commit_days: int | None = None
-        if (root / ".git").exists():
-            with contextlib.suppress(OSError, subprocess.TimeoutExpired, ValueError):
-                proc = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(root),
-                        "log",
-                        "-1",
-                        "--format=%ct",
-                        "--",
-                        proj_name,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    check=False,
-                )
-                if proc.returncode == 0 and proc.stdout.strip().isdigit():
-                    commit_dt = datetime.datetime.fromtimestamp(
-                        int(proc.stdout.strip()), datetime.UTC
-                    ).date()
-                    last_commit_days = (ref_date - commit_dt).days
+        if proj_name in last_commit_ts:
+            commit_dt = datetime.datetime.fromtimestamp(
+                last_commit_ts[proj_name], datetime.UTC
+            ).date()
+            last_commit_days = (ref_date - commit_dt).days
 
         tasks_dir = child / "tasks"
         open_count = 0
@@ -1280,9 +1312,12 @@ def collect_taskgo(root: Path, ref_date: datetime.date) -> dict[str, Any]:
             for tf in sorted(tasks_dir.glob("TASK-*.md")):
                 raw = tf.read_text(encoding="utf-8", errors="replace")
                 meta, body = _parse_md_frontmatter(raw)
-                tid = str(meta.get("id") or tf.name.split("-", 2)[:2])
-                if isinstance(tid, list):
-                    tid = "-".join(tid)
+                raw_tid = meta.get("id")
+                tid = (
+                    str(raw_tid).strip()
+                    if raw_tid
+                    else "-".join(tf.name.split("-", 2)[:2])
+                )
                 st = str(meta.get("status", "todo")).strip()
                 if st in ("done", "cancelled"):
                     if st == "done":
@@ -1638,7 +1673,6 @@ def query_chalk_api(
     chalk_url: str,
     preferred_brands: list[str],
     *,
-    chalk_host: str | None = None,
     chalk_headers: dict[str, str] | None = None,
     brand_filter: str = "",
     min_discount_pct: float = 15.0,
@@ -1663,8 +1697,6 @@ def query_chalk_api(
     qs = urllib.parse.urlencode(query_pairs)
     endpoint = f"{chalk_url.rstrip('/')}/api/products?{qs}"
     extra_hdrs = dict(chalk_headers or {})
-    if chalk_host:
-        extra_hdrs["Host"] = chalk_host
     body, cache_meta = fetch_cached_bytes(
         endpoint, "chalk", ttl_seconds=600, extra_headers=extra_hdrs or None
     )
@@ -1771,7 +1803,6 @@ def query_chalk_db(
                         p.store AS store,
                         COALESCE(p.vendor, p.store) AS vendor,
                         p.title AS product_title,
-                        p.product_type AS product_type,
                         p.url AS product_url,
                         GROUP_CONCAT(DISTINCT COALESCE(v.size, v.title)) AS sizes_csv,
                         MAX(r.drop_date) AS drop_date,
@@ -2695,29 +2726,10 @@ def safe_read_source_file(
     root = source_roots.get(source)
     if root is None or not root.is_dir():
         raise BoundaryError(f"unknown or unavailable source: {source}")
-    resolved_root = root.resolve()
     clean_rel = rel_path.strip().lstrip("/")
-    if not clean_rel or ".." in Path(clean_rel).parts:
+    if not clean_rel:
         raise BoundaryError(f"refused relative path: {rel_path}")
-
-    candidate = resolved_root / clean_rel
-    # Refuse symlinks anywhere along the relative segments.
-    probe = resolved_root
-    for part in Path(clean_rel).parts:
-        lower = part.lower()
-        if any(
-            lower == pat or lower.startswith(pat + ".") for pat in CREDENTIAL_PATTERNS
-        ):
-            raise BoundaryError(f"refused protected path component: {part}")
-        if lower.endswith(CREDENTIAL_SUFFIXES):
-            raise BoundaryError(f"refused credential file suffix: {part}")
-        probe = probe / part
-        if probe.is_symlink():
-            raise BoundaryError(f"refused symlink inside source root: {rel_path}")
-
-    resolved = candidate.resolve()
-    if not resolved.is_relative_to(resolved_root):
-        raise BoundaryError(f"path escapes source root: {rel_path}")
+    resolved = _check_safe_subpath(root.resolve(), rel_path)
     if not resolved.is_file():
         raise NotFoundError(f"file not found: {source}:{clean_rel}")
 
@@ -3059,11 +3071,6 @@ def build_editor_tool_declarations(
         }
     )
     return decls
-
-
-EDITOR_TOOL_DECLARATIONS: list[dict[str, Any]] = build_editor_tool_declarations(
-    ["taskgo", "private_skills"]
-)
 
 
 def _clamp_int_arg(raw: Any, default: int, low: int, high: int) -> int:
@@ -4055,12 +4062,22 @@ def summarize_sources_for_run(sources: dict[str, Any]) -> dict[str, Any]:
     summary: dict[str, Any] = {}
     list_keys = (
         "projects",
+        "in_progress",
+        "ready",
+        "due_soon",
+        "dormant_projects",
         "events",
         "upcoming_trips",
+        "past_trips",
         "action_needed",
+        "withheld_stubs",
         "recent_updates",
-        "bookmarks",
-        "deals",
+        "recent",
+        "toread",
+        "contextual_matches",
+        "drops",
+        "preferred_matches",
+        "days",
         "locations",
         "skills",
     )
@@ -4073,6 +4090,16 @@ def summarize_sources_for_run(sources: dict[str, Any]) -> dict[str, Any]:
             val = info.get(k)
             if isinstance(val, list):
                 counts[k] = len(val)
+        for dict_k in ("structured", "tagged"):
+            raw_map = info.get(dict_k)
+            if isinstance(raw_map, dict) and raw_map:
+                counts[dict_k] = sum(
+                    len(v) for v in raw_map.values() if isinstance(v, list)
+                )
+        if isinstance(info.get("total_bookmarks"), int):
+            counts["total_bookmarks"] = info["total_bookmarks"]
+        if isinstance(info.get("brand_count"), int):
+            counts["brands"] = info["brand_count"]
         if counts:
             entry["counts"] = counts
         raw_stats = info.get("stats")
@@ -4096,10 +4123,30 @@ def summarize_sources_for_run(sources: dict[str, Any]) -> dict[str, Any]:
 
 def _compact_mail_row(row: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for k in ("id", "thread_id", "date", "received_at", "from", "sender", "subject"):
+    for k in (
+        "id",
+        "message_id",
+        "thread_id",
+        "date",
+        "received_at",
+        "from",
+        "sender",
+        "subject",
+        "service",
+    ):
         val = row.get(k)
         if val is not None and val != "":
             out[k] = redact_secret_url(str(val))[:200]
+    if "id" not in out and "message_id" in out:
+        out["id"] = out["message_id"]
+    if "date" not in out and "received_at" not in out:
+        idate = row.get("internal_date")
+        if idate is not None and idate != "":
+            out["date"] = redact_secret_url(str(idate))[:200]
+    if "from" not in out and "sender" not in out:
+        addr = row.get("from_email") or row.get("sender_email")
+        if addr is not None and addr != "":
+            out["from"] = redact_secret_url(str(addr))[:200]
     for list_k in ("labels", "tags"):
         val = row.get(list_k)
         if isinstance(val, list) and val:
@@ -4108,10 +4155,13 @@ def _compact_mail_row(row: dict[str, Any]) -> dict[str, Any]:
         out["action_needed"] = bool(row.get("action_needed"))
     if row.get("withheld"):
         out["withheld"] = True
-        if row.get("reason"):
-            out["reason"] = str(row["reason"])[:120]
-    elif row.get("snippet"):
-        out["snippet"] = redact_secret_url(str(row["snippet"]))[:160]
+        reason = row.get("reason") or row.get("withheld_reason")
+        if reason:
+            out["reason"] = str(reason)[:120]
+    else:
+        snippet = row.get("snippet") or row.get("summary")
+        if snippet:
+            out["snippet"] = redact_secret_url(str(snippet))[:160]
     return out
 
 
@@ -4120,7 +4170,7 @@ def build_stage1_snapshot_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
     sources = snapshot.get("sources") or {}
     digest: dict[str, Any] = {
         "date": snapshot.get("date"),
-        "generated_at": snapshot.get("generated_at"),
+        "generated_at": snapshot.get("generated_at") or utc_iso(),
     }
 
     cal = sources.get("calendar")
@@ -5511,7 +5561,7 @@ class Store:
             "window_days": window,
             "current_guidance_version": from_ver,
             "current_guidance_md": cur_guidance,
-            "briefings_in_window": briefings_or_empty(briefs_summary),
+            "briefings_in_window": briefs_summary,
             "explicit_feedback": [dict(r) for r in fb_rows],
             "verified_tracker_commits": verified_commits,
         }
@@ -5981,9 +6031,6 @@ def extract_entity_hashes(sources: dict[str, Any]) -> dict[str, dict[str, Any]]:
     }
 
 
-compute_entity_hashes = extract_entity_hashes
-
-
 def _is_mail_cooled_down(
     cooldown_key: str,
     cur_hash: str,
@@ -6136,10 +6183,6 @@ def compute_stage1_changes(
         ),
         "recent_activity_7d": recent_activity_7d,
     }
-
-
-def briefings_or_empty(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return rows
 
 
 # --- CLI Dispatch ------------------------------------------------------------
