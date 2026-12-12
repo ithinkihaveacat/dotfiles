@@ -481,15 +481,19 @@ INVISIBLE_UNICODE_RE = re.compile(
 
 CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 CSS_UNITS = r"(?:px|pt|em|rem|%|vw|vh|vmin|vmax|ch|ex)"
+FONT_SIZE_ZERO_RE = re.compile(
+    rf"\bfont-size\s*:\s*(?:0(?:\.0+)?|0?\.\d+|\.\d+|1){CSS_UNITS}?(?:\s*!important)?(?:\s*;|\s*$)",
+    re.IGNORECASE,
+)
+FONT_SIZE_ANY_RE = re.compile(
+    r"\bfont-size\s*:\s*([^;]+)",
+    re.IGNORECASE,
+)
 HIDDEN_STYLE_PATTERNS = (
     re.compile(r"\bdisplay\s*:\s*none\b", re.IGNORECASE),
     re.compile(r"\bvisibility\s*:\s*(?:hidden|collapse)\b", re.IGNORECASE),
     re.compile(
         r"\bopacity\s*:\s*(?:0(?:\.0+)?|0?\.0[0-2]?|\.0+)(?:%)?(?:\s*!important)?(?:\s*;|\s*$)",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        rf"\bfont-size\s*:\s*(?:0(?:\.0+)?|0?\.\d+|\.\d+|1){CSS_UNITS}?(?:\s*!important)?(?:\s*;|\s*$)",
         re.IGNORECASE,
     ),
     re.compile(r"\bcolor\s*:\s*transparent\b", re.IGNORECASE),
@@ -555,7 +559,8 @@ def _norm_css_color(value: str) -> str:
     return c
 
 
-def is_hidden_style(style: str) -> bool:
+def is_hard_hidden_style(style: str) -> bool:
+    """Return True for non-overridable CSS hiding rules (subtree cannot un-hide)."""
     if not style:
         return False
     cleaned = CSS_COMMENT_RE.sub("", style)
@@ -570,8 +575,21 @@ def is_hidden_style(style: str) -> bool:
         return True
     fg = FG_COLOR_RE.search(cleaned)
     bg = BG_COLOR_RE.search(cleaned)
-    if fg and bg and _norm_css_color(fg.group(1)) == _norm_css_color(bg.group(1)):
+    return bool(
+        fg and bg and _norm_css_color(fg.group(1)) == _norm_css_color(bg.group(1))
+    )
+
+
+def is_hidden_style(style: str) -> bool:
+    if is_hard_hidden_style(style):
         return True
+    if not style:
+        return False
+    cleaned = CSS_COMMENT_RE.sub("", style)
+    if FONT_SIZE_ZERO_RE.search(cleaned):
+        return True
+    fg = FG_COLOR_RE.search(cleaned)
+    bg = BG_COLOR_RE.search(cleaned)
     return bool(fg and _norm_css_color(fg.group(1)) == "#ffffff" and not bg)
 
 
@@ -785,10 +803,15 @@ class _HTMLStripper(HTMLParser):
         self.redacted_urls = 0
         self._stack: list[tuple[str, bool]] = []
         self._open_counts: dict[str, int] = {}
+        self._font_zero_stack: list[bool] = [False]
+        self._bg_stack: list[str | None] = [None]
+        self._white_hidden_stack: list[bool] = [False]
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         low = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
+        style = attr_map.get("style", "")
+        cleaned = CSS_COMMENT_RE.sub("", style) if style else ""
         if self.raw:
             hidden = low in RAW_DROP_TAGS
         else:
@@ -796,7 +819,7 @@ class _HTMLStripper(HTMLParser):
                 low in DROP_TAGS
                 or "hidden" in attr_map
                 or attr_map.get("aria-hidden", "").strip().lower() == "true"
-                or is_hidden_style(attr_map.get("style", ""))
+                or is_hard_hidden_style(style)
             )
 
         if low in VOID_TAGS:
@@ -810,6 +833,53 @@ class _HTMLStripper(HTMLParser):
                 self.parts.append("\n")
             return
 
+        # Track inheritable/overridable font-size:0 (common on MJML/responsive
+        # layout wrappers whose children set explicit visible font sizes) and
+        # inherited background color (so white text on dark buttons survives).
+        cur_bg = self._bg_stack[-1]
+        bg_changed = False
+        bg_m = BG_COLOR_RE.search(cleaned)
+        if bg_m:
+            bg_norm = _norm_css_color(bg_m.group(1))
+            if bg_norm not in (
+                "",
+                "transparent",
+                "none",
+                "inherit",
+                "initial",
+                "unset",
+            ):
+                cur_bg = bg_norm
+                bg_changed = True
+        elif attr_map.get("bgcolor"):
+            bg_norm = _norm_css_color(attr_map["bgcolor"])
+            if bg_norm:
+                cur_bg = bg_norm
+                bg_changed = True
+
+        fg_m = FG_COLOR_RE.search(cleaned)
+        if fg_m:
+            cur_white_hidden = _norm_css_color(
+                fg_m.group(1)
+            ) == "#ffffff" and cur_bg in (
+                None,
+                "#ffffff",
+            )
+        elif bg_changed and cur_bg not in (None, "#ffffff"):
+            cur_white_hidden = False
+        else:
+            cur_white_hidden = self._white_hidden_stack[-1]
+
+        cur_fz = self._font_zero_stack[-1]
+        if FONT_SIZE_ZERO_RE.search(cleaned):
+            cur_fz = True
+        else:
+            fs_m = FONT_SIZE_ANY_RE.search(cleaned)
+            if fs_m:
+                fs_val = fs_m.group(1).lower().replace("!important", "").strip()
+                if fs_val not in ("", "inherit", "initial", "unset"):
+                    cur_fz = False
+
         if hidden:
             self.skip_depth += 1
             if not self.raw and low not in (
@@ -822,11 +892,13 @@ class _HTMLStripper(HTMLParser):
             ):
                 self.hidden_stripped += 1
             self._stack.append((low, True))
-            self._open_counts[low] = self._open_counts.get(low, 0) + 1
-            return
-
-        self._stack.append((low, False))
+        else:
+            self._stack.append((low, False))
         self._open_counts[low] = self._open_counts.get(low, 0) + 1
+        self._font_zero_stack.append(cur_fz)
+        self._bg_stack.append(cur_bg)
+        self._white_hidden_stack.append(cur_white_hidden)
+
         if self.skip_depth > 0:
             return
         if low in BLOCK_TAGS:
@@ -849,6 +921,12 @@ class _HTMLStripper(HTMLParser):
             while self._stack:
                 popped_tag, was_skip = self._stack.pop()
                 self._open_counts[popped_tag] -= 1
+                if len(self._font_zero_stack) > 1:
+                    self._font_zero_stack.pop()
+                if len(self._bg_stack) > 1:
+                    self._bg_stack.pop()
+                if len(self._white_hidden_stack) > 1:
+                    self._white_hidden_stack.pop()
                 if was_skip and self.skip_depth > 0:
                     self.skip_depth -= 1
                 if popped_tag == low:
@@ -858,6 +936,12 @@ class _HTMLStripper(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         if self.skip_depth == 0:
+            if not self.raw and (
+                self._font_zero_stack[-1] or self._white_hidden_stack[-1]
+            ):
+                if data.strip():
+                    self.hidden_stripped += 1
+                return
             self.parts.append(data)
 
     def handle_comment(self, data: str) -> None:
@@ -994,6 +1078,20 @@ class SanitizedMessage:
     auth_kind: str | None
 
 
+def _should_prefer_html(plain_clean: str, html_clean: str) -> bool:
+    """Return True when plain_clean is empty or a short/boilerplate stub
+    compared to html_clean (e.g. 'You have been sent an email')."""
+    if not html_clean:
+        return False
+    plen = len(plain_clean)
+    hlen = len(html_clean)
+    if plen == 0:
+        return True
+    if plen < 300 and hlen >= max(plen * 3, 200):
+        return True
+    return hlen >= plen * 5 and (hlen - plen) >= 500
+
+
 def sanitize_message(
     subject: str,
     body_plain: str | None,
@@ -1010,16 +1108,24 @@ def sanitize_message(
         safe_stripper.close()
         hidden_count += safe_stripper.hidden_stripped
         redacted_count += safe_stripper.redacted_urls
+        html_safe_raw = "".join(safe_stripper.parts)
 
-        if plain is not None:
-            raw_text = collapse_whitespace(plain)
-            base_text = plain
+        if plain is None:
+            use_html = True
         else:
+            plain_probe = collapse_whitespace(html.unescape(plain))
+            html_probe = collapse_whitespace(html.unescape(html_safe_raw))
+            use_html = _should_prefer_html(plain_probe, html_probe)
+
+        if use_html:
             raw_stripper = _HTMLStripper(raw=True)
             raw_stripper.feed(body_html)
             raw_stripper.close()
             raw_text = collapse_whitespace("".join(raw_stripper.parts))
-            base_text = "".join(safe_stripper.parts)
+            base_text = html_safe_raw
+        else:
+            raw_text = collapse_whitespace(plain or "")
+            base_text = plain or ""
     else:
         raw_text = collapse_whitespace(plain or "")
         base_text = plain or ""
