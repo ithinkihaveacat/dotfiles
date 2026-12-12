@@ -136,7 +136,6 @@ cli = load_cli()
 
 LOG_ROTATE_BYTES = 8 * 1024 * 1024
 LOG_ROTATED = 4
-LOG_QUOTED = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
 RPC_ERRORS = {
     -32700: "parse error",
     -32600: "invalid request",
@@ -452,7 +451,7 @@ def method_allowed(path: str, method: str) -> tuple[bool, str]:
     if path == MCP_PATH:
         return method == "POST", "POST"
     if path == "/api/rebuild":
-        return method == "POST", "POST"
+        return method in ("GET", "HEAD", "POST"), "GET, HEAD, POST"
     if is_ui_path(path):
         return method in ("GET", "HEAD"), "GET, HEAD"
     return True, ""
@@ -521,13 +520,17 @@ class Gate:
             allowed, allow = method_allowed(path, method)
             refusal: tuple[int, str, Any] | None = None
             if self.bearer is not None or self.verifier is not None:
+                import anyio
+
                 authed_caller: str | None = None
                 if is_ui_path(path) and self.verifier is not None:
                     presented = headers.get(ACCESS_HEADER, "").strip()
                     claims: dict[str, Any] | None = None
                     if presented:
                         with contextlib.suppress(AccessError):
-                            claims = self.verifier.verify(presented)
+                            claims = await anyio.to_thread.run_sync(
+                                self.verifier.verify, presented
+                            )
                     if claims is None:
                         refusal = 401, "unauthorized", ()
                     else:
@@ -550,7 +553,9 @@ class Gate:
                         presented = headers.get(ACCESS_HEADER, "").strip()
                         if presented:
                             with contextlib.suppress(AccessError):
-                                claims = self.verifier.verify(presented)
+                                claims = await anyio.to_thread.run_sync(
+                                    self.verifier.verify, presented
+                                )
                                 authed_caller = caller_key(
                                     *(claims.get(c) for c in CALLER_CLAIMS)
                                 )
@@ -2068,11 +2073,29 @@ INSPECTOR_JS = """\
     }
   }
 
+  async function pollRebuild() {
+    try {
+      const resp = await fetch("/api/rebuild", { credentials: "same-origin" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const rb = await resp.json();
+      if (state.data) state.data.rebuild = rb;
+      if (rb.running) {
+        state.wasRebuilding = true;
+        renderRebuildBanner();
+        schedulePoll();
+        return;
+      }
+      await loadState({ keepSelection: false });
+    } catch (err) {
+      await loadState({ keepSelection: false });
+    }
+  }
+
   function schedulePoll() {
     if (state.pollTimer) return;
     state.pollTimer = setTimeout(async () => {
       state.pollTimer = null;
-      await loadState({ keepSelection: false });
+      await pollRebuild();
     }, 2000);
   }
 
@@ -2163,40 +2186,29 @@ class RebuildManager:
         self.last_brief_id: str | None = None
         self.last_error: str | None = None
 
+    def _snapshot_unlocked(self) -> dict[str, Any]:
+        return {
+            "running": self.running,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "last_status": self.last_status,
+            "last_brief_id": self.last_brief_id,
+            "last_error": self.last_error,
+        }
+
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
-            return {
-                "running": self.running,
-                "started_at": self.started_at,
-                "finished_at": self.finished_at,
-                "last_status": self.last_status,
-                "last_brief_id": self.last_brief_id,
-                "last_error": self.last_error,
-            }
+            return self._snapshot_unlocked()
 
     def start(self) -> tuple[bool, dict[str, Any]]:
         with self.lock:
             if self.running:
-                return False, {
-                    "running": self.running,
-                    "started_at": self.started_at,
-                    "finished_at": self.finished_at,
-                    "last_status": self.last_status,
-                    "last_brief_id": self.last_brief_id,
-                    "last_error": self.last_error,
-                }
+                return False, self._snapshot_unlocked()
             self.running = True
             self.started_at = cli.utc_iso()
             self.finished_at = None
             self.last_error = None
-            snap = {
-                "running": self.running,
-                "started_at": self.started_at,
-                "finished_at": self.finished_at,
-                "last_status": self.last_status,
-                "last_brief_id": self.last_brief_id,
-                "last_error": self.last_error,
-            }
+            snap = self._snapshot_unlocked()
         threading.Thread(target=self._run, daemon=True).start()
         return True, snap
 
@@ -2260,11 +2272,6 @@ def build_app(
         transport_security=security,
     )
 
-    async def health(request: Any) -> Response:
-        return JSONResponse(
-            {"status": "ok", "version": VERSION, "commit": source_commit()}
-        )
-
     async def ui_index(request: Any) -> Response:
         return Response(
             INSPECTOR_HTML,
@@ -2297,6 +2304,8 @@ def build_app(
         return JSONResponse(payload, headers=UI_SECURITY_HEADERS)
 
     async def api_rebuild(request: Any) -> Response:
+        if request.method in ("GET", "HEAD"):
+            return JSONResponse(rebuilder.snapshot(), headers=UI_SECURITY_HEADERS)
         if request.headers.get("x-daybrief-action", "").strip() != "rebuild":
             return JSONResponse(
                 {"error": "missing required X-Daybrief-Action header"},
@@ -2351,12 +2360,11 @@ def build_app(
             yield
 
     routes = [
-        Route("/up", health, methods=["GET", "HEAD"]),
         Route("/", ui_index, methods=["GET", "HEAD"]),
         Route("/app.css", ui_css, methods=["GET", "HEAD"]),
         Route("/app.js", ui_js, methods=["GET", "HEAD"]),
         Route("/api/state", api_state, methods=["GET", "HEAD"]),
-        Route("/api/rebuild", api_rebuild, methods=["POST"]),
+        Route("/api/rebuild", api_rebuild, methods=["GET", "HEAD", "POST"]),
         Route("/api/briefs/{brief_id}", api_brief, methods=["GET", "HEAD"]),
         *mcp_app.routes,
     ]
