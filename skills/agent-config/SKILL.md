@@ -33,7 +33,7 @@ running `--help`, search [Command Index](references/command-index.md) with
   `mcp [--agent NAME] [--scope user|workspace] list|add|remove|doctor | logs [--summary|--serve]`
 - **`andon`** — Records and triages defects that agents report in their own
   instructions, skills, rules, and tools.
-  `andon list|prompt|resolve|level|doctor|mcp`
+  `andon list|prompt|attest|resolve|level|doctor|mcp`
 - **`agent`** — Installs, updates, and checks coding agent CLIs and `browse`.
   `agent list|install|update|doctor`
 
@@ -123,9 +123,13 @@ Jetski, user-wide).
   a Remote Control service ends active sessions).
 - **`andon`:** Every harness shares one store at
   `${XDG_STATE_HOME:-~/.local/state}/andon`. Triage with `andon list`,
-  `andon prompt <id>`, and `andon resolve <id> --all-matching --note "..."`.
-  `andon doctor` checks the store itself, not open alerts. Each session locks
-  its trigger level (`$ANDON_LEVEL` > `config.json` > `3`).
+  `andon prompt <id>`, `andon attest challenge|fetch|record|status`, and
+  `andon resolve <id> --all-matching --note "..."`. `andon resolve` requires a
+  passing cold-review attestation matching the live working-tree hash
+  (`${XDG_STATE_HOME:-~/.local/state}/attest/ledger.jsonl`), with `--force` for
+  explicit human override. `andon doctor` checks the store itself, not open
+  alerts. Each session locks its trigger level (`$ANDON_LEVEL` > `config.json` >
+  `3`).
 
 ## Reference Material
 

@@ -362,6 +362,7 @@ positional arguments:
     resolve         Mark an alert resolved
     dismiss         Mark an alert dismissed (not a real defect)
     reopen          Reopen a resolved or dismissed alert
+    attest          Manage cold-review attestations for alert fixes
     stats           Count alerts by status, color, kind, source and
                     fingerprint
     level           Print or set the default trigger level
@@ -376,6 +377,7 @@ options:
 Examples:
   andon list --color red
   andon show e790
+  andon attest challenge e790 --repo .
   andon resolve e790 --all-matching --note "Fixed the script path in SKILL.md"
 
   # Hand an alert to a fresh agent, which fixes the source and resolves it
@@ -389,12 +391,16 @@ Examples:
 
 Agents pull the cord through their harness integration (a native tool), not
 this command. Alerts live in $ANDON_STATE_DIR, else
-${XDG_STATE_HOME:-~/.local/state}/andon. Reads never take the store's lock, so
-list, show, prompt and stats work from a read-only sandbox.
+${XDG_STATE_HOME:-~/.local/state}/andon. Attestation receipts live in
+$ATTEST_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/attest. Reads never
+take the store's lock, so list, show, prompt, stats and attest status work from
+a read-only sandbox.
 
 Environment:
-  ANDON_STATE_DIR  Directory holding events.jsonl and config.json.
-  ANDON_LEVEL      Default trigger level (1-5); overrides 'andon level'.
+  ANDON_STATE_DIR   Directory holding events.jsonl and config.json.
+  ANDON_LEVEL       Default trigger level (1-5); overrides 'andon level'.
+  ATTEST_STATE_DIR  Directory holding attestation ledger.jsonl.
+  ANDON_ATTEST_TTL  Default challenge lifetime in seconds (default: 900).
 ```
 
 <!-- /generated -->

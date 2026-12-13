@@ -15,9 +15,10 @@ import re
 import secrets
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, NoReturn, NotRequired, TypedDict
@@ -26,6 +27,10 @@ PROG = "andon"
 DEFAULT_LEVEL = 3
 SUMMARY_MAX = 120
 MIN_SUFFIX = 4
+ATTEST_RUBRIC_VERSION = "andon-fix-v1"
+DEFAULT_ATTEST_TTL = 900
+DEFAULT_ATTEST_ISSUER = "cold-subagent"
+ATTEST_PREDICATE_PREFIX = "andon-fix:"
 
 
 class Color(StrEnum):
@@ -140,6 +145,17 @@ def config_path() -> Path:
     return state_dir() / "config.json"
 
 
+def attest_state_dir() -> Path:
+    if override := os.environ.get("ATTEST_STATE_DIR"):
+        return Path(override).expanduser()
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "attest"
+
+
+def attest_ledger_path() -> Path:
+    return attest_state_dir() / "ledger.jsonl"
+
+
 def skill_root() -> Path:
     """The directory holding this skill's SKILL.md, found by sentinel rather
     than depth so that a symlink or a move within the tree still works.
@@ -152,10 +168,12 @@ def skill_root() -> Path:
     raise AndonError("cannot find SKILL.md above this script; set ANDON_SKILL_DIR")
 
 
-def write_hint(path: Path, err: OSError) -> AndonError:
+def write_hint(
+    path: Path, err: OSError, env_var: str = "ANDON_STATE_DIR"
+) -> AndonError:
     return AndonError(
         f"cannot write {path}: {err.strerror or err}; "
-        "run outside the sandbox or set ANDON_STATE_DIR to a writable directory"
+        f"run outside the sandbox or set {env_var} to a writable directory"
     )
 
 
@@ -579,7 +597,32 @@ def render_prompt(alert: Alert) -> str:
             "defect, dismiss it instead with `andon dismiss`."
         ),
         "",
-        "After updating the affected files, clear the Andon by running:",
+        (
+            "Before resolving, have a fresh, read-only subagent review your "
+            "working-tree changes against this alert:"
+        ),
+        "",
+        (
+            f"1. Request an attestation challenge from the repository holding "
+            f"your fix (pass `--repo <path>` if not in the repo root): "
+            f"`andon attest challenge {alert['id']}`"
+        ),
+        (
+            "2. Launch a fresh, read-only subagent with **only** the nonce and "
+            "this instruction: `Run 'andon attest fetch --nonce <nonce>' and "
+            "follow its instructions.` Do not paraphrase or trim the checklist."
+        ),
+        (
+            "3. If the reviewer records `fail`, address the blockers and repeat "
+            "(up to 3 attempts total). If a disagreement or fuzzy blocker "
+            "remains unresolved after bounded retries, stop and escalate to the "
+            f"user with `andon attest status {alert['id']}` rather than looping "
+            "or forcing resolution."
+        ),
+        (
+            "4. Once the reviewer records `pass` for the final working tree "
+            "(do not edit files afterward), clear the Andon by running:"
+        ),
         "",
         f'`andon resolve {alert["id"]} --all-matching --note "<brief summary of fix>"`',
     ]
@@ -845,6 +888,9 @@ def transition_alert(
 
 
 def cmd_transition(args: argparse.Namespace) -> int:
+    if args.command == "resolve" and not args.force:
+        alert = find_alert(load_alerts(), args.id)
+        require_passing_attestation(alert["id"], Path(args.repo))
     ids = transition_alert(
         args.command, args.id, all_matching=args.all_matching, note=args.note
     )
@@ -854,6 +900,473 @@ def cmd_transition(args: argparse.Namespace) -> int:
     for alert_id in ids:
         print(f"{verb} {alert_id}", file=sys.stderr)
     return 0
+
+
+# --- Attestation -------------------------------------------------------------
+
+
+def _run_git(
+    repo: Path, args: list[str], *, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    except FileNotFoundError as err:
+        raise AndonError("git not found on PATH") from err
+
+
+def compute_tree_subject(repo: Path) -> tuple[str, Path, str | None]:
+    """Snapshot staged, unstaged, and untracked non-ignored files via a temp index."""
+    resolved = repo.expanduser().resolve()
+    if not resolved.exists():
+        raise AndonError(f"repository path does not exist: {resolved}")
+    top = _run_git(resolved, ["rev-parse", "--show-toplevel"])
+    if top.returncode != 0:
+        detail = top.stderr.strip() or "not a git repository"
+        raise AndonError(f"{resolved}: {detail}")
+    toplevel = Path(top.stdout.strip())
+    idx_proc = _run_git(toplevel, ["rev-parse", "--git-path", "index"])
+    if idx_proc.returncode != 0:
+        raise AndonError(
+            f"{toplevel}: cannot locate git index: {idx_proc.stderr.strip()}"
+        )
+    index_path = Path(idx_proc.stdout.strip())
+    if not index_path.is_absolute():
+        index_path = toplevel / index_path
+    head_proc = _run_git(toplevel, ["rev-parse", "--verify", "HEAD"])
+    head = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+    with tempfile.TemporaryDirectory(prefix="andon-tree-") as tmpdir:
+        tmp_index = Path(tmpdir) / "index"
+        if index_path.is_file():
+            shutil.copy2(index_path, tmp_index)
+        env = {**os.environ, "GIT_INDEX_FILE": str(tmp_index)}
+        add_proc = _run_git(toplevel, ["add", "-A"], env=env)
+        if add_proc.returncode != 0:
+            raise AndonError(
+                f"{toplevel}: git add -A failed: {add_proc.stderr.strip()}"
+            )
+        tree_proc = _run_git(toplevel, ["write-tree"], env=env)
+        if tree_proc.returncode != 0:
+            raise AndonError(
+                f"{toplevel}: git write-tree failed: {tree_proc.stderr.strip()}"
+            )
+        tree_sha = tree_proc.stdout.strip()
+    return f"git-tree:{tree_sha}", toplevel, head
+
+
+def _parse_iso_utc(raw: str) -> datetime:
+    return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+
+
+def _format_iso_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def effective_attest_ttl(override: int | None = None) -> int:
+    if override is not None:
+        return override
+    if (env := os.environ.get("ANDON_ATTEST_TTL")) is not None:
+        if not env.isdigit() or int(env) < 1:
+            raise AndonError(
+                f"ANDON_ATTEST_TTL must be a positive integer, got {env!r}"
+            )
+        return int(env)
+    return DEFAULT_ATTEST_TTL
+
+
+def _is_expired(record: dict[str, Any], *, at: datetime | None = None) -> bool:
+    expires_raw = record.get("expires_at")
+    if not isinstance(expires_raw, str):
+        return True
+    try:
+        return (at or datetime.now(UTC)) >= _parse_iso_utc(expires_raw)
+    except ValueError:
+        return True
+
+
+def load_attest_records() -> list[dict[str, Any]]:
+    """Read attestation ledger without taking the lock (safe on read-only mounts)."""
+    path = attest_ledger_path()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except OSError as err:
+        raise AndonError(f"cannot read {path}: {err.strerror or err}") from err
+    records: list[dict[str, Any]] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+            if isinstance(item, dict):
+                records.append(item)
+        except json.JSONDecodeError:
+            print(
+                f"{PROG}: warning: {path}:{lineno}: skipping bad line", file=sys.stderr
+            )
+    return records
+
+
+@contextlib.contextmanager
+def locked_attest_records():
+    """Yield attestation ledger under an exclusive lock and save atomically."""
+    directory = attest_state_dir()
+    path = attest_ledger_path()
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        lock = open(directory / "ledger.jsonl.lock", "a")  # noqa: SIM115
+    except OSError as err:
+        raise write_hint(directory, err, "ATTEST_STATE_DIR") from err
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        records = load_attest_records()
+        yield records
+        try:
+            fd, tmp = tempfile.mkstemp(dir=directory, prefix=".ledger.", suffix=".tmp")
+        except OSError as err:
+            raise write_hint(directory, err, "ATTEST_STATE_DIR") from err
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                for rec in records:
+                    out.write(json.dumps(rec, ensure_ascii=False, sort_keys=True))
+                    out.write("\n")
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, path)
+        except BaseException as err:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            if isinstance(err, OSError):
+                raise write_hint(path, err, "ATTEST_STATE_DIR") from err
+            raise
+
+
+def attest_predicate(alert_id: str) -> str:
+    return f"{ATTEST_PREDICATE_PREFIX}{alert_id}"
+
+
+def evaluate_attestation(alert_id: str, repo: Path) -> dict[str, Any]:
+    live_subject, toplevel, head = compute_tree_subject(repo)
+    predicate = attest_predicate(alert_id)
+    records = [r for r in load_attest_records() if r.get("predicate") == predicate]
+    now_dt = datetime.now(UTC)
+    matching = [r for r in records if r.get("subject") == live_subject]
+    recorded = [r for r in matching if r.get("status") in ("pass", "fail")]
+    latest: dict[str, Any] | None
+    if not records:
+        state = "missing"
+        latest = None
+    elif recorded:
+        latest = recorded[-1]
+        if latest["status"] == "pass":
+            state = "expired" if _is_expired(latest, at=now_dt) else "pass"
+        else:
+            state = "fail"
+    elif matching:
+        latest = matching[-1]
+        state = "expired" if _is_expired(latest, at=now_dt) else "pending"
+    else:
+        latest = records[-1]
+        state = "stale"
+    return {
+        "status": state,
+        "alert_id": alert_id,
+        "predicate": predicate,
+        "subject": live_subject,
+        "repo": str(toplevel),
+        "head": head,
+        "latest": latest,
+        "attempts": records,
+    }
+
+
+def require_passing_attestation(alert_id: str, repo: Path) -> None:
+    try:
+        ev = evaluate_attestation(alert_id, repo)
+    except AndonError as err:
+        raise AndonError(
+            f"{err}; pass --repo DIR for the fixed repository or --force to override"
+        ) from err
+    state = ev["status"]
+    if state == "pass":
+        return
+    latest = ev["latest"]
+    hint = (
+        f"run 'andon attest challenge {alert_id} --repo {ev['repo']}' "
+        "or pass --force to override"
+    )
+    if state == "missing":
+        raise AndonError(f"no attestation for {alert_id} on {ev['subject']}; {hint}")
+    if state == "pending":
+        raise AndonError(
+            f"attestation challenge {latest['nonce']} for {alert_id} is still pending; "
+            f"have a cold reviewer run 'andon attest fetch --nonce {latest['nonce']}' "
+            "or pass --force to override"
+        )
+    if state == "expired":
+        raise AndonError(
+            f"attestation for {alert_id} expired at {latest['expires_at']}; {hint}"
+        )
+    if state == "fail":
+        blockers = latest.get("blockers") or []
+        detail = (
+            "; ".join(blockers) if blockers else (latest.get("summary") or "failed")
+        )
+        raise AndonError(
+            f"latest attestation for {alert_id} failed ({detail}); fix blockers and {hint}"
+        )
+    raise AndonError(
+        f"attestation for {alert_id} is stale (working tree is now {ev['subject']}, "
+        f"last attested {latest['subject']} [{latest['status']}]); {hint}"
+    )
+
+
+def render_fetch_prompt(record: dict[str, Any], alert: Alert) -> str:
+    repo = record["evidence"]["repo"]
+    nonce = record["nonce"]
+    subject = record["subject"]
+    sources = ", ".join(f"`{s}`" for s in alert["sources"]) or "(none recorded)"
+    lines = [
+        f"# Cold Review Attestation for `{alert['id']}`",
+        "",
+        (
+            "You are an independent, read-only reviewer. Do not edit any files "
+            "in the repository. Inspect the live working tree and decide whether "
+            "the fix resolves the Andon alert below."
+        ),
+        "",
+        "## Target",
+        "",
+        f"- **Nonce**: `{nonce}`",
+        f"- **Subject**: `{subject}`",
+        f"- **Repository**: `{repo}`",
+        f"- **Rubric**: `{record['rubric_version']}`",
+        f"- **Expires at**: `{record['expires_at']}`",
+        "",
+        "## Alert",
+        "",
+        f"- **ID**: `{alert['id']}` (`{alert['color']}` / `{alert['kind']}`)",
+        f"- **Summary**: {alert['summary']}",
+        f"- **Sources**: {sources}",
+        f"- **Details**: {alert['details']}",
+    ]
+    if alert.get("resolution"):
+        label = (
+            "Workaround taken" if alert["color"] == Color.YELLOW else "Decision needed"
+        )
+        lines.append(f"- **{label}**: {alert['resolution']}")
+    if alert.get("proposed_fix"):
+        lines.append(f"- **Proposed fix**: {alert['proposed_fix']}")
+    lines += [
+        "",
+        "## Inspection Steps",
+        "",
+        f"1. Inspect status and diffs in `{repo}`:",
+        f"   - `git -C {json.dumps(repo)} status --short`",
+        f"   - `git -C {json.dumps(repo)} diff`",
+        f"   - `git -C {json.dumps(repo)} diff --cached`",
+        (
+            "2. Read any untracked files shown by `git status --short` and the full "
+            "context around modified files."
+        ),
+        "",
+        "## Review Checklist",
+        "",
+        (
+            "1. **Root cause addressed:** The diff fixes the underlying defect in the "
+            "named skill, rule, script, or tool rather than patching around a symptom."
+        ),
+        (
+            "2. **Accuracy and completeness:** Instructions, flags, paths, tests, or "
+            "completions affected by the change are consistent and accurate."
+        ),
+        (
+            "3. **No regressions or stray edits:** Changes are scoped to the alert and "
+            "do not introduce obvious bugs or unintended modifications."
+        ),
+        (
+            "4. **Honest verdict:** Record `fail` with concrete blockers if anything "
+            "material is missing, broken, or unverified."
+        ),
+        "",
+        "## Record Your Verdict",
+        "",
+        "Run exactly one of the commands below (do not modify any files):",
+        "",
+        "If the fix passes all checks:",
+        (
+            f"```bash\nandon attest record --nonce {nonce} --subject {subject} "
+            '--status pass --summary "<concise verification summary>"\n```'
+        ),
+        "",
+        "If any check fails (repeat `--blocker` for each concrete defect):",
+        (
+            f"```bash\nandon attest record --nonce {nonce} --subject {subject} "
+            '--status fail --summary "<concise failure summary>" '
+            '--blocker "<specific defect>"\n```'
+        ),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def cmd_attest_challenge(args: argparse.Namespace) -> int:
+    alert = find_alert(load_alerts(), args.id)
+    ttl = effective_attest_ttl(args.ttl)
+    subject, toplevel, head = compute_tree_subject(Path(args.repo))
+    created = datetime.now(UTC)
+    expires = created + timedelta(seconds=ttl)
+    nonce = f"att-{secrets.token_hex(12)}"
+    record: dict[str, Any] = {
+        "version": 1,
+        "nonce": nonce,
+        "subject": subject,
+        "predicate": attest_predicate(alert["id"]),
+        "rubric_version": ATTEST_RUBRIC_VERSION,
+        "issuer": DEFAULT_ATTEST_ISSUER,
+        "status": "pending",
+        "summary": None,
+        "blockers": [],
+        "evidence": {
+            "alert_id": alert["id"],
+            "repo": str(toplevel),
+            "head": head,
+        },
+        "created_at": _format_iso_utc(created),
+        "expires_at": _format_iso_utc(expires),
+        "recorded_at": None,
+    }
+    with locked_attest_records() as records:
+        records.append(record)
+    fetch_cmd = f"andon attest fetch --nonce {nonce}"
+    if args.json:
+        emit_json({**record, "fetch_command": fetch_cmd})
+    else:
+        print(f"nonce      {nonce}")
+        print(f"subject    {subject}")
+        print(f"repo       {toplevel}")
+        print(f"expires_at {record['expires_at']}")
+        print(f"next       {fetch_cmd}")
+    return 0
+
+
+def cmd_attest_fetch(args: argparse.Namespace) -> int:
+    records = load_attest_records()
+    record = next((r for r in records if r.get("nonce") == args.nonce), None)
+    if record is None:
+        raise AndonError(f"unknown nonce: {args.nonce}")
+    if record.get("status") != "pending":
+        raise AndonError(
+            f"nonce {args.nonce} already recorded as {record.get('status')}"
+        )
+    if _is_expired(record):
+        raise AndonError(f"nonce {args.nonce} expired at {record.get('expires_at')}")
+    repo = Path(record["evidence"]["repo"])
+    live_subject, _, _ = compute_tree_subject(repo)
+    if live_subject != record["subject"]:
+        raise AndonError(
+            f"working tree changed since challenge {args.nonce} "
+            f"(expected {record['subject']}, got {live_subject}); "
+            "request a new challenge"
+        )
+    alert = find_alert(load_alerts(), record["evidence"]["alert_id"])
+    prompt = render_fetch_prompt(record, alert)
+    if args.json:
+        emit_json({**record, "alert": alert, "prompt": prompt})
+    else:
+        sys.stdout.write(prompt)
+    return 0
+
+
+def cmd_attest_record(args: argparse.Namespace) -> int:
+    blockers = [b.strip() for b in (args.blocker or []) if b.strip()]
+    summary = (args.summary or "").strip()
+    if args.status == "pass" and not summary:
+        raise AndonError("--summary is required when recording pass")
+    if args.status == "fail":
+        if not summary and not blockers:
+            raise AndonError("--summary or --blocker is required when recording fail")
+        if not summary:
+            summary = blockers[0]
+    with locked_attest_records() as records:
+        record = next((r for r in records if r.get("nonce") == args.nonce), None)
+        if record is None:
+            raise AndonError(f"unknown nonce: {args.nonce}")
+        if record.get("status") != "pending":
+            raise AndonError(
+                f"nonce {args.nonce} already recorded as {record.get('status')}"
+            )
+        if _is_expired(record):
+            raise AndonError(
+                f"nonce {args.nonce} expired at {record.get('expires_at')}"
+            )
+        if args.subject != record.get("subject"):
+            raise AndonError(
+                f"subject mismatch for {args.nonce}: "
+                f"expected {record.get('subject')}, got {args.subject}"
+            )
+        repo = Path(record["evidence"]["repo"])
+        live_subject, _, _ = compute_tree_subject(repo)
+        if live_subject != record["subject"]:
+            raise AndonError(
+                f"working tree changed during review "
+                f"(expected {record['subject']}, got {live_subject}); "
+                "request a new challenge"
+            )
+        record["status"] = args.status
+        record["summary"] = summary
+        record["blockers"] = blockers
+        record["issuer"] = args.issuer
+        record["recorded_at"] = now()
+        updated = dict(record)
+    if args.json:
+        emit_json(updated)
+    else:
+        print(
+            f"recorded {updated['status']} for {updated['evidence']['alert_id']} "
+            f"({updated['subject']})",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def cmd_attest_status(args: argparse.Namespace) -> int:
+    alert = find_alert(load_alerts(), args.id)
+    ev = evaluate_attestation(alert["id"], Path(args.repo))
+    if args.json:
+        emit_json(ev)
+        return 0
+    print(f"status     {ev['status']}")
+    print(f"alert      {ev['alert_id']}")
+    print(f"subject    {ev['subject']}")
+    print(f"repo       {ev['repo']}")
+    print(f"attempts   {len(ev['attempts'])}")
+    if latest := ev["latest"]:
+        print(f"latest     {latest['nonce']} ({latest['status']})")
+        if latest.get("subject") != ev["subject"]:
+            print(f"attested   {latest['subject']}")
+        if latest.get("summary"):
+            print(f"summary    {latest['summary']}")
+        for blocker in latest.get("blockers") or []:
+            print(f"blocker    {blocker}")
+    return 0
+
+
+def cmd_attest(args: argparse.Namespace) -> int:
+    if args.attest_command is None:
+        args._attest_parser.print_help()
+        return 0
+    return {
+        "challenge": cmd_attest_challenge,
+        "fetch": cmd_attest_fetch,
+        "record": cmd_attest_record,
+        "status": cmd_attest_status,
+    }[args.attest_command](args)
 
 
 def alert_stats() -> dict[str, Any]:
@@ -1091,6 +1604,7 @@ EPILOG = """\
 Examples:
   andon list --color red
   andon show e790
+  andon attest challenge e790 --repo .
   andon resolve e790 --all-matching --note "Fixed the script path in SKILL.md"
 
   # Hand an alert to a fresh agent, which fixes the source and resolves it
@@ -1104,12 +1618,16 @@ Examples:
 
 Agents pull the cord through their harness integration (a native tool), not
 this command. Alerts live in $ANDON_STATE_DIR, else
-${XDG_STATE_HOME:-~/.local/state}/andon. Reads never take the store's lock, so
-list, show, prompt and stats work from a read-only sandbox.
+${XDG_STATE_HOME:-~/.local/state}/andon. Attestation receipts live in
+$ATTEST_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/attest. Reads never
+take the store's lock, so list, show, prompt, stats and attest status work from
+a read-only sandbox.
 
 Environment:
-  ANDON_STATE_DIR  Directory holding events.jsonl and config.json.
-  ANDON_LEVEL      Default trigger level (1-5); overrides 'andon level'.
+  ANDON_STATE_DIR   Directory holding events.jsonl and config.json.
+  ANDON_LEVEL       Default trigger level (1-5); overrides 'andon level'.
+  ATTEST_STATE_DIR  Directory holding attestation ledger.jsonl.
+  ANDON_ATTEST_TTL  Default challenge lifetime in seconds (default: 900).
 """
 
 
@@ -1218,6 +1736,96 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="also every alert sharing its fingerprint",
         )
+        if name == "resolve":
+            p.add_argument(
+                "--repo",
+                default=".",
+                metavar="DIR",
+                help="repository whose working tree must have a passing attestation (default: .)",
+            )
+            p.add_argument(
+                "--force",
+                action="store_true",
+                help="resolve without a passing attestation (human override)",
+            )
+
+    attest = command("attest", "Manage cold-review attestations for alert fixes")
+    attest.set_defaults(_attest_parser=attest)
+    attest_sub = attest.add_subparsers(dest="attest_command", metavar="ACTION")
+
+    att_challenge = attest_sub.add_parser(
+        "challenge",
+        help="Snapshot the working tree and issue a short-lived review nonce",
+        description="Snapshot the working tree and issue a short-lived review nonce",
+    )
+    att_challenge.add_argument(
+        "id", metavar="ID", help="alert ID or a unique suffix of 4+ characters"
+    )
+    att_challenge.add_argument(
+        "--repo", default=".", metavar="DIR", help="repository to snapshot (default: .)"
+    )
+    att_challenge.add_argument(
+        "--ttl",
+        type=positive_int,
+        metavar="SECONDS",
+        help=f"challenge lifetime in seconds (default: {DEFAULT_ATTEST_TTL})",
+    )
+    att_challenge.add_argument("--json", action="store_true", help="print JSON")
+
+    att_fetch = attest_sub.add_parser(
+        "fetch",
+        help="Print the untrimmed review brief for a challenge nonce",
+        description="Print the untrimmed review brief for a challenge nonce",
+    )
+    att_fetch.add_argument(
+        "--nonce", required=True, metavar="TOKEN", help="challenge nonce"
+    )
+    att_fetch.add_argument("--json", action="store_true", help="print JSON")
+
+    att_record = attest_sub.add_parser(
+        "record",
+        help="Record a cold reviewer's pass or fail verdict for a nonce",
+        description="Record a cold reviewer's pass or fail verdict for a nonce",
+    )
+    att_record.add_argument(
+        "--nonce", required=True, metavar="TOKEN", help="challenge nonce"
+    )
+    att_record.add_argument(
+        "--subject",
+        required=True,
+        metavar="HASH",
+        help="tree digest printed by fetch (git-tree:<sha>)",
+    )
+    att_record.add_argument(
+        "--status", required=True, choices=("pass", "fail"), help="review verdict"
+    )
+    att_record.add_argument("--summary", help="concise summary of the review outcome")
+    att_record.add_argument(
+        "--blocker",
+        action="append",
+        metavar="TEXT",
+        help="concrete defect blocking resolution (repeatable)",
+    )
+    att_record.add_argument(
+        "--issuer",
+        default=DEFAULT_ATTEST_ISSUER,
+        metavar="NAME",
+        help=f"attestation issuer label (default: {DEFAULT_ATTEST_ISSUER})",
+    )
+    att_record.add_argument("--json", action="store_true", help="print JSON")
+
+    att_status = attest_sub.add_parser(
+        "status",
+        help="Show attestation state for an alert against the live working tree",
+        description="Show attestation state for an alert against the live working tree",
+    )
+    att_status.add_argument(
+        "id", metavar="ID", help="alert ID or a unique suffix of 4+ characters"
+    )
+    att_status.add_argument(
+        "--repo", default=".", metavar="DIR", help="repository to inspect (default: .)"
+    )
+    att_status.add_argument("--json", action="store_true", help="print JSON")
 
     stats = command(
         "stats", "Count alerts by status, color, kind, source and fingerprint"
@@ -1278,6 +1886,7 @@ HANDLERS = {
     "resolve": cmd_transition,
     "dismiss": cmd_transition,
     "reopen": cmd_transition,
+    "attest": cmd_attest,
     "stats": cmd_stats,
     "level": cmd_level,
     "clear-resolved": cmd_clear_resolved,

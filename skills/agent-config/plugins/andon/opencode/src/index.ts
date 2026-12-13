@@ -294,6 +294,7 @@ export async function setup(
           verb,
           id,
           "--all-matching",
+          ...(verb === "resolve" ? ["--force"] : []),
           "--note",
           `${verb} from the OpenCode Andon board`
         ],

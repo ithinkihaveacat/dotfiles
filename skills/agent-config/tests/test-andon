@@ -15,7 +15,8 @@ fi
 TMP=$(mktemp -d)
 trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 export ANDON_STATE_DIR="$TMP/state"
-unset ANDON_LEVEL
+export XDG_STATE_HOME="$TMP/xdg"
+unset ANDON_LEVEL ATTEST_STATE_DIR ANDON_ATTEST_TTL
 
 test_num=0
 ok() {
@@ -30,7 +31,7 @@ not_ok() {
 }
 detail=""
 
-echo "1..26"
+echo "1..34"
 
 # 1: a pull from flags prints its ID on stdout and guidance on stderr
 id1=$("$BIN" pull --color yellow --kind stale_instruction \
@@ -86,17 +87,17 @@ else
   not_ok "show resolves a 4-character suffix and refuses 2" "$detail"
 fi
 
-# 6: the fix prompt ends with the command that clears it, and offers the session
+# 6: the fix prompt guides attestation, ends with resolve, and offers the session
 prompt=$("$BIN" prompt "$id2")
 detail="$prompt"
-if [[ "$prompt" == *"andon resolve $id2 --all-matching"* && "$prompt" == *"claude -p --resume session-1 --fork-session"* && "$prompt" == *"Recurrences"* ]]; then
-  ok "prompt carries resolve and session follow-up commands"
+if [[ "$prompt" == *"andon attest challenge $id2"* && "$prompt" == *"andon attest fetch --nonce"* && "$prompt" == *"andon resolve $id2 --all-matching"* && "$prompt" == *"claude -p --resume session-1 --fork-session"* && "$prompt" == *"Recurrences"* ]]; then
+  ok "prompt carries attestation, resolve, and session follow-up commands"
 else
-  not_ok "prompt carries resolve and session follow-up commands" "$detail"
+  not_ok "prompt carries attestation, resolve, and session follow-up commands" "$detail"
 fi
 
-# 7: resolve --all-matching closes the whole group
-"$BIN" resolve "$id1" --all-matching --note "Renamed the flag" 2>"$TMP/err"
+# 7: resolve --all-matching --force closes the whole group
+"$BIN" resolve "$id1" --all-matching --force --note "Renamed the flag" 2>"$TMP/err"
 detail="$("$BIN" list --json --status all)"
 if [[ "$(jq -r '[.[] | select(.status == "resolved")] | length' <<<"$detail")" == 2 && "$(jq -r '.[0].resolution_note' <<<"$detail")" == "Renamed the flag" ]]; then
   ok "resolve --all-matching closes every alert in the group"
@@ -174,7 +175,7 @@ else
 fi
 
 # 14: clear-resolved keeps only open alerts
-"$BIN" resolve "$id3" 2>/dev/null
+"$BIN" resolve "$id3" --force 2>/dev/null
 "$BIN" clear-resolved 2>/dev/null
 detail="$("$BIN" stats --json)"
 if [[ "$(jq -r '.total == .open' <<<"$detail")" == true && "$(jq -r '.by_status.resolved // 0' <<<"$detail")" == 0 ]]; then
@@ -397,4 +398,196 @@ elif [[ $status == 1 && "$(cat "$TMP/out")" == *"[FAIL]  store $TMP/locked is no
   ok "doctor fails a store that is not writable"
 else
   not_ok "doctor fails a store that is not writable" "$detail"
+fi
+
+# --- Attestation tests -------------------------------------------------------
+
+REPO="$TMP/repo"
+mkdir -p "$REPO"
+git -C "$REPO" init -q
+git -C "$REPO" config user.email "test@example.com"
+git -C "$REPO" config user.name "Test User"
+printf 'ignored.tmp\n' >"$REPO/.gitignore"
+printf 'v1\n' >"$REPO/tracked.txt"
+printf 'staged-v1\n' >"$REPO/staged.txt"
+git -C "$REPO" add .gitignore tracked.txt staged.txt
+git -C "$REPO" commit -q -m "initial"
+
+# Create staged, unstaged, and untracked changes to test full working-tree fidelity
+printf 'staged-v2\n' >"$REPO/staged.txt"
+git -C "$REPO" add staged.txt
+printf 'v2-unstaged\n' >"$REPO/tracked.txt"
+printf 'new-untracked\n' >"$REPO/untracked.txt"
+printf 'ignore-me\n' >"$REPO/ignored.tmp"
+
+att_id=$("$BIN" pull --color yellow --kind stale_instruction \
+  --summary "tracked.txt documents removed flag" \
+  --details "flag --old fails with exit 1" \
+  --source "$REPO/tracked.txt" 2>/dev/null)
+
+# 27: resolve without attestation fails and status reports missing
+status=0
+"$BIN" resolve "$att_id" --repo "$REPO" >/dev/null 2>"$TMP/err" || status=$?
+st_json=$("$BIN" attest status "$att_id" --repo "$REPO" --json)
+detail="status=$status err=$(cat "$TMP/err") st=$st_json"
+if [[ $status == 1 && "$(cat "$TMP/err")" == *"no attestation"* && "$(jq -r .status <<<"$st_json")" == "missing" ]]; then
+  ok "resolve blocks without attestation and status reports missing"
+else
+  not_ok "resolve blocks without attestation and status reports missing" "$detail"
+fi
+
+# 28: challenge snapshots working tree without mutating .git/index and fetch serves full brief
+idx_before=$(sha256sum "$REPO/.git/index" | awk '{print $1}')
+cached_before=$(git -C "$REPO" diff --cached --name-only)
+ch1=$("$BIN" attest challenge "$att_id" --repo "$REPO" --json)
+idx_after=$(sha256sum "$REPO/.git/index" | awk '{print $1}')
+cached_after=$(git -C "$REPO" diff --cached --name-only)
+nonce1=$(jq -r .nonce <<<"$ch1")
+subj1=$(jq -r .subject <<<"$ch1")
+fetch1=$("$BIN" attest fetch --nonce "$nonce1")
+detail="idx=$idx_before/$idx_after cached=$cached_before/$cached_after ch1=$ch1"
+if [[ "$idx_before" == "$idx_after" &&
+  "$cached_before" == "$cached_after" &&
+  -f "$XDG_STATE_HOME/attest/ledger.jsonl" &&
+  "$subj1" =~ ^git-tree:[0-9a-f]{40}$ &&
+  "$(jq -r .rubric_version <<<"$ch1")" == "andon-fix-v1" &&
+  "$fetch1" == *"$att_id"* &&
+  "$fetch1" == *"tracked.txt documents removed flag"* &&
+  "$fetch1" == *"andon attest record --nonce $nonce1 --subject $subj1 --status pass"* ]]; then
+  ok "challenge keeps .git/index untouched, writes XDG ledger, and fetch renders untrimmed brief"
+else
+  not_ok "challenge keeps .git/index untouched, writes XDG ledger, and fetch renders untrimmed brief" "$detail"
+fi
+
+# 29: fail recording blocks resolve and preserves attempt history; pass unblocks resolve
+"$BIN" attest record --nonce "$nonce1" --subject "$subj1" --status fail \
+  --summary "missing test update" --blocker "add regression test" 2>/dev/null
+fail_rc=0
+"$BIN" resolve "$att_id" --repo "$REPO" >/dev/null 2>"$TMP/err" || fail_rc=$?
+ch2=$("$BIN" attest challenge "$att_id" --repo "$REPO" --json)
+nonce2=$(jq -r .nonce <<<"$ch2")
+subj2=$(jq -r .subject <<<"$ch2")
+"$BIN" attest record --nonce "$nonce2" --subject "$subj2" --status pass \
+  --summary "verified fix and tests" 2>/dev/null
+st_pass=$("$BIN" attest status "$att_id" --repo "$REPO" --json)
+pass_rc=0
+"$BIN" resolve "$att_id" --repo "$REPO" --note "attested fix" >/dev/null 2>"$TMP/err2" || pass_rc=$?
+detail="fail_rc=$fail_rc err=$(cat "$TMP/err") pass_rc=$pass_rc err2=$(cat "$TMP/err2") st=$st_pass"
+if [[ $fail_rc == 1 && "$(cat "$TMP/err")" == *"add regression test"* &&
+"$(jq -r .status <<<"$st_pass")" == "pass" &&
+"$(jq -r '.attempts | length' <<<"$st_pass")" == 2 &&
+$pass_rc == 0 ]]; then
+  ok "fail blocks resolve with blockers, pass unblocks resolve with attempt history"
+else
+  not_ok "fail blocks resolve with blockers, pass unblocks resolve with attempt history" "$detail"
+fi
+
+# 30: unstaged edit after pass invalidates attestation (stale)
+"$BIN" reopen "$att_id" 2>/dev/null
+printf 'v3-after-pass\n' >"$REPO/tracked.txt"
+st_stale=$("$BIN" attest status "$att_id" --repo "$REPO" --json)
+stale_rc=0
+"$BIN" resolve "$att_id" --repo "$REPO" >/dev/null 2>"$TMP/err" || stale_rc=$?
+detail="stale_rc=$stale_rc err=$(cat "$TMP/err") st=$st_stale"
+if [[ $stale_rc == 1 && "$(cat "$TMP/err")" == *"stale"* && "$(jq -r .status <<<"$st_stale")" == "stale" ]]; then
+  ok "unstaged edit after pass invalidates attestation"
+else
+  not_ok "unstaged edit after pass invalidates attestation" "$detail"
+fi
+
+# 31: new untracked file invalidates pass, while gitignored file does not
+ch3=$("$BIN" attest challenge "$att_id" --repo "$REPO" --json)
+nonce3=$(jq -r .nonce <<<"$ch3")
+subj3=$(jq -r .subject <<<"$ch3")
+"$BIN" attest record --nonce "$nonce3" --subject "$subj3" --status pass --summary "ok" 2>/dev/null
+printf 'ignored-change\n' >"$REPO/ignored.tmp"
+st_ign=$("$BIN" attest status "$att_id" --repo "$REPO" --json)
+printf 'sneaky-file\n' >"$REPO/extra-untracked.txt"
+st_untr=$("$BIN" attest status "$att_id" --repo "$REPO" --json)
+untr_rc=0
+"$BIN" resolve "$att_id" --repo "$REPO" >/dev/null 2>"$TMP/err" || untr_rc=$?
+detail="ign=$(jq -r .status <<<"$st_ign") untr=$(jq -r .status <<<"$st_untr") rc=$untr_rc"
+if [[ "$(jq -r .status <<<"$st_ign")" == "pass" &&
+"$(jq -r .status <<<"$st_untr")" == "stale" &&
+$untr_rc == 1 ]]; then
+  ok "untracked file invalidates attestation while gitignored file does not"
+else
+  not_ok "untracked file invalidates attestation while gitignored file does not" "$detail"
+fi
+
+# 32: expired nonce is rejected by fetch, record, and resolve
+ch_exp=$("$BIN" attest challenge "$att_id" --repo "$REPO" --json)
+nonce_exp=$(jq -r .nonce <<<"$ch_exp")
+subj_exp=$(jq -r .subject <<<"$ch_exp")
+python3 -c '
+import json, sys
+path, nonce = sys.argv[1], sys.argv[2]
+rows = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+for r in rows:
+    if r.get("nonce") == nonce:
+        r["expires_at"] = "2000-01-01T00:00:00Z"
+with open(path, "w", encoding="utf-8") as f:
+    for r in rows:
+        f.write(json.dumps(r, sort_keys=True) + "\n")
+' "$XDG_STATE_HOME/attest/ledger.jsonl" "$nonce_exp"
+f_rc=0
+"$BIN" attest fetch --nonce "$nonce_exp" >/dev/null 2>"$TMP/ferr" || f_rc=$?
+r_rc=0
+"$BIN" attest record --nonce "$nonce_exp" --subject "$subj_exp" --status pass --summary "late" >/dev/null 2>"$TMP/rerr" || r_rc=$?
+# Also verify an already-recorded pass that expired blocks resolve
+python3 -c '
+import json, sys
+path, nonce = sys.argv[1], sys.argv[2]
+rows = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+for r in rows:
+    if r.get("nonce") == nonce:
+        r["status"] = "pass"
+        r["summary"] = "old pass"
+with open(path, "w", encoding="utf-8") as f:
+    for r in rows:
+        f.write(json.dumps(r, sort_keys=True) + "\n")
+' "$XDG_STATE_HOME/attest/ledger.jsonl" "$nonce_exp"
+res_exp_rc=0
+"$BIN" resolve "$att_id" --repo "$REPO" >/dev/null 2>"$TMP/reserr" || res_exp_rc=$?
+detail="f_rc=$f_rc($(cat "$TMP/ferr")) r_rc=$r_rc($(cat "$TMP/rerr")) res_rc=$res_exp_rc($(cat "$TMP/reserr"))"
+if [[ $f_rc == 1 && "$(cat "$TMP/ferr")" == *"expired"* &&
+$r_rc == 1 && "$(cat "$TMP/rerr")" == *"expired"* &&
+$res_exp_rc == 1 && "$(cat "$TMP/reserr")" == *"expired"* ]]; then
+  ok "expired nonce and receipt are rejected by fetch, record, and resolve"
+else
+  not_ok "expired nonce and receipt are rejected by fetch, record, and resolve" "$detail"
+fi
+
+# 33: record rejects subject mismatch, duplicate recording, and mid-review edits
+ch_chk=$("$BIN" attest challenge "$att_id" --repo "$REPO" --json)
+nonce_chk=$(jq -r .nonce <<<"$ch_chk")
+subj_chk=$(jq -r .subject <<<"$ch_chk")
+bad_subj_rc=0
+"$BIN" attest record --nonce "$nonce_chk" --subject "git-tree:0000000000000000000000000000000000000000" \
+  --status pass --summary "wrong" >/dev/null 2>"$TMP/err1" || bad_subj_rc=$?
+printf 'mid-review-edit\n' >"$REPO/tracked.txt"
+mid_rc=0
+"$BIN" attest record --nonce "$nonce_chk" --subject "$subj_chk" \
+  --status pass --summary "drifted" >/dev/null 2>"$TMP/err2" || mid_rc=$?
+dup_rc=0
+"$BIN" attest record --nonce "$nonce2" --subject "$subj2" \
+  --status pass --summary "replay" >/dev/null 2>"$TMP/err3" || dup_rc=$?
+detail="bad_subj=$bad_subj_rc mid=$mid_rc dup=$dup_rc"
+if [[ $bad_subj_rc == 1 && "$(cat "$TMP/err1")" == *"subject mismatch"* &&
+$mid_rc == 1 && "$(cat "$TMP/err2")" == *"working tree changed"* &&
+$dup_rc == 1 && "$(cat "$TMP/err3")" == *"already recorded"* ]]; then
+  ok "record rejects subject mismatch, mid-review tree edits, and replay"
+else
+  not_ok "record rejects subject mismatch, mid-review tree edits, and replay" "$detail"
+fi
+
+# 34: resolve --force overrides stale/expired attestation
+force_rc=0
+"$BIN" resolve "$att_id" --repo "$REPO" --force --note "human override" >/dev/null 2>"$TMP/err" || force_rc=$?
+final_status=$("$BIN" show "$att_id" --json | jq -r .status)
+detail="force_rc=$force_rc status=$final_status err=$(cat "$TMP/err")"
+if [[ $force_rc == 0 && "$final_status" == "resolved" ]]; then
+  ok "resolve --force overrides missing or stale attestation"
+else
+  not_ok "resolve --force overrides missing or stale attestation" "$detail"
 fi
