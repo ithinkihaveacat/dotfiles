@@ -133,9 +133,10 @@ picgo mcp --http
   aspect ratio, so nothing is cropped; tap one to open it full size, and use the
   arrows (or the left and right keys) to move between the ten. On iOS, Share →
   Add to Home Screen; on Android, the browser's install prompt may be absent.
-- Behind Cloudflare Access, an expired browser session makes the PWA report
-  "network or session error": the request is redirected to the login page and
-  gets no HTTP response. Reload the page, sign in, and retry.
+- Behind Cloudflare Access, an expired browser session triggers the in-app
+  "Session expired" banner with a one-tap **Sign in** button that reloads the
+  standalone PWA so you can re-authenticate and retry. The PWA also auto-reloads
+  when a new server build is deployed.
 
 ## Reference
 
