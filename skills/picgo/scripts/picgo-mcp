@@ -26,7 +26,10 @@ implementation of upload, resize, eviction and locking. Over HTTP it serves:
   GET    /                      the PWA
   GET    /manifest.webmanifest  the PWA manifest
   GET    /icon.svg              the PWA icon
-  GET    /icon-180.png          the home-screen icon, for iOS
+  GET    /icon-180.png          the home-screen icon, for iOS (180x180)
+  GET    /apple-touch-icon.png  alias for /icon-180.png
+  GET    /icon-192.png          the PWA manifest icon (192x192)
+  GET    /icon-512.png          the PWA manifest icon (512x512)
   POST   /api/media             raw body, Content-Type + X-Picgo-Filename
   GET    /api/media             JSON list, newest first
   GET    /api/media/<id>        the bytes
@@ -457,6 +460,19 @@ async def reply(
     await send({"type": "http.response.body", "body": b"" if head else body})
 
 
+PWA_PATHS = frozenset(
+    {
+        "/",
+        "/manifest.webmanifest",
+        "/icon.svg",
+        "/icon-180.png",
+        "/icon-192.png",
+        "/icon-512.png",
+        "/apple-touch-icon.png",
+    }
+)
+
+
 def method_allowed(path: str, method: str) -> tuple[bool, str]:
     if path == MCP_PATH:
         return method == "POST", "POST"
@@ -464,7 +480,7 @@ def method_allowed(path: str, method: str) -> tuple[bool, str]:
         return method in ("GET", "POST"), "GET, POST"
     if path.startswith("/api/media/"):
         return method in ("GET", "DELETE"), "GET, DELETE"
-    if path in ("/", "/manifest.webmanifest", "/icon.svg", "/icon-180.png"):
+    if path in PWA_PATHS:
         return method in ("GET", "HEAD"), "GET, HEAD"
     return True, ""
 
@@ -660,6 +676,16 @@ def pwa() -> bytes:
         die(f"cannot read the PWA at {path}: {e}")
 
 
+def resolve_build_id(html_bytes: bytes) -> str:
+    kamal_ver = os.environ.get("KAMAL_VERSION", "").strip()
+    if kamal_ver:
+        return kamal_ver[:12]
+    commit = source_commit()
+    if commit:
+        return commit[:12]
+    return hashlib.sha256(html_bytes).hexdigest()[:12]
+
+
 MANIFEST = {
     "name": "picgo",
     "short_name": "picgo",
@@ -667,47 +693,87 @@ MANIFEST = {
     "start_url": "/",
     "scope": "/",
     "display": "standalone",
-    "background_color": "#111417",
-    "theme_color": "#111417",
+    "background_color": "#0f1113",
+    "theme_color": "#0f1113",
     "icons": [
-        {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
+        {
+            "src": "/icon.svg",
+            "sizes": "any",
+            "type": "image/svg+xml",
+            "purpose": "any",
+        },
     ],
 }
 
 ICON = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-<rect width="512" height="512" rx="96" fill="#111417"/>
-<rect x="96" y="144" width="320" height="224" rx="32" fill="none" stroke="#f4f4f4" stroke-width="24"/>
-<circle cx="256" cy="256" r="64" fill="none" stroke="#f4f4f4" stroke-width="24"/>
-<circle cx="352" cy="200" r="16" fill="#f4f4f4"/>
+<rect width="512" height="512" rx="96" fill="#0f1113"/>
+<rect x="88" y="148" width="336" height="228" rx="38" fill="#171a1e" stroke="#eef0f2" stroke-width="24"/>
+<path d="M180 148l22-34h108l22 34" fill="none" stroke="#eef0f2" stroke-width="24" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="256" cy="262" r="64" fill="none" stroke="#eef0f2" stroke-width="24"/>
+<circle cx="256" cy="262" r="22" fill="#7ea6ff"/>
+<circle cx="356" cy="204" r="14" fill="#7ea6ff"/>
 </svg>"""
 
-ICON_PNG: bytes | None = None
+ICON_PNGS: dict[int, bytes] = {}
 
 
 def icon_png(size: int = 180) -> bytes:
-    """The same mark as ICON as a PNG: iOS ignores an SVG apple-touch-icon."""
+    """Render an opaque, supersampled PNG icon for iOS and PWA manifests."""
+    cached = ICON_PNGS.get(size)
+    if cached is not None:
+        return cached
     import io
 
     from PIL import Image, ImageDraw
 
-    scale = size / 512
-    image = Image.new("RGBA", (size, size), "#111417")
+    # Draw at 4x in opaque RGB and downsample with LANCZOS for crisp edges.
+    # iOS applies its own squircle mask and fills alpha with black.
+    canvas = size * 4
+    scale = canvas / 512
+    stroke = max(1, round(24 * scale))
+    image = Image.new("RGB", (canvas, canvas), "#0f1113")
     draw = ImageDraw.Draw(image)
+    # Top viewfinder bump
+    bump = [
+        (180 * scale, 148 * scale),
+        (202 * scale, 114 * scale),
+        (310 * scale, 114 * scale),
+        (332 * scale, 148 * scale),
+    ]
+    draw.polygon(bump, fill="#171a1e")
+    draw.line(bump, fill="#eef0f2", width=stroke, joint="curve")
+    # Camera body
     draw.rounded_rectangle(
-        (96 * scale, 144 * scale, 416 * scale, 368 * scale),
-        32 * scale,
-        outline="#f4f4f4",
-        width=max(1, round(24 * scale)),
+        (88 * scale, 148 * scale, 424 * scale, 376 * scale),
+        38 * scale,
+        fill="#171a1e",
+        outline="#eef0f2",
+        width=stroke,
     )
+    # Lens outer ring
     draw.ellipse(
-        (192 * scale, 192 * scale, 320 * scale, 320 * scale),
-        outline="#f4f4f4",
-        width=max(1, round(24 * scale)),
+        (192 * scale, 198 * scale, 320 * scale, 326 * scale),
+        outline="#eef0f2",
+        width=stroke,
     )
-    draw.ellipse((336 * scale, 184 * scale, 368 * scale, 216 * scale), fill="#f4f4f4")
+    # Lens center accent
+    draw.ellipse(
+        (234 * scale, 240 * scale, 278 * scale, 284 * scale),
+        fill="#7ea6ff",
+    )
+    # Flash / shutter indicator
+    draw.ellipse(
+        (342 * scale, 190 * scale, 370 * scale, 218 * scale),
+        fill="#7ea6ff",
+    )
+    resized = image.resize((size, size), Image.Resampling.LANCZOS)
     buffer = io.BytesIO()
-    image.save(buffer, "PNG")
-    return buffer.getvalue()
+    resized.save(buffer, "PNG", optimize=True)
+    data = buffer.getvalue()
+    ICON_PNGS[size] = data
+    return data
 
 
 def build_app(
@@ -737,22 +803,41 @@ def build_app(
         max_request_body_size=MAX_REQUEST_BYTES,
         transport_security=security,
     )
-    html = pwa()
+    raw_html = pwa()
+    build_id = resolve_build_id(raw_html)
+    html = raw_html.replace(b"__BUILD_ID__", build_id.encode("ascii"))
+    manifest_bytes = json.dumps(MANIFEST).encode("utf-8")
 
     async def index(request: Any) -> Response:
-        return Response(html, media_type="text/html; charset=utf-8")
+        return Response(
+            html,
+            media_type="text/html; charset=utf-8",
+            headers={"cache-control": "no-store, no-cache, must-revalidate, max-age=0"},
+        )
 
     async def manifest(request: Any) -> Response:
-        return JSONResponse(MANIFEST)
+        return Response(
+            manifest_bytes,
+            media_type="application/manifest+json",
+            headers={"cache-control": "no-cache"},
+        )
 
     async def icon(request: Any) -> Response:
-        return Response(ICON, media_type="image/svg+xml")
+        return Response(
+            ICON,
+            media_type="image/svg+xml",
+            headers={"cache-control": "private, max-age=86400"},
+        )
 
-    async def icon_ios(request: Any) -> Response:
-        global ICON_PNG
-        if ICON_PNG is None:
-            ICON_PNG = icon_png()
-        return Response(ICON_PNG, media_type="image/png")
+    def make_icon_handler(size: int) -> Any:
+        async def handler(request: Any) -> Response:
+            return Response(
+                icon_png(size),
+                media_type="image/png",
+                headers={"cache-control": "private, max-age=86400"},
+            )
+
+        return handler
 
     async def api_media(request: Any) -> Response:
         import anyio
@@ -760,11 +845,11 @@ def build_app(
         event = EVENT.get()
         if request.method == "GET":
             items = await anyio.to_thread.run_sync(store.list)
-            payload = {"items": [i.as_dict() for i in items]}
+            payload = {"items": [i.as_dict() for i in items], "build": build_id}
             if event:
                 event.tool = "list_media"
                 event.size = len(json.dumps(payload))
-            return JSONResponse(payload)
+            return JSONResponse(payload, headers={"cache-control": "no-store"})
         limit = cli.env_int(cli.MAX_UPLOAD_ENV, cli.MAX_UPLOAD_BYTES)
         length = request.headers.get("content-length", "")
         if length.isdigit() and int(length) > limit:
@@ -870,7 +955,10 @@ def build_app(
         Route("/", index, methods=["GET", "HEAD"]),
         Route("/manifest.webmanifest", manifest, methods=["GET", "HEAD"]),
         Route("/icon.svg", icon, methods=["GET", "HEAD"]),
-        Route("/icon-180.png", icon_ios, methods=["GET", "HEAD"]),
+        Route("/icon-180.png", make_icon_handler(180), methods=["GET", "HEAD"]),
+        Route("/apple-touch-icon.png", make_icon_handler(180), methods=["GET", "HEAD"]),
+        Route("/icon-192.png", make_icon_handler(192), methods=["GET", "HEAD"]),
+        Route("/icon-512.png", make_icon_handler(512), methods=["GET", "HEAD"]),
         Route("/api/media", api_media, methods=["GET", "POST"]),
         Route("/api/media/{id}", api_item, methods=["GET", "DELETE"]),
         *mcp_app.routes,
