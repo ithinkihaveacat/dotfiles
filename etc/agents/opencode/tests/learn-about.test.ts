@@ -174,10 +174,26 @@ test("cached missing_api_key and offline errors include subagent fallback hint",
     status: "error",
     error_kind: "missing_api_key",
     path: "/tmp/cached-gemini-api.md",
+    rubric_path:
+      "/opt/dotfiles/skills/learn-about/references/briefing-rubric.md",
     receipt_markdown: "learn-about failed: GEMINI_API_KEY not set"
   });
   assert.match(text, /cached-gemini-api\.md/);
-  assert.match(text, /briefing-rubric\.md/);
+  assert.match(
+    text,
+    /`\/opt\/dotfiles\/skills\/learn-about\/references\/briefing-rubric\.md`/
+  );
+
+  const legacy = formatErrorReceipt({
+    status: "error",
+    error_kind: "offline",
+    path: "/tmp/cached-gemini-api.md",
+    receipt_markdown: "learn-about failed: offline and no cached copy"
+  });
+  assert.match(
+    legacy,
+    /`skills\/learn-about\/references\/briefing-rubric\.md`/
+  );
 
   const cold = formatErrorReceipt({
     status: "error",
@@ -233,4 +249,39 @@ test("persisted session briefings survive plugin restart", async () => {
     ["Persisted skills briefing."]
   );
   h2.cleanup();
+});
+
+test("loaded lists pinned briefings and clear drops them without calling context", async () => {
+  let calls = 0;
+  const h = await makeHarness(async (request): Promise<BriefResponse> => {
+    calls++;
+    return {
+      status: "ok",
+      target: request,
+      receipt_markdown: `receipt-${request}`,
+      system_context: `body-${request}`
+    };
+  });
+
+  await h.runCmd("skills");
+  await h.runCmd("mcp");
+  assert.equal(calls, 2);
+
+  await h.runCmd("loaded");
+  const listed = h.synthetic[h.synthetic.length - 1].text;
+  assert.match(listed, /Loaded `\/learn-about` briefings:/);
+  assert.match(listed, /`skills`/);
+  assert.match(listed, /`mcp`/);
+
+  await h.runCmd("CLEAR");
+  assert.match(h.synthetic[h.synthetic.length - 1].text, /Cleared 2/);
+  assert.equal(calls, 2, "lifecycle commands must not call context");
+  assert.deepEqual((await h.emitContext()).system, []);
+
+  await h.runCmd("loaded");
+  assert.match(
+    h.synthetic[h.synthetic.length - 1].text,
+    /No `\/learn-about` briefings/
+  );
+  h.cleanup();
 });
