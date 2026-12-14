@@ -4,6 +4,7 @@ export type BriefResponse = {
   error_kind?: string;
   error?: string;
   path?: string;
+  rubric_path?: string;
   briefing?: string;
   receipt_markdown?: string;
   system_context?: string;
@@ -12,8 +13,10 @@ export type BriefResponse = {
 declare module "claude-code" {
   interface PluginState {
     "learn-about": {
-      /** Loaded reference briefings keyed by target name, surviving compaction. */
+      /** Briefings loaded in this session, keyed by target. */
       briefings: Record<string, string>;
+      /** Targets loaded since the main conversation's last answered turn. */
+      unread: string[];
     };
   }
 }
