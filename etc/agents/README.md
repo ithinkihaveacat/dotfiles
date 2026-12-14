@@ -21,7 +21,8 @@ etc/agents/
 │   └── statusline.sh
 └── opencode/          # OpenCode adapters
     └── plugins/
-        └── ensure-commit-hooks.ts
+        ├── ensure-commit-hooks.ts
+        └── learn-about.ts
 ```
 
 - **Top level: shared by every agent.** `AGENTS.md` is written once and linked
@@ -51,19 +52,19 @@ applied.
 What each agent receives, and where it comes from. "Manual" means the setting is
 configured by hand, as described in the script's header.
 
-| Concern                 | Source                                                       | Claude Code               | Codex                          | Antigravity                               | OpenCode                         |
-| ----------------------- | ------------------------------------------------------------ | ------------------------- | ------------------------------ | ----------------------------------------- | -------------------------------- |
-| Global instructions     | `AGENTS.md`, linked by `install.sh`                          | `~/.claude/CLAUDE.md`     | `~/.codex/AGENTS.md`           | `~/.gemini/GEMINI.md`                     | `~/.config/opencode/AGENTS.md`   |
-| Launch wrapper          | `fish/functions/<agent>.fish`                                | Session directory         | Sandbox defaults and git hooks | None                                      | Binary lookup                    |
-| Commit-hook safety net  | `hooks/ensure-commit-hooks`                                  | `~/.claude/settings.json` | `codex.fish` (at launch)       | `agy/hooks/PreToolUse`                    | `plugins/ensure-commit-hooks.ts` |
-| `/learn-about` priming  | `skills/learn-about/scripts/context`                         | Skill (`context brief`)   | Skill (`context brief`)        | `agy/hooks/learn-about` (`PreInvocation`) | Skill (`context brief`)          |
-| Settings                | `claude/settings.json`, merged by `install.sh`               | `~/.claude/settings.json` | None                           | None                                      | None                             |
-| Status line             | `<agent>/statusline.sh`                                      | Manual                    | None                           | Manual                                    | None                             |
-| Skills                  | `skill` ([agent-config](../../skills/agent-config/SKILL.md)) | Workspace, session, user  | Workspace, user                | Workspace, session, user                  | Workspace, user                  |
-| Command permissions     | `permission` (agent-config)                                  | Yes                       | Yes                            | Yes                                       | No                               |
-| MCP servers             | `mcp` (agent-config)                                         | Yes                       | Yes                            | No                                        | Yes                              |
-| Andon plugin            | [`plugins/andon/`](../../skills/agent-config/plugins/andon/) | `claude/`                 | `chatgpt/`                     | No                                        | `opencode/`                      |
-| Directory pre-approvals | `permission path add`, run by `install.sh`                   | Yes                       | Yes                            | Yes                                       | No                               |
+| Concern                 | Source                                                       | Claude Code                                                   | Codex                                                       | Antigravity                               | OpenCode                         |
+| ----------------------- | ------------------------------------------------------------ | ------------------------------------------------------------- | ----------------------------------------------------------- | ----------------------------------------- | -------------------------------- |
+| Global instructions     | `AGENTS.md`, linked by `install.sh`                          | `~/.claude/CLAUDE.md`                                         | `~/.codex/AGENTS.md`                                        | `~/.gemini/GEMINI.md`                     | `~/.config/opencode/AGENTS.md`   |
+| Launch wrapper          | `fish/functions/<agent>.fish`                                | Session directory                                             | Sandbox defaults and git hooks                              | None                                      | Binary lookup                    |
+| Commit-hook safety net  | `hooks/ensure-commit-hooks`                                  | `~/.claude/settings.json`                                     | `codex.fish` (at launch)                                    | `agy/hooks/PreToolUse`                    | `plugins/ensure-commit-hooks.ts` |
+| `/learn-about` priming  | `skills/learn-about/scripts/context`                         | [`plugins/claude/`](../../skills/learn-about/plugins/claude/) | [`plugins/codex/`](../../skills/learn-about/plugins/codex/) | `agy/hooks/learn-about` (`PreInvocation`) | `plugins/learn-about.ts`         |
+| Settings                | `claude/settings.json`, merged by `install.sh`               | `~/.claude/settings.json`                                     | None                                                        | None                                      | None                             |
+| Status line             | `<agent>/statusline.sh`                                      | Manual                                                        | None                                                        | Manual                                    | None                             |
+| Skills                  | `skill` ([agent-config](../../skills/agent-config/SKILL.md)) | Workspace, session, user                                      | Workspace, user                                             | Workspace, session, user                  | Workspace, user                  |
+| Command permissions     | `permission` (agent-config)                                  | Yes                                                           | Yes                                                         | Yes                                       | No                               |
+| MCP servers             | `mcp` (agent-config)                                         | Yes                                                           | Yes                                                         | No                                        | Yes                              |
+| Andon plugin            | [`plugins/andon/`](../../skills/agent-config/plugins/andon/) | `claude/`                                                     | `chatgpt/`                                                  | No                                        | `opencode/`                      |
+| Directory pre-approvals | `permission path add`, run by `install.sh`                   | Yes                                                           | Yes                                                         | Yes                                       | No                               |
 
 Codex reads skills from `.agents/skills` in workspaces and `~/.agents/skills` in
 user scope, and has no session scope (see
@@ -77,11 +78,24 @@ adapter from `skills/agent-config/plugins/andon/opencode` into
 
 For `/learn-about` priming, `skills/learn-about/scripts/context brief --json`
 owns bundle loading, distillation, receipt Markdown, and model-context framing.
-`agy/hooks/learn-about` is a thin Antigravity `PreInvocation` adapter for
-standalone `/learn-about` priming turns in Web/IDE surfaces; it fails open in
-`antigravity-cli/` (where `metadata.user_markdown` does not render) and when a
-cached large bundle needs the skill's read-only subagent fallback (unset
-`GEMINI_API_KEY` or `AGENT_OFFLINE=1`).
+Each agent gets a thin adapter over that contract (falling back to the
+`learn-about` skill when no adapter is enabled):
+
+- **Antigravity:** `agy/hooks/learn-about` (`PreInvocation`) intercepts
+  standalone `/learn-about` priming turns in Web/IDE surfaces, failing open in
+  `antigravity-cli/` and when cached large bundles need the subagent fallback.
+- **OpenCode:** `opencode/plugins/learn-about.ts` (linked by `install.sh`)
+  registers `/learn-about` with zero main-model turns, prints receipts via
+  `session.synthetic`, and injects loaded briefings via `session:context`.
+- **Claude Code:**
+  [`skills/learn-about/plugins/claude/`](../../skills/learn-about/plugins/claude/)
+  (installed by `install.sh`) registers `/learn-about` via function hooks with
+  zero main-model turns and injects loaded briefings via `prompt.compose`.
+- **Codex:**
+  [`skills/learn-about/plugins/codex/`](../../skills/learn-about/plugins/codex/)
+  registers a `UserPromptSubmit` hook matching `$learn-about` and `/learn-about`
+  (one echo turn, zero tool calls; fails open for cached large-bundle fallbacks
+  and requires one-time hook trust review).
 
 ## Adding an agent
 

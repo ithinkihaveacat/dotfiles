@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Replay documented Codex UserPromptSubmit wire events against learn-about."""
+# ruff: noqa: PT009
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import selectors
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SKILL_DIR = Path(__file__).resolve().parents[1]
+HOOK = SKILL_DIR / "plugins/codex/hooks/codex-hook"
+CONTEXT_CLI = SKILL_DIR / "scripts/context"
+REPO_ROOT = SKILL_DIR.parents[1]
+BIN = REPO_ROOT / "bin"
+
+
+def _load_module(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+HOOK_MOD = _load_module("learn_about_codex_hook_under_test", HOOK)
+
+
+class LearnAboutCodexTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.work = Path(self.temp.name)
+        self.env = {
+            **os.environ,
+            "AGENT_OFFLINE": "1",
+            "GEMINI_API_KEY": "",
+            "CONTEXT_BIN": str(CONTEXT_CLI),
+            "CONTEXT_CACHE_DIR": str(self.work / "empty-cache"),
+            "TMPDIR": str(self.work),
+            "PATH": str(BIN) + os.pathsep + os.environ.get("PATH", ""),
+        }
+
+    def run_hook(self, event: dict, *, env: dict | None = None) -> dict:
+        proc = subprocess.run(
+            [sys.executable, str(HOOK)],
+            input=json.dumps(event),
+            text=True,
+            capture_output=True,
+            env=env or self.env,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_ignores_non_matching_prompts_and_events(self):
+        for event in (
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "Fix the failing unit test",
+                "cwd": str(self.work),
+            },
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "Please inspect the /learn-about skill",
+                "cwd": str(self.work),
+            },
+            {
+                "hook_event_name": "SessionStart",
+                "prompt": "$learn-about skills",
+                "cwd": str(self.work),
+            },
+        ):
+            self.assertEqual(self.run_hook(event), {})
+
+    def test_bare_and_dollar_catalog_inject_table(self):
+        for prompt in ("$learn-about", "/learn-about catalog"):
+            out = self.run_hook(
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "prompt": prompt,
+                    "cwd": str(self.work),
+                }
+            )
+            self.assertEqual(set(out), {"hookSpecificOutput"})
+            spec = out["hookSpecificOutput"]
+            self.assertEqual(spec["hookEventName"], "UserPromptSubmit")
+            ctx = spec["additionalContext"]
+            self.assertIn("| `gemini-api` |", ctx)
+            self.assertIn("do not read `SKILL.md`", ctx)
+
+    def test_relative_dir_resolves_against_event_cwd(self):
+        proj = self.work / "project"
+        docs = proj / "subdocs"
+        docs.mkdir(parents=True)
+        (docs / "alpha.md").write_text("Codex alpha note.\n", encoding="utf-8")
+
+        out = self.run_hook(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "$learn-about ./subdocs, focus on alpha",
+                "cwd": str(proj),
+            }
+        )
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Codex alpha note.", ctx)
+        self.assertIn("**Loaded `", ctx)
+        self.assertIn("focus on alpha", ctx)
+
+    def test_distilled_stub_injects_system_context_and_receipt(self):
+        stub = self.work / "stub-context"
+        stub.write_text(
+            "#!/usr/bin/env bash\n"
+            "cat <<'JSON'\n"
+            '{"status":"ok","target":"gemini-api",'
+            '"receipt_markdown":"**Loaded `gemini-api`** — distilled",'
+            '"system_context":"Loaded authoritative reference context for `gemini-api`."}\n'
+            "JSON\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        out = self.run_hook(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "/learn-about gemini-api",
+                "cwd": str(self.work),
+            },
+            env={**self.env, "CONTEXT_BIN": str(stub)},
+        )
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Loaded authoritative reference context for `gemini-api`.", ctx)
+        self.assertIn("**Loaded `gemini-api`** — distilled", ctx)
+
+    def test_unknown_topic_returns_suggestions(self):
+        out = self.run_hook(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "$learn-about nonexistent-xyz",
+                "cwd": str(self.work),
+            }
+        )
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("nonexistent-xyz", ctx)
+        self.assertIn("/learn-about catalog", ctx)
+
+    def test_cold_offline_error_is_reported_not_swallowed(self):
+        out = self.run_hook(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "$learn-about gemini-api",
+                "cwd": str(self.work),
+            }
+        )
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("learn-about failed:", ctx)
+        self.assertIn("no cached copy", ctx)
+
+    def test_cached_missing_key_and_offline_fail_open_for_subagent_fallback(self):
+        for kind in ("missing_api_key", "offline"):
+            stub = self.work / f"stub-{kind}"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "cat <<'JSON'\n"
+                f'{{"status":"error","error_kind":"{kind}","error":"needs gemini",'
+                '"path":"/tmp/cached-gemini-api.md",'
+                '"receipt_markdown":"learn-about failed: needs gemini"}\n'
+                "JSON\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            out = self.run_hook(
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "prompt": "$learn-about gemini-api",
+                    "cwd": str(self.work),
+                },
+                env={**self.env, "CONTEXT_BIN": str(stub)},
+            )
+            self.assertEqual(out, {})
+
+    def test_package_manifest_and_relocated_cache_with_spaces(self):
+        package = HOOK.parent.parent
+        manifest = json.loads((package / ".codex-plugin/plugin.json").read_text())
+        self.assertFalse((package / "plugin.json").exists())
+        config = json.loads((package / manifest["hooks"]).read_text())
+        self.assertEqual(set(config["hooks"]), {"UserPromptSubmit"})
+        hook_entry = config["hooks"]["UserPromptSubmit"][0]["hooks"][0]
+        self.assertIn("${PLUGIN_ROOT}/hooks/codex-hook", hook_entry["command"])
+        self.assertGreaterEqual(hook_entry["timeout"], 180)
+
+        installed = self.work / "plugin cache with spaces"
+        shutil.copytree(package, installed)
+        result = subprocess.run(
+            hook_entry["command"],
+            shell=True,
+            input=json.dumps(
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "prompt": "$learn-about catalog",
+                    "cwd": str(self.work),
+                }
+            ),
+            text=True,
+            capture_output=True,
+            timeout=20,
+            check=False,
+            env={**self.env, "PLUGIN_ROOT": str(installed), "UV_OFFLINE": "1"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ctx = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("| `gemini-api` |", ctx)
+
+    def test_real_codex_hook_discovery(self):
+        if os.environ.get("LEARN_ABOUT_CODEX_HOST_TEST") != "1" or not shutil.which(
+            "codex"
+        ):
+            self.skipTest("set LEARN_ABOUT_CODEX_HOST_TEST=1 with Codex installed")
+        home = self.work / "codex-home"
+        home.mkdir()
+        (home / "config.toml").write_text(
+            '[marketplaces.learn-about-desktop]\nsource_type = "local"\nsource = '
+            + json.dumps(str(SKILL_DIR / "plugins"))
+            + "\n",
+            encoding="utf-8",
+        )
+        env = {**self.env, "CODEX_HOME": str(home)}
+        installed = subprocess.run(
+            ["codex", "plugin", "add", "learn-about@learn-about-desktop", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        with subprocess.Popen(
+            ["codex", "app-server", "--stdio"],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ) as process:
+
+            def call(number, method, params):
+                process.stdin.write(
+                    json.dumps({"id": number, "method": method, "params": params})
+                    + "\n"
+                )
+                process.stdin.flush()
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    while selector.select(15):
+                        line = process.stdout.readline()
+                        self.assertTrue(line, "Codex app-server closed")
+                        reply = json.loads(line)
+                        if reply.get("id") == number:
+                            self.assertNotIn("error", reply)
+                            return reply["result"]
+                self.fail("Codex app-server timed out")
+
+            try:
+                call(
+                    1,
+                    "initialize",
+                    {
+                        "clientInfo": {"name": "learn-about-test", "version": "1"},
+                        "capabilities": {"experimentalApi": True},
+                    },
+                )
+                process.stdin.write('{"method":"initialized"}\n')
+                process.stdin.flush()
+                result = call(
+                    2, "hooks/list", {"cwds": [str(SKILL_DIR), str(self.work)]}
+                )
+                for item in result["data"]:
+                    self.assertEqual(item["errors"], [])
+                    hooks = [
+                        hook
+                        for hook in item["hooks"]
+                        if hook.get("pluginId") == "learn-about@learn-about-desktop"
+                    ]
+                    self.assertEqual(
+                        {hook["eventName"] for hook in hooks},
+                        {"userPromptSubmit"},
+                    )
+                    self.assertEqual(hooks[0]["trustStatus"], "untrusted")
+                    self.assertTrue(
+                        hooks[0]["statusMessage"].startswith("Learn About:")
+                    )
+            finally:
+                process.terminate()
+                process.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    names = unittest.defaultTestLoader.getTestCaseNames(LearnAboutCodexTests)
+    print(f"1..{len(names)}", flush=True)
+    failed = 0
+    for index, name in enumerate(names, 1):
+        result = unittest.TestResult()
+        case = LearnAboutCodexTests(name)
+        case.run(result)
+        if result.skipped:
+            print(f"ok {index} - {name} # SKIP {result.skipped[0][1]}", flush=True)
+        elif result.wasSuccessful():
+            print(f"ok {index} - {name}", flush=True)
+        else:
+            failed += 1
+            print(f"not ok {index} - {name}", flush=True)
+            for _, detail in result.errors + result.failures:
+                for line in detail.splitlines():
+                    print(f"# {line}")
+    sys.exit(bool(failed))

@@ -2444,34 +2444,34 @@ function register_claude_pretooluse_hook {
   fi
 }
 
-# Install the Andon plugin for every Claude Code session (user scope) from
-# agent-config's local marketplace, or enable it, unless it is already enabled
-# at user scope. Changes nothing when 'claude plugin list --json' is unreadable.
-function install_claude_andon_plugin {
-  local marketplace state
-  marketplace=$(overlay_path "skills/agent-config/plugins") || return 0
+# Install a Claude Code plugin for every session (user scope) from a local
+# marketplace, or enable it, unless it is already enabled at user scope.
+# Changes nothing when 'claude plugin list --json' is unreadable.
+function install_claude_plugin {
+  local name=$1 marketplace_rel=$2 marketplace state
+  marketplace=$(overlay_path "$marketplace_rel") || return 0
   if ! exists jq; then
-    echo "warning: jq not found; Claude Code Andon plugin not checked" >&2
+    echo "warning: jq not found; Claude Code $name plugin not checked" >&2
     return 0
   fi
-  if ! state=$(claude plugin list --json 2>/dev/null | jq -er '
-    first(.[] | select((.id // "" | split("@")[0]) == "andon")
+  if ! state=$(claude plugin list --json 2>/dev/null | jq -er --arg name "$name" '
+    first(.[] | select((.id // "" | split("@")[0]) == $name)
       | "\(.enabled // false) \(.scope // "-")") // "absent"' 2>/dev/null); then
-    echo "warning: cannot read 'claude plugin list --json'; Claude Code Andon plugin not checked" >&2
+    echo "warning: cannot read 'claude plugin list --json'; Claude Code $name plugin not checked" >&2
     AGENTS_FAILED=1
     return 0
   fi
   case $state in
     "true user") ;;
     "false user")
-      x claude plugin enable andon --scope user || {
-        echo "warning: failed to enable the Claude Code Andon plugin" >&2
+      x claude plugin enable "$name" --scope user || {
+        echo "warning: failed to enable the Claude Code $name plugin" >&2
         AGENTS_FAILED=1
       }
       ;;
     *)
-      x claude plugin install andon --scope user --marketplace "$marketplace" || {
-        echo "warning: failed to install the Claude Code Andon plugin" >&2
+      x claude plugin install "$name" --scope user --marketplace "$marketplace" || {
+        echo "warning: failed to install the Claude Code $name plugin" >&2
         AGENTS_FAILED=1
       }
       ;;
@@ -2516,6 +2516,9 @@ function feature_agents {
     link_agent_path \
       "etc/agents/opencode/plugins/ensure-commit-hooks.ts" \
       "$XDG_CONFIG_HOME/opencode/plugins/ensure-commit-hooks.ts"
+    link_agent_path \
+      "etc/agents/opencode/plugins/learn-about.ts" \
+      "$XDG_CONFIG_HOME/opencode/plugins/learn-about.ts"
     link_agent_path "skills/agent-config/plugins/andon/opencode" \
       "$XDG_CONFIG_HOME/opencode/plugins/andon"
   fi
@@ -2523,7 +2526,8 @@ function feature_agents {
   if exists claude; then
     merge_claude_settings
     register_claude_pretooluse_hook "etc/agents/hooks/ensure-commit-hooks" Bash
-    install_claude_andon_plugin
+    install_claude_plugin andon "skills/agent-config/plugins"
+    install_claude_plugin learn-about "skills/learn-about/plugins"
   fi
 
   heading "agent permissions"
