@@ -2,9 +2,27 @@
 
 A Claude Code function-hooks plugin that intercepts `/learn-about` locally with
 zero main-model turns, runs the shared `context brief --request ... --json` CLI,
-displays the Load Receipt directly, and injects loaded briefings into the
-session system prompt via `prompt.compose` (surviving compaction and avoiding
-`UserPromptSubmit`'s character truncation limits).
+displays the Load Receipt directly, and hands the briefing to the model as
+hidden command context.
+
+## How briefings reach the model
+
+Claude Code fixes a conversation's system prompt once it has been sent, so a
+`prompt.compose` section added mid-session would not reach the model until the
+next compaction. Instead:
+
+- **On load:** the `command.run` hook returns the briefing in `context`, a
+  message the model reads and the person does not see, added after the receipt.
+  Earlier messages and the prompt cache are untouched.
+- **After compaction:** a `session.compact` hook adds the loaded briefings back
+  as a hidden `$.session.append` row once the main conversation is compacted
+  (not for subagents, and not for a precomputed summary until it is installed).
+- **Subagents:** they never see the briefings; pass what they need in the task.
+
+`/learn-about loaded` lists the briefings held for this session, and
+`/learn-about clear` stops re-adding them after compaction and tells the model
+to stop treating them as loaded. Both run before `context`, so neither word can
+be routed to a topic.
 
 ## Install
 
@@ -28,6 +46,7 @@ claude --plugin-dir skills/learn-about/plugins/claude
 
 ```bash
 claude plugin validate skills/learn-about/plugins/claude
+claude plugin test skills/learn-about/plugins/claude
 prove skills/learn-about/tests/test-learn-about-claude
 ```
 
@@ -35,15 +54,17 @@ In a live session (with `--plugin-dir` or installed at user scope):
 
 1. Run `/learn-about` — prints the catalog table immediately with zero model
    turns.
-1. Run `/learn-about ./skills/learn-about` — prints the Load Receipt and injects
-   the bundle into session context.
-1. Ask a follow-up question about a specific detail in the loaded bundle to
-   confirm `prompt.compose` injected it into the model's context.
+1. Send an ordinary prompt first, so the system prompt has been sent.
+1. Run `/learn-about ./skills/learn-about` — prints the Load Receipt.
+1. Ask about a specific detail in the loaded bundle to confirm the model sees
+   it.
+1. Run `/compact` and ask again to confirm the briefing was added back.
 
 ## Limits
 
-- **Organization-managed installs:** `prompt.compose` does not run for
-  user-installed plugins where an organization manages Claude Code; use the
-  regular `learn-about` skill workflow there.
+- **Hooks modules off:** `--bare` and a managed `disableAllHooks` run no hooks
+  modules; the regular `learn-about` skill workflow applies there.
+- **Clearing:** `/learn-about clear` cannot remove messages already sent; they
+  stay in the conversation until it is compacted or cleared.
 - **Plugin API version:** Uses the function-hooks API (Claude Code 2.1.299+,
   same as `skills/agent-config/plugins/andon/claude`).

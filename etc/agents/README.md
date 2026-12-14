@@ -90,7 +90,8 @@ Each agent gets a thin adapter over that contract (falling back to the
 - **Claude Code:**
   [`skills/learn-about/plugins/claude/`](../../skills/learn-about/plugins/claude/)
   (installed by `install.sh`) registers `/learn-about` via function hooks with
-  zero main-model turns and injects loaded briefings via `prompt.compose`.
+  zero main-model turns, hands loaded briefings to the model as hidden command
+  context, and adds them back after compaction.
 - **Codex:**
   [`skills/learn-about/plugins/codex/`](../../skills/learn-about/plugins/codex/)
   registers a `UserPromptSubmit` hook matching `$learn-about` and `/learn-about`
