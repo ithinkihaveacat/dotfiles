@@ -85,13 +85,14 @@ Each agent gets a thin adapter over that contract (falling back to the
   standalone `/learn-about` priming turns in Web/IDE surfaces, failing open in
   `antigravity-cli/` and when cached large bundles need the subagent fallback.
 - **OpenCode:** `opencode/plugins/learn-about.ts` (linked by `install.sh`)
-  registers `/learn-about` with zero main-model turns, prints receipts via
-  `session.synthetic`, and injects loaded briefings via `session:context`.
+  registers `/learn-about` with zero main-model turns and queues each briefing
+  via `session.synthetic` (`resume: false`, with the receipt as its
+  description), so compaction treats it like any other message.
 - **Claude Code:**
   [`skills/learn-about/plugins/claude/`](../../skills/learn-about/plugins/claude/)
   (installed by `install.sh`) registers `/learn-about` via function hooks with
-  zero main-model turns, hands loaded briefings to the model as hidden command
-  context that compaction treats like any other message.
+  zero main-model turns and hands loaded briefings to the model as hidden
+  command context that compaction treats like any other message.
 - **Codex:**
   [`skills/learn-about/plugins/codex/`](../../skills/learn-about/plugins/codex/)
   registers a `UserPromptSubmit` hook matching `$learn-about` and `/learn-about`
