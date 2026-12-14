@@ -23,11 +23,17 @@ from typing import Any, NoReturn
 PROG = "attest"
 DEFAULT_TTL = 900
 DEFAULT_ISSUER = "cold-subagent"
-SESSION_ENV_VARS = (
+# Env vars that uniquely identify an individual agent/subagent invocation.
+PER_AGENT_SESSION_VARS = (
     "ATTEST_SESSION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
-    "CLAUDE_SESSION_ID",
+    "CLAUDE_AGENT_ID",
+)
+# Session-wide env vars inherited by child subagents (logged for auditability,
+# but equality does not imply self-signing).
+SHARED_SESSION_VARS = (
     "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_SESSION_ID",
     "CODEX_THREAD_ID",
     "OPENCODE_SESSION_ID",
 )
@@ -180,11 +186,21 @@ def _now_utc() -> str:
     return _format_iso_utc(datetime.now(UTC))
 
 
-def _caller_session() -> str | None:
-    for var in SESSION_ENV_VARS:
+def _caller_session() -> tuple[str | None, bool]:
+    """Return (session_tag, is_per_agent_id)."""
+    for var in PER_AGENT_SESSION_VARS:
         if val := os.environ.get(var, "").strip():
-            return f"{var}:{val}"
-    return None
+            return f"{var}:{val}", True
+    for var in SHARED_SESSION_VARS:
+        if val := os.environ.get(var, "").strip():
+            return f"{var}:{val}", False
+    return None, False
+
+
+def _is_per_agent_tag(tag: Any) -> bool:
+    return isinstance(tag, str) and any(
+        tag.startswith(f"{var}:") for var in PER_AGENT_SESSION_VARS
+    )
 
 
 def _format_iso_utc(dt: datetime) -> str:
@@ -369,6 +385,7 @@ def cmd_challenge(args: argparse.Namespace) -> int:
     created = datetime.now(UTC)
     expires = created + timedelta(seconds=ttl)
     nonce = f"att-{secrets.token_hex(12)}"
+    challenger_session, _ = _caller_session()
     record: dict[str, Any] = {
         "version": 1,
         "nonce": nonce,
@@ -384,7 +401,7 @@ def cmd_challenge(args: argparse.Namespace) -> int:
             "head": head,
             "rubric_path": str(rubric_path),
             "vars": variables,
-            "challenger_session": _caller_session(),
+            "challenger_session": challenger_session,
             "recorder_session": None,
             "same_session": None,
         },
@@ -490,12 +507,12 @@ def cmd_record(args: argparse.Namespace) -> int:
             record["issuer"] = args.issuer
         record["recorded_at"] = _now_utc()
         ev = record.setdefault("evidence", {})
-        recorder_session = _caller_session()
+        recorder_session, recorder_is_per_agent = _caller_session()
         challenger_session = ev.get("challenger_session")
         ev["recorder_session"] = recorder_session
         same_session = (
             challenger_session == recorder_session
-            if challenger_session and recorder_session
+            if recorder_is_per_agent and _is_per_agent_tag(challenger_session)
             else None
         )
         ev["same_session"] = same_session
