@@ -1,7 +1,7 @@
 # Adversarial Fix Review Rubric
 
-You are conducting a **cold-start, read-only adversarial review** of the working
-tree in `{{repo}}`.
+You are conducting a **cold-start, read-only adversarial review** of the target
+working tree.
 
 ## Isolation
 
