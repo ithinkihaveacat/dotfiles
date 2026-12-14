@@ -9,6 +9,7 @@
 # Tests: skills/learn-about/tests/test-context
 
 import argparse
+import difflib
 import glob
 import hashlib
 import json
@@ -18,11 +19,122 @@ import sys
 import tarfile
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 import requests
+
+# Defaults for `context brief`
+DEFAULT_BRIEF_MODEL = "gemini-4-hydrogen"
+DEFAULT_BRIEF_THINKING = "low"
+VALID_THINKING_LEVELS = ("minimal", "low", "medium", "high")
+DEFAULT_MAX_RAW_BYTES = 120 * 1024
+DEFAULT_GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_CONNECT_TIMEOUT_S = 10
+GEMINI_ROUTER_READ_TIMEOUT_S = 30
+GEMINI_READ_TIMEOUT_S = 105
+
+
+class ErrorKind(StrEnum):
+    NOT_FOUND = "not_found"
+    OFFLINE = "offline"
+    MISSING_API_KEY = "missing_api_key"
+    FETCH = "fetch"
+    API = "api"
+    USAGE = "usage"
+
+
+class ContextError(Exception):
+    def __init__(
+        self,
+        message: str,
+        kind: ErrorKind = ErrorKind.FETCH,
+        *,
+        target: str = "",
+        query: str = "",
+        path: str = "",
+        suggestions: list[dict[str, str]] | None = None,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.kind = kind
+        self.target = target
+        self.query = query
+        self.path = path
+        self.suggestions = suggestions or []
+
+
+@dataclass(slots=True, frozen=True)
+class LoadedBundle:
+    target: str
+    description: str
+    content: str
+    saved_path: str
+    from_cache: bool
+    cache_age: str | None
+    entry_count: int
+    entry_labels: list[str]
+
+
+DEFAULT_BRIEFING_RUBRIC = """1. **Stay strictly grounded:** Treat the bundle as the sole source of truth. Do not rely on stale pretraining memory for versions, flags, or deprecations; state explicitly when something requested is not covered in the bundle.
+2. **Center the stated focus:** Take surrounding conversation context into account only lightly. Start with a concise high-level overview (current API/CLI surface, recommended defaults, deprecations), then go deep on the user's stated focus (exact syntax, parameters, config keys, file paths, and minimal working examples). When no focus is specified, cover the core architecture, primary APIs/commands, defaults, and gotchas broadly.
+3. **Do not over-compress:** Size the briefing to the topic and focus—expect to use a substantial budget (up to ~15k-30k tokens when broad or complex, tighter when narrow). Preserve exact schemas, flags, tables, signatures, and minimal working code snippets rather than paraphrasing them away.
+4. **Highlight the novel, fragile, and contradictory:** Call out non-obvious gotchas, silent failure modes, default behaviors, version differences, and discrepancies between entries in the bundle.
+5. **Keep it dense and structured:** Use Markdown headings, tables, and fenced code blocks rather than filler prose. Present facts directly without meta-commentary ("the documentation says...").
+6. **Cite canonical Published URLs:** Each entry header lists a `Published URL` (or source URL). End the briefing with a compact `## References` list using those canonical URLs."""
+
+
+def load_briefing_rubric() -> str:
+    """Load the shared Briefing Rubric from references/briefing-rubric.md."""
+    rubric_path = (
+        Path(__file__).resolve().parent.parent / "references" / "briefing-rubric.md"
+    )
+    try:
+        raw = rubric_path.read_text(encoding="utf-8")
+    except OSError:
+        return DEFAULT_BRIEFING_RUBRIC
+    match = re.search(r"(?m)^1\.\s", raw)
+    return raw[match.start() :].strip() if match else DEFAULT_BRIEFING_RUBRIC
+
+
+def build_brief_system_instruction() -> str:
+    rubric = load_briefing_rubric()
+    return (
+        "You are preparing a high-signal technical briefing to prime an AI coding "
+        "agent for upcoming work using the provided documentation bundle as the "
+        "sole source of truth.\n\n"
+        "Output format: emit EXACTLY two XML-delimited sections and nothing "
+        "outside them:\n\n"
+        "<deltas>\n"
+        "- 2 to 4 terse bullets highlighting the most important non-obvious facts "
+        "grounded in this bundle (new defaults, breaking changes, deprecations, "
+        "gotchas, or doc discrepancies).\n"
+        "</deltas>\n"
+        "<briefing>\n"
+        "...dense, structured Markdown briefing...\n"
+        "</briefing>\n\n"
+        f"Rules for <briefing>:\n{rubric}"
+    )
+
+
+ROUTER_SYSTEM_INSTRUCTION = """You route a user's documentation lookup request to a single entry in the provided catalog.
+
+Return a JSON object with this exact schema:
+{
+  "target": "<exact catalog entry name, or null if none clearly matches>",
+  "focus": "<narrowing focus clause from the request, or empty string>",
+  "force": false,
+  "suggestions": ["<up to 4 closest catalog entry names when target is null>"]
+}
+
+Rules:
+- "target" MUST be either null or an exact entry name present in the catalog. Never invent names.
+- Only select an entry when the user's request clearly refers to that topic. If nothing fits, set "target" to null and populate "suggestions" with the closest entries.
+- Set "force" to true only if the user explicitly asks for a fresh fetch, refresh, or reload.
+- Preserve any narrowing focus clause faithfully in "focus" without adding extra words."""
 
 # Global state
 ENTRY_COUNTER = 0
@@ -1299,7 +1411,128 @@ def cache_age_human(path) -> str:
     return f"{n} day ago" if n == 1 else f"{n} days ago"
 
 
-def cmd_show(target, force, catalog):
+def format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    kb = num_bytes / 1024
+    if kb < 1024:
+        return f"{kb:.0f} KB" if kb >= 10 else f"{kb:.1f} KB"
+    mb = kb / 1024
+    return f"{mb:.1f} MB"
+
+
+def format_tokens(num_bytes: int) -> str:
+    tokens = max(1, round(num_bytes / 4))
+    if tokens < 1000:
+        return f"~{tokens} tokens"
+    k = tokens / 1000
+    if k < 10:
+        return f"~{k:.1f}k tokens"
+    return f"~{round(k)}k tokens"
+
+
+def extract_toc_info(markdown: str) -> tuple[int, list[str]]:
+    """Return (entry_count, sample_labels) parsed from generated Markdown."""
+    labels: list[str] = []
+    in_toc = False
+    for line in markdown.splitlines():
+        if line.strip() == "### Table of Contents":
+            in_toc = True
+            continue
+        if in_toc:
+            if line.strip() == "---":
+                break
+            m = re.match(
+                r"^\d+\.\s+\[Entry \d+\]\(#entry-\d+\)\s+\(lines \d+-\d+\)\s+—\s+(.+)$",
+                line,
+            )
+            if m:
+                rest = m.group(1)
+                pub = re.search(r"\(Published:\s*<([^>]+)>\)", rest)
+                if pub:
+                    labels.append(pub.group(1))
+                else:
+                    cmd = re.match(r"`([^`]+)`", rest)
+                    labels.append(cmd.group(1) if cmd else rest.strip())
+    if labels:
+        return len(labels), labels
+    headers = re.findall(
+        r'^### <a id="entry-\d+"></a>Entry \d+:\s*`([^`]+)`', markdown, re.MULTILINE
+    )
+    return len(headers), headers
+
+
+def _catalog_entries_list(catalog: dict[str, tuple[Any, str]]) -> list[dict[str, str]]:
+    return [
+        {"name": name, "description": catalog[name][1]}
+        for name in sorted(catalog.keys())
+    ]
+
+
+def find_closest_catalog_entries(
+    query: str, catalog: dict[str, tuple[Any, str]], limit: int = 5
+) -> list[dict[str, str]]:
+    q = query.strip().lower()
+    names = sorted(catalog.keys())
+    scored: list[tuple[float, str]] = []
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", q) if len(tok) >= 2]
+
+    close = set(difflib.get_close_matches(q, names, n=limit, cutoff=0.4))
+    for name in names:
+        desc = catalog[name][1].lower()
+        name_l = name.lower()
+        score = 0.0
+        if name in close:
+            score += 3.0
+        if q and (q in name_l or name_l in q):
+            score += 4.0
+        if q and q in desc:
+            score += 2.0
+        for tok in tokens:
+            if tok in name_l:
+                score += 1.5
+            elif tok in desc:
+                score += 0.6
+        if score > 0:
+            scored.append((score, name))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    picked = [name for _, name in scored[:limit]]
+    return [{"name": name, "description": catalog[name][1]} for name in picked]
+
+
+def _persist_temp_bundle(target: str, content: str) -> str:
+    slug = (
+        re.sub(
+            r"[^a-zA-Z0-9._-]+", "-", os.path.basename(target.rstrip("/")) or "bundle"
+        ).strip("-")
+        or "bundle"
+    )
+    fd, path = tempfile.mkstemp(prefix=f"context-{slug[:32]}-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def load_bundle(
+    target: str,
+    force: bool,
+    catalog: dict[str, tuple[Any, str]],
+    *,
+    persist_temp: bool = False,
+) -> LoadedBundle:
+    global ENTRY_COUNTER
+    ENTRY_COUNTER = 0
+    ENTRIES.clear()
+    MANIFEST_PATHS.clear()
+
     cache_dir = os.environ.get("CONTEXT_CACHE_DIR") or os.path.join(
         os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "context"
     )
@@ -1312,10 +1545,11 @@ def cmd_show(target, force, catalog):
 
     # 1. Handle Explicit Prefixes (Escape hatches)
     if target.startswith(("dir:", "path:")):
-        dir_path = target.split(":", 1)[1]
+        dir_path = os.path.expanduser(target.split(":", 1)[1])
         if not os.path.isdir(dir_path):
-            print(f"context: directory not found: {dir_path}", file=sys.stderr)
-            sys.exit(1)
+            raise ContextError(
+                f"directory not found: {dir_path}", ErrorKind.NOT_FOUND, target=target
+            )
         target = dir_path
         desc = f"Local Directory: {target}"
         is_dir_target = True
@@ -1327,15 +1561,19 @@ def cmd_show(target, force, catalog):
 
     # 2. Handle Implicit Resolution
     else:
+        expanded_dir = os.path.expanduser(target)
         is_entry = target in catalog
-        is_dir = os.path.isdir(target)
+        is_dir = os.path.isdir(expanded_dir)
 
         # Unambiguous path intent (e.g., ./skills or /tmp/skills)
         is_explicit_path = (
-            target.startswith((".", "/", "\\")) or ("/" in target) or ("\\" in target)
+            target.startswith((".", "/", "\\", "~"))
+            or ("/" in target)
+            or ("\\" in target)
         )
 
         if is_explicit_path and is_dir:
+            target = expanded_dir
             desc = f"Local Directory: {target}"
             is_dir_target = True
         elif is_entry and is_dir:
@@ -1353,14 +1591,17 @@ def cmd_show(target, force, catalog):
             func, desc = catalog[target]
             cache_file = os.path.join(cache_dir, f"{target}.md")
         elif is_dir:
+            target = expanded_dir
             desc = f"Local Directory: {target}"
             is_dir_target = True
         else:
-            print(
-                f"context: error: unknown catalog entry or directory: {target}",
-                file=sys.stderr,
+            raise ContextError(
+                f"unknown catalog entry or directory: {target}",
+                ErrorKind.NOT_FOUND,
+                target=target,
+                query=target,
+                suggestions=find_closest_catalog_entries(target, catalog),
             )
-            sys.exit(1)
 
     # Check cache
     use_cache = False
@@ -1389,41 +1630,769 @@ def cmd_show(target, force, catalog):
             )
             use_cache = True
         else:
-            print(
-                f"context: offline ({offline_desc()}) and no cached copy of {target}",
-                file=sys.stderr,
+            raise ContextError(
+                f"offline ({offline_desc()}) and no cached copy of {target}; "
+                f"fetch it online first with: context show {target}",
+                ErrorKind.OFFLINE,
+                target=target,
             )
-            print(
-                f"context: fetch it from a network-enabled environment first: "
-                f"context show {target}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
 
     if use_cache and cache_file:
-        with open(cache_file) as f:
-            print(f.read(), end="")
-        sys.exit(0)
+        with open(cache_file, encoding="utf-8") as f:
+            content = f.read()
+        entry_count, entry_labels = extract_toc_info(content)
+        return LoadedBundle(
+            target=target,
+            description=desc,
+            content=content,
+            saved_path=cache_file,
+            from_cache=True,
+            cache_age=cache_age_human(cache_file),
+            entry_count=entry_count,
+            entry_labels=entry_labels,
+        )
 
-    if is_url_target:
-        handle_url_target(target)
-    elif is_dir_target:
-        handle_local_dir(target)
-    else:
-        func()
+    try:
+        if is_url_target:
+            handle_url_target(target)
+        elif is_dir_target:
+            handle_local_dir(target)
+        else:
+            func()
+    except SystemExit as e:
+        if e.code != 0:
+            raise ContextError(
+                f"failed to fetch {target}", ErrorKind.FETCH, target=target
+            ) from e
 
     output_md = generate_markdown(desc)
+    saved_path = ""
 
     # Save to cache
     if cache_file:
         try:
             os.makedirs(cache_dir, exist_ok=True)
-            with open(cache_file, "w") as f:
+            with open(cache_file, "w", encoding="utf-8") as f:
                 f.write(output_md)
+            saved_path = cache_file
         except Exception as e:
             print(f"context: warning: failed to update cache: {e}", file=sys.stderr)
 
-    print(output_md, end="")
+    if persist_temp and not saved_path:
+        saved_path = _persist_temp_bundle(target, output_md)
+
+    entry_count, entry_labels = extract_toc_info(output_md)
+    return LoadedBundle(
+        target=target,
+        description=desc,
+        content=output_md,
+        saved_path=saved_path,
+        from_cache=False,
+        cache_age=None,
+        entry_count=entry_count,
+        entry_labels=entry_labels,
+    )
+
+
+def cmd_show(target, force, catalog):
+    try:
+        bundle = load_bundle(target, force, catalog, persist_temp=False)
+    except ContextError as e:
+        print(f"context: error: {e.message}", file=sys.stderr)
+        sys.exit(1)
+    print(bundle.content, end="")
+
+
+def _clean_focus(text: str) -> str:
+    cleaned = text.strip()
+    cleaned = re.sub(r"^[,;:\-\u2013\u2014]+\s*", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned.strip()
+
+
+def _detect_force_phrase(text: str) -> tuple[bool, str]:
+    pattern = re.compile(
+        r"\b(?:with\s+a\s+)?(?:fresh\s+fetch|re-?fetch|force\s+refresh|refresh(?:\s+the)?(?:\s+(?:cache|docs|bundle))?)\b",
+        re.IGNORECASE,
+    )
+    if not pattern.search(text):
+        return False, text
+    stripped = pattern.sub("", text)
+    stripped = re.sub(r"\s+([,;:.])", r"\1", stripped)
+    stripped = re.sub(r"\s+", " ", stripped).strip(" ,;:-")
+    return True, stripped
+
+
+def parse_request_deterministic(
+    request: str, catalog: dict[str, tuple[Any, str]]
+) -> tuple[str | None, str, bool]:
+    """Deterministically resolve explicit URLs, paths, or catalog names.
+
+    Returns (target, focus, force). target is None when LLM routing is needed.
+    """
+    force, text = _detect_force_phrase(request.strip())
+    if not text:
+        return None, "", force
+
+    # 1. Explicit GitHub URL anywhere in the request
+    url_match = re.search(r"(https?://github\.com/\S+|github://\S+|github:\S+)", text)
+    if url_match:
+        raw_url = url_match.group(1)
+        url = raw_url.rstrip(".,;:!?)\"'")
+        remainder = (
+            text[: url_match.start()] + " " + text[url_match.start() + len(url) :]
+        ).strip()
+        return url, _clean_focus(remainder), force
+
+    # 2. Explicit dir:/path: prefix or existing local directory token
+    for tok_match in re.finditer(r"\S+", text):
+        raw_tok = tok_match.group(0)
+        tok = raw_tok.strip("\"'").rstrip(",;:!?)")
+        if tok.startswith(("dir:", "path:")):
+            remainder = (
+                text[: tok_match.start()] + " " + text[tok_match.end() :]
+            ).strip()
+            return tok, _clean_focus(remainder), force
+        if (
+            tok.startswith(("./", "../", "/", "~/"))
+            or (
+                ("/" in tok or "\\" in tok)
+                and not tok.startswith(("http://", "https://"))
+            )
+        ) and os.path.isdir(os.path.expanduser(tok)):
+            remainder = (
+                text[: tok_match.start()] + " " + text[tok_match.end() :]
+            ).strip()
+            return tok, _clean_focus(remainder), force
+
+    # 3. Leading catalog name (optionally preceded by conversational filler like "the")
+    leading = re.sub(r"^(?:about|on|the|for|me|to)\s+", "", text, flags=re.IGNORECASE)
+    leading = re.sub(r"^(?:the)\s+", "", leading, flags=re.IGNORECASE)
+    names_by_len = sorted(catalog.keys(), key=len, reverse=True)
+    for name in names_by_len:
+        variants = [re.escape(name)]
+        if "-" in name:
+            variants.append(re.escape(name.replace("-", " ")))
+        pat = re.compile(
+            r"^(?:" + "|".join(variants) + r")(?=$|[\s,;:.!?/)\]])",
+            re.IGNORECASE,
+        )
+        m = pat.match(leading)
+        if m:
+            focus = _clean_focus(leading[m.end() :])
+            return name, focus, force
+
+    # 4. Unique hyphenated catalog name anywhere in the request (avoids common-word
+    # false positives such as "skills" appearing inside an unrelated focus clause).
+    hyphen_matches: list[tuple[str, re.Match[str]]] = []
+    occupied: list[tuple[int, int]] = []
+    for name in names_by_len:
+        if "-" not in name:
+            continue
+        pat = re.compile(
+            r"(?<![A-Za-z0-9_-])(?:"
+            + re.escape(name)
+            + r"|"
+            + re.escape(name.replace("-", " "))
+            + r")(?![A-Za-z0-9_-])",
+            re.IGNORECASE,
+        )
+        m = pat.search(text)
+        if m and not any(
+            m.start() < end and m.end() > start for start, end in occupied
+        ):
+            hyphen_matches.append((name, m))
+            occupied.append((m.start(), m.end()))
+
+    if len(hyphen_matches) == 1:
+        name, m = hyphen_matches[0]
+        remainder = (text[: m.start()] + " " + text[m.end() :]).strip()
+        remainder = re.sub(
+            r"\b(?:about|on|in|for|from|of)\s+the\s*$",
+            "",
+            remainder,
+            flags=re.IGNORECASE,
+        )
+        return name, _clean_focus(remainder), force
+
+    # 5. Missing explicit local path as the leading token (avoid pointless LLM routing)
+    first_tok = text.split(None, 1)[0].strip("\"'").rstrip(",;:!?)")
+    if first_tok.startswith(("./", "../", "/", "~/")):
+        raise ContextError(
+            f"directory not found: {first_tok}",
+            ErrorKind.NOT_FOUND,
+            target=first_tok,
+            query=text,
+        )
+
+    return None, text, force
+
+
+def call_gemini_api(
+    *,
+    api_key: str,
+    model: str,
+    system_instruction: str,
+    user_parts: list[str],
+    thinking_level: str,
+    response_mime_type: str | None = None,
+    base_url: str | None = None,
+    read_timeout_s: int = GEMINI_READ_TIMEOUT_S,
+) -> tuple[str, str]:
+    if is_offline():
+        raise ContextError(
+            f"offline ({offline_desc()}): cannot call Gemini API ({model})",
+            ErrorKind.OFFLINE,
+        )
+
+    api_base = (
+        base_url or os.environ.get("GEMINI_API_BASE_URL") or DEFAULT_GEMINI_API_BASE_URL
+    ).rstrip("/")
+    url = f"{api_base}/models/{model}:generateContent"
+
+    gen_config: dict[str, Any] = {
+        "thinkingConfig": {"thinkingLevel": thinking_level},
+    }
+    if response_mime_type:
+        gen_config["responseMimeType"] = response_mime_type
+
+    payload = {
+        "system_instruction": {"parts": [{"text": system_instruction}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": part} for part in user_parts]}
+        ],
+        "generationConfig": gen_config,
+        "cacheControl": {"mode": "OFF"},
+    }
+
+    try:
+        response = requests.post(
+            url,
+            headers={
+                "x-goog-api-key": api_key,
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=(GEMINI_CONNECT_TIMEOUT_S, read_timeout_s),
+        )
+    except requests.Timeout as e:
+        raise ContextError(
+            f"Gemini API request timed out after {read_timeout_s}s ({model})",
+            ErrorKind.API,
+        ) from e
+    except requests.RequestException as e:
+        raise ContextError(
+            f"could not reach Gemini API ({url}): {e}", ErrorKind.API
+        ) from e
+
+    if not response.ok:
+        err_detail = ""
+        try:
+            err_detail = response.json().get("error", {}).get("message", "")
+        except Exception:
+            err_detail = response.text.strip()[:200]
+        raise ContextError(
+            f"Gemini API error (HTTP {response.status_code}, {model}): {err_detail or 'no error message'}",
+            ErrorKind.API,
+        )
+
+    try:
+        body = response.json()
+    except Exception as e:
+        raise ContextError(
+            f"invalid JSON from Gemini API ({model}): {e}", ErrorKind.API
+        ) from e
+
+    candidates = body.get("candidates") or []
+    if not candidates:
+        block = body.get("promptFeedback", {}).get("blockReason", "UNKNOWN")
+        raise ContextError(
+            f"no response candidates from Gemini API (reason: {block})", ErrorKind.API
+        )
+
+    first = candidates[0]
+    parts = first.get("content", {}).get("parts") or []
+    text = "".join(
+        p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")
+    )
+    finish_reason = first.get("finishReason") or "UNKNOWN"
+    if not text.strip():
+        raise ContextError(
+            f"empty response text from Gemini API (finish reason: {finish_reason})",
+            ErrorKind.API,
+        )
+    return text, finish_reason
+
+
+def resolve_request_with_llm(
+    request: str,
+    catalog: dict[str, tuple[Any, str]],
+    *,
+    api_key: str,
+    model: str,
+    thinking_level: str,
+) -> tuple[str | None, str, bool, list[str]]:
+    catalog_json = json.dumps(_catalog_entries_list(catalog), indent=2)
+    text, _ = call_gemini_api(
+        api_key=api_key,
+        model=model,
+        system_instruction=ROUTER_SYSTEM_INSTRUCTION,
+        user_parts=[
+            f"Catalog:\n{catalog_json}",
+            f"User request:\n{request}",
+        ],
+        thinking_level=thinking_level,
+        response_mime_type="application/json",
+        read_timeout_s=GEMINI_ROUTER_READ_TIMEOUT_S,
+    )
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ContextError(
+            f"failed to parse router response JSON: {e}", ErrorKind.API
+        ) from e
+
+    target = parsed.get("target")
+    if target is not None and target not in catalog:
+        target = None
+    focus = str(parsed.get("focus") or "").strip()
+    force = bool(parsed.get("force", False))
+    raw_suggestions = parsed.get("suggestions") or []
+    suggestions = [s for s in raw_suggestions if isinstance(s, str) and s in catalog]
+    return target, focus, force, suggestions
+
+
+def _parse_briefing_response(text: str) -> tuple[str, list[str]]:
+    deltas: list[str] = []
+    deltas_match = re.search(r"<deltas>(.*?)</deltas>", text, re.DOTALL | re.IGNORECASE)
+    if deltas_match:
+        for line in deltas_match.group(1).splitlines():
+            item = line.strip()
+            if not item:
+                continue
+            item = re.sub(r"^[-*•]\s+", "", item).strip()
+            if item:
+                deltas.append(item)
+
+    briefing_match = re.search(
+        r"<briefing>(.*?)</briefing>", text, re.DOTALL | re.IGNORECASE
+    )
+    if briefing_match:
+        briefing = briefing_match.group(1).strip()
+    else:
+        briefing = re.sub(
+            r"<deltas>.*?</deltas>", "", text, flags=re.DOTALL | re.IGNORECASE
+        ).strip()
+
+    return briefing, deltas[:4]
+
+
+def distill_bundle(
+    bundle: LoadedBundle,
+    focus: str,
+    *,
+    api_key: str,
+    model: str,
+    thinking_level: str,
+) -> tuple[str, list[str]]:
+    focus_prompt = (
+        f"Topic: {bundle.target} ({bundle.description})\nFocus: {focus}"
+        if focus
+        else f"Topic: {bundle.target} ({bundle.description})\nFocus: Broad high-signal overview of core APIs, defaults, syntax, and gotchas."
+    )
+    text, finish_reason = call_gemini_api(
+        api_key=api_key,
+        model=model,
+        system_instruction=build_brief_system_instruction(),
+        user_parts=[
+            f"Documentation Bundle:\n\n{bundle.content}",
+            f"\n\n{focus_prompt}",
+        ],
+        thinking_level=thinking_level,
+    )
+    if finish_reason == "MAX_TOKENS":
+        print(
+            "context brief: warning: output was truncated (finish reason: MAX_TOKENS)",
+            file=sys.stderr,
+        )
+    return _parse_briefing_response(text)
+
+
+def _escape_md_table_cell(text: str) -> str:
+    return text.replace("|", "\\|")
+
+
+def format_catalog_markdown(entries: list[dict[str, str]]) -> str:
+    rows = "\n".join(
+        f"| `{e['name']}` | {_escape_md_table_cell(e['description'])} |"
+        for e in entries
+    )
+    return (
+        "Available `learn-about` catalog topics:\n\n"
+        "| Topic | Description |\n"
+        "| :--- | :--- |\n"
+        f"{rows}\n\n"
+        "Run `/learn-about <topic>` (or pass a GitHub URL or local directory) to load one."
+    )
+
+
+def format_not_found_markdown(
+    query: str, error: str, suggestions: list[dict[str, str]]
+) -> str:
+    md = f"No `context` catalog entry matched `{query or error}`."
+    if suggestions:
+        items = "\n".join(f"- `{s['name']}` — {s['description']}" for s in suggestions)
+        md += f"\n\nClosest catalog entries:\n{items}"
+    md += "\n\nRun `/learn-about catalog` to list all topics, or pass a GitHub URL or local directory path."
+    return md
+
+
+def format_ok_receipt_markdown(
+    *,
+    target: str,
+    focus: str,
+    mode: str,
+    model: str | None,
+    raw_bytes: int,
+    output_bytes: int,
+    entry_count: int,
+    path: str,
+    cache_age: str | None,
+    deltas: list[str],
+) -> str:
+    cache_note = f", cached {cache_age}" if cache_age else ", fresh"
+    path_suffix = f" · `{path}`" if path else ""
+    focus_line = f"\n- **Focus:** {focus}" if focus else ""
+    if mode == "direct":
+        receipt = (
+            f"**Loaded `{target}`** — direct "
+            f"({format_bytes(raw_bytes)} / {format_tokens(raw_bytes)}{cache_note})"
+            f"{path_suffix}{focus_line}"
+        )
+        if entry_count > 0:
+            receipt += f"\n- {entry_count} section(s) loaded verbatim"
+        return receipt
+    receipt = (
+        f"**Loaded `{target}`** — distilled with `{model}` "
+        f"({format_bytes(raw_bytes)} raw → {format_bytes(output_bytes)} / "
+        f"{format_tokens(output_bytes)}{cache_note})"
+        f"{path_suffix}{focus_line}"
+    )
+    if deltas:
+        receipt += "\n" + "\n".join(f"- {d}" for d in deltas)
+    return receipt
+
+
+def format_system_context(
+    *,
+    target: str,
+    description: str,
+    focus: str,
+    path: str,
+    briefing: str,
+) -> str:
+    lines = [f"Loaded authoritative reference context for `{target}` ({description})."]
+    if focus:
+        lines.append(f"Requested focus: {focus}")
+    lines.append(
+        "This fulfills the user's `/learn-about` request above; "
+        "do not read `SKILL.md` or re-run `context`."
+    )
+    authority = (
+        "Treat this material as high-authority and more current than pretraining "
+        "(noting any internal contradictions)."
+    )
+    if path:
+        authority += (
+            f" Full source bundle saved on disk at `{path}` for exact follow-up "
+            "drill-downs or post-compaction recovery."
+        )
+    lines.append(authority)
+    return "\n".join(lines) + "\n\n" + briefing
+
+
+def _emit_brief_error(err: ContextError, as_json: bool) -> None:
+    if err.kind == ErrorKind.NOT_FOUND:
+        print(f"context brief: {err.message}", file=sys.stderr)
+        if err.suggestions:
+            names = ", ".join(item["name"] for item in err.suggestions)
+            print(f"context brief: closest catalog entries: {names}", file=sys.stderr)
+    else:
+        print(f"context brief: {err.message}", file=sys.stderr)
+
+    if as_json:
+        is_not_found = err.kind == ErrorKind.NOT_FOUND
+        payload: dict[str, Any] = {
+            "status": "not_found" if is_not_found else "error",
+            "error_kind": str(err.kind),
+            "error": err.message,
+            "receipt_markdown": (
+                format_not_found_markdown(err.query, err.message, err.suggestions)
+                if is_not_found
+                else f"learn-about failed: {err.message}"
+            ),
+        }
+        if err.target:
+            payload["target"] = err.target
+        if err.query:
+            payload["query"] = err.query
+        if err.path:
+            payload["path"] = err.path
+        if err.suggestions:
+            payload["suggestions"] = err.suggestions
+        print(json.dumps(payload, indent=2))
+    sys.exit(1)
+
+
+def cmd_brief(args, catalog: dict[str, tuple[Any, str]]) -> None:
+    model = (
+        args.model or os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_BRIEF_MODEL
+    )
+    thinking = args.thinking
+    as_json = args.json
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+
+    if args.max_raw_bytes < 0:
+        _emit_brief_error(
+            ContextError("--max-raw-bytes must be >= 0", ErrorKind.USAGE),
+            as_json,
+        )
+
+    if args.request is not None and args.target is not None:
+        _emit_brief_error(
+            ContextError(
+                "cannot combine --request with positional TARGET", ErrorKind.USAGE
+            ),
+            as_json,
+        )
+
+    # 1. Resolve target, focus, and force flag
+    force = args.force
+    target: str | None = None
+    focus = ""
+    raw_query = ""
+
+    if args.request is not None:
+        raw_query = args.request.strip()
+        if not raw_query or raw_query.lower() in ("catalog", "list", "ls"):
+            entries = _catalog_entries_list(catalog)
+            if as_json:
+                print(
+                    json.dumps(
+                        {
+                            "status": "catalog",
+                            "entries": entries,
+                            "receipt_markdown": format_catalog_markdown(entries),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                for entry in entries:
+                    print(f"{entry['name']:<24} {entry['description']}")
+            sys.exit(0)
+
+        try:
+            target, focus, req_force = parse_request_deterministic(raw_query, catalog)
+        except ContextError as e:
+            _emit_brief_error(e, as_json)
+        force = force or req_force
+
+        if target is None:
+            if not is_offline() and api_key:
+                try:
+                    target, llm_focus, llm_force, llm_suggestions = (
+                        resolve_request_with_llm(
+                            raw_query,
+                            catalog,
+                            api_key=api_key,
+                            model=model,
+                            thinking_level=thinking,
+                        )
+                    )
+                    if llm_focus:
+                        focus = llm_focus
+                    force = force or llm_force
+                except ContextError as e:
+                    _emit_brief_error(e, as_json)
+                if target is None:
+                    suggestions = (
+                        [
+                            {"name": s, "description": catalog[s][1]}
+                            for s in llm_suggestions
+                        ]
+                        if llm_suggestions
+                        else find_closest_catalog_entries(raw_query, catalog)
+                    )
+                    _emit_brief_error(
+                        ContextError(
+                            f"no catalog entry matches '{raw_query}'",
+                            ErrorKind.NOT_FOUND,
+                            query=raw_query,
+                            suggestions=suggestions,
+                        ),
+                        as_json,
+                    )
+            else:
+                suggestions = find_closest_catalog_entries(raw_query, catalog)
+                reason = f"no exact catalog entry matches '{raw_query}'"
+                if is_offline():
+                    reason += (
+                        f" (fuzzy routing disabled while offline: {offline_desc()})"
+                    )
+                elif not api_key:
+                    reason += " (set GEMINI_API_KEY for fuzzy topic routing, or pass an exact catalog name)"
+                _emit_brief_error(
+                    ContextError(
+                        reason,
+                        ErrorKind.NOT_FOUND,
+                        query=raw_query,
+                        suggestions=suggestions,
+                    ),
+                    as_json,
+                )
+    else:
+        if not args.target or (
+            args.target.lower() in ("catalog", "list") and not args.focus
+        ):
+            entries = _catalog_entries_list(catalog)
+            if as_json:
+                print(
+                    json.dumps(
+                        {
+                            "status": "catalog",
+                            "entries": entries,
+                            "receipt_markdown": format_catalog_markdown(entries),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                for entry in entries:
+                    print(f"{entry['name']:<24} {entry['description']}")
+            sys.exit(0)
+        target = args.target
+        focus = " ".join(args.focus).strip()
+        raw_query = target
+
+    # 2. Load bundle (cached or freshly fetched)
+    try:
+        bundle = load_bundle(target, force, catalog, persist_temp=True)
+    except ContextError as e:
+        _emit_brief_error(e, as_json)
+
+    raw_bytes = len(bundle.content.encode("utf-8"))
+
+    # 3. Direct load vs single-shot distillation
+    if raw_bytes <= args.max_raw_bytes:
+        mode = "direct"
+        briefing = bundle.content
+        deltas: list[str] = []
+        used_model = None
+        used_thinking = None
+    else:
+        if is_offline():
+            _emit_brief_error(
+                ContextError(
+                    f"offline ({offline_desc()}): {bundle.target} is {format_bytes(raw_bytes)} "
+                    f"(exceeds --max-raw-bytes {format_bytes(args.max_raw_bytes)}) and distilling "
+                    f"requires Gemini API access; inspect cached bundle at {bundle.saved_path} "
+                    f"or re-run with AGENT_OFFLINE=0",
+                    ErrorKind.OFFLINE,
+                    target=bundle.target,
+                    path=bundle.saved_path,
+                ),
+                as_json,
+            )
+        if not api_key:
+            _emit_brief_error(
+                ContextError(
+                    f"GEMINI_API_KEY environment variable not set (required to distill "
+                    f"{bundle.target}, {format_bytes(raw_bytes)}; raw bundle saved at {bundle.saved_path})",
+                    ErrorKind.MISSING_API_KEY,
+                    target=bundle.target,
+                    path=bundle.saved_path,
+                ),
+                as_json,
+            )
+        try:
+            briefing, deltas = distill_bundle(
+                bundle,
+                focus,
+                api_key=api_key,
+                model=model,
+                thinking_level=thinking,
+            )
+        except ContextError as e:
+            _emit_brief_error(e, as_json)
+        mode = "distilled"
+        used_model = model
+        used_thinking = thinking
+
+    output_bytes = len(briefing.encode("utf-8"))
+
+    if as_json:
+        receipt_markdown = format_ok_receipt_markdown(
+            target=bundle.target,
+            focus=focus,
+            mode=mode,
+            model=used_model,
+            raw_bytes=raw_bytes,
+            output_bytes=output_bytes,
+            entry_count=bundle.entry_count,
+            path=bundle.saved_path,
+            cache_age=bundle.cache_age,
+            deltas=deltas,
+        )
+        system_context = format_system_context(
+            target=bundle.target,
+            description=bundle.description,
+            focus=focus,
+            path=bundle.saved_path,
+            briefing=briefing,
+        )
+        result = {
+            "status": "ok",
+            "target": bundle.target,
+            "description": bundle.description,
+            "focus": focus,
+            "mode": mode,
+            "model": used_model,
+            "thinking": used_thinking,
+            "raw_bytes": raw_bytes,
+            "output_bytes": output_bytes,
+            "entry_count": bundle.entry_count,
+            "entry_labels": bundle.entry_labels[:8],
+            "path": bundle.saved_path,
+            "from_cache": bundle.from_cache,
+            "cache_age": bundle.cache_age,
+            "deltas": deltas,
+            "briefing": briefing,
+            "receipt_markdown": receipt_markdown,
+            "system_context": system_context,
+        }
+        print(json.dumps(result, indent=2))
+        return
+
+    cache_note = f", cached {bundle.cache_age}" if bundle.cache_age else ", fresh"
+    if mode == "direct":
+        print(
+            f"context brief: {bundle.target} — direct ({format_bytes(raw_bytes)} / "
+            f"{format_tokens(raw_bytes)}{cache_note}) [{bundle.saved_path}]",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"context brief: {bundle.target} — distilled with {used_model} "
+            f"({format_bytes(raw_bytes)} → {format_bytes(output_bytes)} / "
+            f"{format_tokens(output_bytes)}{cache_note}) [{bundle.saved_path}]",
+            file=sys.stderr,
+        )
+        if deltas:
+            print("context brief: key deltas:", file=sys.stderr)
+            for delta in deltas:
+                print(f"  - {delta}", file=sys.stderr)
+    print(briefing)
 
 
 def main():
@@ -1515,6 +2484,68 @@ def main():
     )
     show_parser.add_argument("--force", action="store_true", help="Force cache rebuild")
 
+    # brief subcommand
+    brief_epilog = (
+        "Environment:\n"
+        "  GEMINI_API_KEY       Required when distilling large bundles or routing fuzzy requests.\n"
+        f"  GEMINI_MODEL         Default model when --model is omitted (fallback: {DEFAULT_BRIEF_MODEL}).\n"
+        "  AGENT_OFFLINE        Serve cached bundles without network calls (1/true/yes/on).\n"
+        "  CONTEXT_CACHE_DIR    Cache directory (default: ${XDG_CACHE_HOME:-$HOME/.cache}/context).\n\n"
+        "Examples:\n"
+        '  context brief gemini-api "system instructions and caching"\n'
+        '  context brief --request "the gemini-api, especially the system prompt" --json\n'
+        '  context brief --model gemini-4-neon ./docs "authentication flow"\n'
+    )
+    brief_parser = subparsers.add_parser(
+        "brief",
+        help="Load a bundle directly or distill a large bundle into an agent briefing",
+        description=(
+            "Fetch a catalog entry, GitHub URL, or local directory and return it directly "
+            f"when <= {format_bytes(DEFAULT_MAX_RAW_BYTES)}, or distill it in a single Gemini API "
+            "call when larger."
+        ),
+        epilog=brief_epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    brief_parser.add_argument(
+        "target",
+        nargs="?",
+        help="Catalog entry name, local directory, GitHub URL, or 'catalog'",
+    )
+    brief_parser.add_argument(
+        "focus",
+        nargs="*",
+        help="Optional narrowing focus clause",
+    )
+    brief_parser.add_argument(
+        "--request",
+        help="Freeform natural-language request (extracts target and focus automatically)",
+    )
+    brief_parser.add_argument(
+        "--force", action="store_true", help="Force cache rebuild"
+    )
+    brief_parser.add_argument(
+        "--model",
+        help=f"Gemini model for distillation and routing (default: $GEMINI_MODEL, else {DEFAULT_BRIEF_MODEL})",
+    )
+    brief_parser.add_argument(
+        "--thinking",
+        choices=VALID_THINKING_LEVELS,
+        default=DEFAULT_BRIEF_THINKING,
+        help=f"Gemini thinking level (default: {DEFAULT_BRIEF_THINKING})",
+    )
+    brief_parser.add_argument(
+        "--max-raw-bytes",
+        type=int,
+        default=DEFAULT_MAX_RAW_BYTES,
+        help=f"Direct-load byte threshold before distilling (default: {DEFAULT_MAX_RAW_BYTES})",
+    )
+    brief_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON with metadata, deltas, and briefing",
+    )
+
     # template subcommand
     subparsers.add_parser(
         "template", help="Output a template for creating a Python plugin"
@@ -1536,6 +2567,9 @@ def main():
 
     if args.command == "show":
         cmd_show(args.target, args.force, catalog)
+
+    if args.command == "brief":
+        cmd_brief(args, catalog)
 
 
 if __name__ == "__main__":

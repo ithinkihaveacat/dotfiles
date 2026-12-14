@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Tests: tests/test-agy-learn-about-hook
+# Installed via ~/.gemini/config/hooks (symlinked by install.sh).
+#
+# PreInvocation hook for Antigravity/Jetski that intercepts standalone
+# `/learn-about ...` priming turns before the main model is called, delegates
+# to `context brief --request ... --json`, injects the resulting briefing into
+# the trajectory as a persistent systemMessage (with a compact Load Receipt
+# rendered inline via metadata.user_markdown), and terminates the turn cleanly.
+#
+# Fails open (exits 0 with no output so the regular `learn-about` skill runs):
+# - In Antigravity CLI/TUI (`antigravity-cli/`), where `metadata.user_markdown`
+#   does not render and terminating would look silently blank.
+# - When a cached/saved large bundle cannot be distilled via Gemini because
+#   `GEMINI_API_KEY` is unset or `AGENT_OFFLINE=1` is active, letting the
+#   skill's read-only subagent fallback handle distillation locally.
+
+set -euo pipefail
+
+payload=$(cat)
+
+# Fast path (<2ms): skip spawning jq or context on turns that cannot be
+# `/learn-about` invocations.
+if [[ "$payload" != *'/learn-about'* ]]; then
+  exit 0
+fi
+
+# Fail open if jq is unavailable so the regular skill workflow still runs.
+command -v jq >/dev/null 2>&1 || exit 0
+
+if ! parsed=$(printf '%s' "$payload" | jq -r '
+  select((.invocationNum // 0) == 0)
+  | select((.parentConversationId // "") == "")
+  | select(
+      (.rootConversationId // "") == ""
+      or (.conversationId // "") == ""
+      or .rootConversationId == .conversationId
+    )
+  | select(((.artifactDirectoryPath // "") | test("(^|/)antigravity-cli(/|$)")) | not)
+  | select(((.transcriptPath // "") | test("(^|/)antigravity-cli(/|$)")) | not)
+  | (.lastUserInput // "") as $raw
+  | select($raw | test("^\\s*/learn-about(\\s|$)"))
+  | ($raw | sub("^\\s*/learn-about\\s*"; "") | sub("\\s+$"; "")) as $req
+  | (.cwd // .workspacePaths[0] // "") as $cwd
+  | ($cwd | @json), ($req | @json)
+' 2>/dev/null); then
+  exit 0
+fi
+
+if [[ -z "$parsed" ]]; then
+  exit 0
+fi
+
+cwd_json=${parsed%%$'\n'*}
+req_json=${parsed#*$'\n'}
+agent_cwd=$(printf '%s' "$cwd_json" | jq -r '.')
+request=$(printf '%s' "$req_json" | jq -r '.')
+
+script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd) || exit 0
+
+context_bin=""
+if [[ -n "${CONTEXT_BIN:-}" && -x "${CONTEXT_BIN}" ]]; then
+  context_bin="$CONTEXT_BIN"
+elif command -v context >/dev/null 2>&1; then
+  context_bin=$(command -v context)
+elif [[ -x "$script_dir/../../../../skills/learn-about/scripts/context" ]]; then
+  context_bin="$script_dir/../../../../skills/learn-about/scripts/context"
+else
+  exit 0
+fi
+
+if [[ -n "$agent_cwd" && -d "$agent_cwd" ]]; then
+  cd "$agent_cwd"
+fi
+
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+out_file="$work_dir/brief.json"
+err_file="$work_dir/brief.err"
+
+rc=0
+"$context_bin" brief --request "$request" --json >"$out_file" 2>"$err_file" || rc=$?
+
+if [[ -s "$out_file" ]] && jq -e '.status | type == "string"' "$out_file" >/dev/null 2>&1; then
+  # Fail open when a saved/cached large bundle cannot use Gemini distillation so
+  # the regular skill workflow can delegate it to a read-only subagent.
+  if jq -e '
+    .status == "error"
+    and (.error_kind == "missing_api_key" or .error_kind == "offline")
+    and ((.path // "") != "")
+  ' "$out_file" >/dev/null 2>&1; then
+    exit 0
+  fi
+
+  jq '
+    if .status == "catalog" or .status == "not_found" then
+      {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: "",
+              metadata: {
+                user_markdown: (.receipt_markdown // "")
+              }
+            }
+          }
+        ],
+        terminationBehavior: "terminate"
+      }
+    elif .status == "ok" then
+      {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: (.system_context // .briefing // ""),
+              metadata: {
+                user_markdown: (.receipt_markdown // "")
+              }
+            }
+          }
+        ],
+        terminationBehavior: "terminate"
+      }
+    else
+      {
+        injectSteps: [
+          {
+            errorMessage: {
+              userMessage: (.receipt_markdown // "learn-about failed: \(.error // "unknown error")")
+            }
+          }
+        ],
+        terminationBehavior: "terminate"
+      }
+    end
+  ' "$out_file"
+  exit 0
+fi
+
+err_msg=""
+if [[ -s "$err_file" ]]; then
+  err_msg=$(head -n 5 "$err_file" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+fi
+if [[ -z "$err_msg" ]]; then
+  err_msg="context brief exited with status $rc"
+fi
+
+jq -n --arg msg "learn-about failed: $err_msg" '{
+  injectSteps: [
+    {
+      errorMessage: {
+        userMessage: $msg
+      }
+    }
+  ],
+  terminationBehavior: "terminate"
+}'

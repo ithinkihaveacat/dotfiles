@@ -12,9 +12,9 @@ OUTPUT="$WORK/output.txt"
 TMP_DIR="$WORK/local_dir"
 CACHE_DIR="$WORK/cache"
 MD_DIR="$WORK/md_dir"
-trap 'rm -rf "$WORK"' EXIT
+trap 'if [[ -n "${MOCK_PID:-}" ]]; then kill "$MOCK_PID" 2>/dev/null || true; wait "$MOCK_PID" 2>/dev/null || true; fi; rm -rf "$WORK"' EXIT
 
-echo "1..10"
+echo "1..22"
 
 diag() {
   while IFS= read -r line; do
@@ -177,4 +177,419 @@ assert "gemini-api" in names and names["gemini-api"]
   fi
 else
   echo "not ok 10 - Catalog --json subcommand failed"
+fi
+
+# Test 11: brief loads a small local directory directly, offline, without an API key
+if BRIEF_JSON=$(TMPDIR="$WORK" CONTEXT_CACHE_DIR="$CACHE_DIR" AGENT_OFFLINE=1 GEMINI_API_KEY="" \
+  "$BIN" brief "$TMP_DIR" "focus note" --json 2>"$WORK/err11"); then
+  # shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
+  if printf '%s\n' "$BRIEF_JSON" | python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+assert d["status"] == "ok", d
+assert d["mode"] == "direct", d
+assert d["focus"] == "focus note", d
+assert d["entry_count"] == 2, d
+assert d["path"] and os.path.isfile(d["path"]), d
+assert "Root file" in d["briefing"] and "Subdir file" in d["briefing"]
+assert "**Loaded `" in d["receipt_markdown"] and "direct" in d["receipt_markdown"], d
+assert "Root file" in d["system_context"] and "do not read `SKILL.md`" in d["system_context"], d
+'; then
+    echo "ok 11 - brief loads small local directory directly without network or API key"
+  else
+    echo "not ok 11 - brief direct local dir JSON failed validation"
+    diag "$BRIEF_JSON"
+  fi
+else
+  echo "not ok 11 - brief failed on small local directory"
+  diag "$(cat "$WORK/err11")"
+fi
+
+# Test 12: brief --request "" and "catalog" emit structured catalog listing
+if BRIEF_CAT=$(AGENT_OFFLINE=1 GEMINI_API_KEY="" "$BIN" brief --request "" --json 2>"$WORK/err12") &&
+  BRIEF_CAT2=$(AGENT_OFFLINE=1 GEMINI_API_KEY="" "$BIN" brief --request "catalog" --json 2>>"$WORK/err12"); then
+  # shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
+  if printf '%s\n%s\n' "$BRIEF_CAT" "$BRIEF_CAT2" | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+dec = json.JSONDecoder()
+a, idx = dec.raw_decode(raw.lstrip())
+b, _ = dec.raw_decode(raw.lstrip()[idx:].lstrip())
+for d in (a, b):
+    assert d["status"] == "catalog", d
+    names = {e["name"] for e in d["entries"]}
+    assert "gemini-api" in names and "skills" in names
+    assert "| `gemini-api` |" in d["receipt_markdown"], d
+'; then
+    echo "ok 12 - brief --request empty/catalog returns structured catalog list"
+  else
+    echo "not ok 12 - brief catalog JSON failed validation"
+    diag "$BRIEF_CAT"
+  fi
+else
+  echo "not ok 12 - brief --request empty/catalog exited non-zero"
+  diag "$(cat "$WORK/err12")"
+fi
+
+# Seed a small cached catalog entry for deterministic offline/direct request tests
+SEED_CACHE="$WORK/seed_cache"
+mkdir -p "$SEED_CACHE"
+cat >"$SEED_CACHE/gemini-api.md" <<'EOF'
+# Context: Gemini API documentation and examples
+
+### Table of Contents
+
+1. [Entry 1](#entry-1) (lines 9-12) — `curl -sfSL 'https://example.com/sys.md'` (Published: <https://ai.google.dev/gemini-api/docs/system-instructions>)
+
+---
+
+### <a id="entry-1"></a>Entry 1: `curl -sfSL 'https://example.com/sys.md'`
+* **Published URL:** <https://ai.google.dev/gemini-api/docs/system-instructions>
+
+```markdown
+Use system_instruction to set model behavior.
+```
+EOF
+
+# Test 13: brief --request resolves catalog name deterministically even with slash path in focus
+if BRIEF_REQ=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=1 GEMINI_API_KEY="" \
+  "$BIN" brief --request "the gemini-api, especially /v1beta/models" --json 2>"$WORK/err13"); then
+  if printf '%s\n' "$BRIEF_REQ" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "ok", d
+assert d["target"] == "gemini-api", d
+assert d["focus"] == "especially /v1beta/models", d
+assert d["mode"] == "direct", d
+assert d["from_cache"] is True, d
+assert d["entry_count"] == 1, d
+'; then
+    echo "ok 13 - brief --request resolves catalog name deterministically with slash in focus"
+  else
+    echo "not ok 13 - brief --request deterministic resolution failed validation"
+    diag "$BRIEF_REQ"
+  fi
+else
+  echo "not ok 13 - brief --request deterministic resolution exited non-zero"
+  diag "$(cat "$WORK/err13")"
+fi
+
+# Test 14: brief --request unknown topic offline returns status not_found and exits 1
+if ! BRIEF_NF=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=1 GEMINI_API_KEY="" \
+  "$BIN" brief --request "nonexistent-topic-xyz" --json 2>"$WORK/err14"); then
+  if printf '%s\n' "$BRIEF_NF" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "not_found", d
+assert d["error_kind"] == "not_found", d
+assert "nonexistent-topic-xyz" in d["error"], d
+assert "nonexistent-topic-xyz" in d["receipt_markdown"], d
+'; then
+    echo "ok 14 - brief --request unknown topic returns not_found and exits non-zero"
+  else
+    echo "not ok 14 - brief not_found JSON failed validation"
+    diag "$BRIEF_NF"
+  fi
+else
+  echo "not ok 14 - brief succeeded on unknown topic, expected failure"
+fi
+
+# Test 15: brief refuses to distill a large bundle under AGENT_OFFLINE=1
+if ! BRIEF_OFF=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=1 GEMINI_API_KEY="dummy" \
+  "$BIN" brief gemini-api --max-raw-bytes 10 --json 2>"$WORK/err15"); then
+  if printf '%s\n' "$BRIEF_OFF" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "error", d
+assert d["error_kind"] == "offline", d
+assert d["path"].endswith("gemini-api.md"), d
+assert "AGENT_OFFLINE" in d["error"] and "gemini-api.md" in d["error"], d
+'; then
+    echo "ok 15 - brief blocks large-bundle distillation under AGENT_OFFLINE=1"
+  else
+    echo "not ok 15 - offline large-bundle error missing expected fields"
+    diag "$BRIEF_OFF"
+  fi
+else
+  echo "not ok 15 - brief succeeded distilling offline, expected failure"
+fi
+
+# Test 16: brief fails cleanly when GEMINI_API_KEY is unset for a large bundle
+if ! BRIEF_NOKEY=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=0 GEMINI_API_KEY="" \
+  "$BIN" brief gemini-api --max-raw-bytes 10 --json 2>"$WORK/err16"); then
+  if printf '%s\n' "$BRIEF_NOKEY" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "error", d
+assert d["error_kind"] == "missing_api_key", d
+assert d["path"].endswith("gemini-api.md"), d
+assert "GEMINI_API_KEY" in d["error"], d
+'; then
+    echo "ok 16 - brief reports missing GEMINI_API_KEY for large bundles"
+  else
+    echo "not ok 16 - missing API key error had unexpected JSON"
+    diag "$BRIEF_NOKEY"
+  fi
+else
+  echo "not ok 16 - brief succeeded without GEMINI_API_KEY, expected failure"
+fi
+
+# Start a hermetic local mock Gemini server for distillation & LLM routing tests
+MOCK_PORT_FILE="$WORK/mock_port"
+MOCK_LOG="$WORK/mock_requests.jsonl"
+MOCK_MODE_FILE="$WORK/mock_mode"
+printf 'distill\n' >"$MOCK_MODE_FILE"
+
+python3 - "$MOCK_PORT_FILE" "$MOCK_LOG" "$MOCK_MODE_FILE" <<'PY' &
+import http.server
+import json
+import sys
+
+port_file, log_file, mode_file = sys.argv[1:4]
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "path": self.path,
+                        "api_key": self.headers.get("x-goog-api-key"),
+                        "body": body,
+                    }
+                )
+                + "\n"
+            )
+        with open(mode_file, encoding="utf-8") as f:
+            mode = f.read().strip()
+
+        mime = body.get("generationConfig", {}).get("responseMimeType")
+        if mime == "application/json":
+            resp_text = json.dumps(
+                {
+                    "target": "prompting",
+                    "focus": "especially few-shot",
+                    "force": False,
+                    "suggestions": [],
+                }
+            )
+            finish = "STOP"
+        elif mode == "max_tokens":
+            resp_text = "<deltas>\n- Truncated delta\n</deltas>\n<briefing>\n# Partial\nCut off.\n</briefing>"
+            finish = "MAX_TOKENS"
+        else:
+            resp_text = (
+                "<deltas>\n"
+                "- Default system_instruction field replaces old preamble\n"
+                "- Caching requires minimum token threshold\n"
+                "</deltas>\n"
+                "<briefing>\n"
+                "# Gemini API Briefing\n\nUse `system_instruction`.\n\n"
+                "## References\n\n- <https://ai.google.dev/gemini-api/docs/system-instructions>\n"
+                "</briefing>"
+            )
+            finish = "STOP"
+
+        payload = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [{"text": resp_text}]},
+                        "finishReason": finish,
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w", encoding="utf-8") as f:
+    f.write(str(server.server_port))
+server.serve_forever()
+PY
+MOCK_PID=$!
+
+for _ in $(seq 1 50); do
+  [[ -s "$MOCK_PORT_FILE" ]] && break
+  sleep 0.05
+done
+MOCK_PORT=$(cat "$MOCK_PORT_FILE")
+MOCK_URL="http://127.0.0.1:${MOCK_PORT}/v1beta"
+
+# Test 17: brief distills large bundle with gemini-4-hydrogen + low thinking by default
+if BRIEF_DIST=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=0 GEMINI_API_KEY="test-key" \
+  GEMINI_API_BASE_URL="$MOCK_URL" \
+  "$BIN" brief gemini-api "system instructions" --max-raw-bytes 10 --json 2>"$WORK/err17"); then
+  # shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
+  if printf '%s\n' "$BRIEF_DIST" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "ok", d
+assert d["mode"] == "distilled", d
+assert d["model"] == "gemini-4-hydrogen", d
+assert d["thinking"] == "low", d
+assert len(d["deltas"]) == 2, d
+assert "# Gemini API Briefing" in d["briefing"], d
+assert "<briefing>" not in d["briefing"], d
+assert "distilled with `gemini-4-hydrogen`" in d["receipt_markdown"], d
+assert "- Default system_instruction field replaces old preamble" in d["receipt_markdown"], d
+assert "# Gemini API Briefing" in d["system_context"], d
+with open(sys.argv[1], encoding="utf-8") as f:
+    req = json.loads(f.readlines()[-1])
+assert req["path"] == "/v1beta/models/gemini-4-hydrogen:generateContent", req
+assert req["api_key"] == "test-key", req
+assert req["body"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "low", req
+assert req["body"]["cacheControl"]["mode"] == "OFF", req
+sys_text = req["body"]["system_instruction"]["parts"][0]["text"]
+assert "15k–30k tokens" in sys_text and "Published URL" in sys_text, sys_text
+' "$MOCK_LOG"; then
+    echo "ok 17 - brief distills large bundle via gemini-4-hydrogen (low thinking) and parses deltas"
+  else
+    echo "not ok 17 - distilled JSON or mock request assertion failed"
+    diag "$BRIEF_DIST"
+  fi
+else
+  echo "not ok 17 - brief distillation failed against mock Gemini server"
+  diag "$(cat "$WORK/err17")"
+fi
+
+# Test 18: --model and --thinking overrides propagate and MAX_TOKENS emits stderr warning
+printf 'max_tokens\n' >"$MOCK_MODE_FILE"
+if BRIEF_NEON=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=0 GEMINI_API_KEY="test-key" \
+  GEMINI_API_BASE_URL="$MOCK_URL" \
+  "$BIN" brief gemini-api --model gemini-4-neon --thinking medium --max-raw-bytes 10 2>"$WORK/err18"); then
+  ERR18=$(cat "$WORK/err18")
+  if [[ "$BRIEF_NEON" == *'# Partial'* ]] &&
+    [[ "$ERR18" == *'MAX_TOKENS'* ]] &&
+    [[ "$ERR18" == *'key deltas:'* ]] &&
+    [[ "$ERR18" == *'- Truncated delta'* ]] &&
+    python3 - "$MOCK_LOG" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    req = json.loads(f.readlines()[-1])
+assert req["path"] == "/v1beta/models/gemini-4-neon:generateContent", req
+assert req["body"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "medium", req
+PY
+  then
+    echo "ok 18 - brief honors --model/--thinking overrides and warns on MAX_TOKENS"
+  else
+    echo "not ok 18 - model/thinking override or MAX_TOKENS warning missing"
+    diag "$ERR18"
+    diag "$BRIEF_NEON"
+  fi
+else
+  echo "not ok 18 - brief failed with --model/--thinking overrides"
+  diag "$(cat "$WORK/err18")"
+fi
+
+# Test 19: indirect --request falls back to LLM router and loads matched cached entry
+printf 'distill\n' >"$MOCK_MODE_FILE"
+cat >"$SEED_CACHE/prompting.md" <<'EOF'
+# Context: Prompt engineering guides
+
+### Table of Contents
+
+1. [Entry 1](#entry-1) (lines 9-12) — `curl -sfSL 'https://example.com/prompt.md'`
+
+---
+
+### <a id="entry-1"></a>Entry 1: `curl -sfSL 'https://example.com/prompt.md'`
+
+```markdown
+Few-shot examples clarify output formatting.
+```
+EOF
+
+if BRIEF_ROUTE=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=0 GEMINI_API_KEY="test-key" \
+  GEMINI_API_BASE_URL="$MOCK_URL" \
+  "$BIN" brief --request "prompt craft, especially few-shot" --json 2>"$WORK/err19"); then
+  if printf '%s\n' "$BRIEF_ROUTE" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "ok", d
+assert d["target"] == "prompting", d
+assert d["focus"] == "especially few-shot", d
+assert d["mode"] == "direct", d
+assert "Few-shot examples" in d["briefing"], d
+'; then
+    echo "ok 19 - brief --request uses LLM router for indirect topic phrasing"
+  else
+    echo "not ok 19 - LLM-routed brief JSON failed validation"
+    diag "$BRIEF_ROUTE"
+  fi
+else
+  echo "not ok 19 - brief --request LLM routing failed"
+  diag "$(cat "$WORK/err19")"
+fi
+
+# Test 20: leading missing local path fails fast without calling LLM router
+LOG_LINES_BEFORE=$(wc -l <"$MOCK_LOG")
+if ! BRIEF_MISS=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=0 GEMINI_API_KEY="test-key" \
+  GEMINI_API_BASE_URL="$MOCK_URL" \
+  "$BIN" brief --request "./definitely-missing-dir" --json 2>"$WORK/err20"); then
+  LOG_LINES_AFTER=$(wc -l <"$MOCK_LOG")
+  if [[ "$LOG_LINES_BEFORE" == "$LOG_LINES_AFTER" ]] &&
+    printf '%s\n' "$BRIEF_MISS" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "not_found", d
+assert "directory not found" in d["error"], d
+'; then
+    echo "ok 20 - missing leading local path fails fast without calling LLM router"
+  else
+    echo "not ok 20 - missing path either called router or returned wrong JSON"
+    diag "$BRIEF_MISS"
+  fi
+else
+  echo "not ok 20 - brief succeeded on missing local path, expected failure"
+fi
+
+# Test 21: relative directory with slash (no leading ./) resolves deterministically
+REL_PARENT="$WORK/rel_parent"
+mkdir -p "$REL_PARENT/docs/guide"
+printf 'Nested guide note.\n' >"$REL_PARENT/docs/guide/note.md"
+if BRIEF_REL=$(cd "$REL_PARENT" && TMPDIR="$WORK" CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=1 GEMINI_API_KEY="" \
+  "$BIN" brief --request "docs/guide, focus on nesting" --json 2>"$WORK/err21"); then
+  if printf '%s\n' "$BRIEF_REL" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "ok", d
+assert d["target"] == "docs/guide", d
+assert d["focus"] == "focus on nesting", d
+assert "Nested guide note." in d["briefing"], d
+'; then
+    echo "ok 21 - brief --request resolves relative slash path without leading ./ deterministically"
+  else
+    echo "not ok 21 - relative slash path JSON failed validation"
+    diag "$BRIEF_REL"
+  fi
+else
+  echo "not ok 21 - brief --request failed on relative slash path"
+  diag "$(cat "$WORK/err21")"
+fi
+
+# Test 22: shared briefing rubric reference exists and contains all 6 rules
+RUBRIC="$DIR/../references/briefing-rubric.md"
+if [[ -f "$RUBRIC" ]] && python3 - "$RUBRIC" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+items = re.findall(r"(?m)^1\.\s+\*\*", text)
+assert len(items) == 6, f"expected 6 numbered rubric rules, got {len(items)}"
+assert "Published URL" in text and "15k–30k tokens" in text
+PY
+then
+  echo "ok 22 - references/briefing-rubric.md exists with all 6 rules"
+else
+  echo "not ok 22 - references/briefing-rubric.md missing or malformed"
 fi

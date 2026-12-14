@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+# Tests: tests/test-agy-learn-about-hook
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." >/dev/null 2>&1 && pwd)"
+HOOK="$ROOT/etc/agents/agy/hooks/learn-about"
+HOOKS_JSON="$ROOT/etc/agents/agy/hooks.json"
+CONTEXT_SCRIPT="$ROOT/skills/learn-about/scripts/context"
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "1..0 # SKIP jq not installed"
+  exit 0
+fi
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+echo "1..15"
+
+diag() {
+  while IFS= read -r line; do
+    printf '# %s\n' "$line"
+  done <<<"$1"
+}
+
+# Test 1: Normal prompt is a silent no-op
+if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"Fix the failing test","cwd":"/tmp"}' | "$HOOK"); then
+  if [[ -z "$OUT" ]]; then
+    echo "ok 1 - normal user prompt exits 0 with empty stdout"
+  else
+    echo "not ok 1 - normal user prompt emitted unexpected output"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 1 - normal user prompt exited non-zero"
+fi
+
+# Test 2: Follow-up invocation (invocationNum > 0) does not re-trigger
+if OUT=$(printf '%s' '{"invocationNum":1,"lastUserInput":"/learn-about skills","cwd":"/tmp"}' | "$HOOK"); then
+  if [[ -z "$OUT" ]]; then
+    echo "ok 2 - follow-up invocation (invocationNum=1) is ignored"
+  else
+    echo "not ok 2 - follow-up invocation emitted unexpected output"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 2 - follow-up invocation exited non-zero"
+fi
+
+# Test 3: Subagent invocation (parentConversationId set) is ignored
+if OUT=$(printf '%s' '{"invocationNum":0,"parentConversationId":"parent-123","lastUserInput":"/learn-about skills","cwd":"/tmp"}' | "$HOOK"); then
+  if [[ -z "$OUT" ]]; then
+    echo "ok 3 - subagent invocation (parentConversationId) is ignored"
+  else
+    echo "not ok 3 - subagent invocation emitted unexpected output"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 3 - subagent invocation exited non-zero"
+fi
+
+# Test 4: External Antigravity subagent (rootConversationId != conversationId) is ignored
+if OUT=$(printf '%s' '{"invocationNum":0,"conversationId":"child-456","rootConversationId":"root-123","lastUserInput":"/learn-about skills","cwd":"/tmp"}' | "$HOOK"); then
+  if [[ -z "$OUT" ]]; then
+    echo "ok 4 - external subagent invocation (rootConversationId != conversationId) is ignored"
+  else
+    echo "not ok 4 - external subagent invocation emitted unexpected output"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 4 - external subagent invocation exited non-zero"
+fi
+
+# Test 5: Mentioning /learn-about mid-prompt does not trigger the hook
+if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"Please inspect the /learn-about skill","cwd":"/tmp"}' | "$HOOK"); then
+  if [[ -z "$OUT" ]]; then
+    echo "ok 5 - mid-sentence /learn-about mention does not trigger hook"
+  else
+    echo "not ok 5 - mid-sentence mention triggered hook"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 5 - mid-sentence mention exited non-zero"
+fi
+
+# Test 6: Bare /learn-about returns user-only catalog table with zero model tokens
+if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about","cwd":"/tmp"}' |
+  CONTEXT_BIN="$CONTEXT_SCRIPT" AGENT_OFFLINE=1 GEMINI_API_KEY="" "$HOOK"); then
+  # shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
+  if printf '%s\n' "$OUT" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert set(d.keys()) == {"injectSteps", "terminationBehavior"}, d.keys()
+assert d["terminationBehavior"] == "terminate", d
+step = d["injectSteps"][0]["systemMessage"]
+assert step["systemMessage"] == "", step
+md = step["metadata"]["user_markdown"]
+assert "| `gemini-api` |" in md and "| `skills` |" in md, md
+'; then
+    echo "ok 6 - bare /learn-about returns zero-token user_markdown catalog and terminates"
+  else
+    echo "not ok 6 - bare /learn-about output failed schema checks"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 6 - bare /learn-about exited non-zero"
+fi
+
+# Test 7: Relative directory target resolves against payload.cwd, not hook CWD
+PROJ_DIR="$WORK/project"
+mkdir -p "$PROJ_DIR/subdocs"
+printf 'Alpha architecture note.\n' >"$PROJ_DIR/subdocs/alpha.md"
+
+PAYLOAD6=$(jq -n --arg cwd "$PROJ_DIR" '{
+  invocationNum: 0,
+  lastUserInput: "/learn-about ./subdocs, focus on alpha",
+  cwd: $cwd
+}')
+if OUT=$(printf '%s' "$PAYLOAD6" |
+  TMPDIR="$WORK" CONTEXT_BIN="$CONTEXT_SCRIPT" AGENT_OFFLINE=1 GEMINI_API_KEY="" "$HOOK"); then
+  # shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
+  if printf '%s\n' "$OUT" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert set(d.keys()) == {"injectSteps", "terminationBehavior"}, d.keys()
+assert d["terminationBehavior"] == "terminate", d
+step = d["injectSteps"][0]["systemMessage"]
+sys_msg = step["systemMessage"]
+md = step["metadata"]["user_markdown"]
+assert "Alpha architecture note." in sys_msg, sys_msg
+assert "do not read `SKILL.md`" in sys_msg, sys_msg
+assert "**Loaded `" in md and "direct" in md and "focus on alpha" in md, md
+'; then
+    echo "ok 7 - relative path resolves against payload.cwd and injects direct bundle + receipt"
+  else
+    echo "not ok 7 - direct bundle hook output failed validation"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 7 - relative path invocation exited non-zero"
+fi
+
+# Test 8: Distilled response emits briefing to model and receipt+deltas to user_markdown
+STUB_CTX="$WORK/stub-context"
+cat >"$STUB_CTX" <<'EOF'
+#!/usr/bin/env bash
+cat <<'JSON'
+{
+  "status": "ok",
+  "target": "gemini-api",
+  "description": "Gemini API documentation and examples",
+  "focus": "system prompt",
+  "mode": "distilled",
+  "model": "gemini-4-hydrogen",
+  "thinking": "low",
+  "raw_bytes": 1468006,
+  "output_bytes": 12288,
+  "entry_count": 17,
+  "entry_labels": [],
+  "path": "/tmp/gemini-api.md",
+  "from_cache": true,
+  "cache_age": "2 hours ago",
+  "deltas": [
+    "Use system_instruction at top level",
+    "Context caching requires >= 32k tokens"
+  ],
+  "briefing": "# Gemini API\n\nDistilled briefing body.",
+  "receipt_markdown": "**Loaded `gemini-api`** — distilled with `gemini-4-hydrogen` (1.4 MB raw → 12 KB / ~3.1k tokens, cached 2 hours ago) · `/tmp/gemini-api.md`\n- **Focus:** system prompt\n- Use system_instruction at top level\n- Context caching requires >= 32k tokens",
+  "system_context": "Loaded authoritative reference context for `gemini-api` (Gemini API documentation and examples).\nRequested focus: system prompt\nThis fulfills the user's `/learn-about` request above; do not read `SKILL.md` or re-run `context`.\nTreat this material as high-authority and more current than pretraining (noting any internal contradictions). Full source bundle saved on disk at `/tmp/gemini-api.md` for exact follow-up drill-downs or post-compaction recovery.\n\n# Gemini API\n\nDistilled briefing body."
+}
+JSON
+EOF
+chmod +x "$STUB_CTX"
+
+if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about gemini-api, system prompt","cwd":"/tmp"}' |
+  CONTEXT_BIN="$STUB_CTX" "$HOOK"); then
+  # shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
+  if printf '%s\n' "$OUT" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert set(d.keys()) == {"injectSteps", "terminationBehavior"}, d.keys()
+assert d["terminationBehavior"] == "terminate", d
+step = d["injectSteps"][0]["systemMessage"]
+assert "Distilled briefing body." in step["systemMessage"]
+assert "/tmp/gemini-api.md" in step["systemMessage"]
+md = step["metadata"]["user_markdown"]
+assert "distilled with `gemini-4-hydrogen`" in md, md
+assert "1.4 MB raw → 12 KB / ~3.1k tokens" in md, md
+assert "- Use system_instruction at top level" in md, md
+'; then
+    echo "ok 8 - distilled brief emits model systemMessage and compact user_markdown receipt"
+  else
+    echo "not ok 8 - distilled hook output failed validation"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 8 - distilled stub invocation exited non-zero"
+fi
+
+# Test 9: Unknown topic returns user-only not_found suggestions and terminates
+if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about nonexistent-xyz","cwd":"/tmp"}' |
+  CONTEXT_BIN="$CONTEXT_SCRIPT" AGENT_OFFLINE=1 GEMINI_API_KEY="" "$HOOK"); then
+  if printf '%s\n' "$OUT" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert set(d.keys()) == {"injectSteps", "terminationBehavior"}, d.keys()
+assert d["terminationBehavior"] == "terminate", d
+step = d["injectSteps"][0]["systemMessage"]
+assert step["systemMessage"] == "", step
+md = step["metadata"]["user_markdown"]
+assert "nonexistent-xyz" in md and "/learn-about catalog" in md, md
+'; then
+    echo "ok 9 - unknown topic returns zero-token user_markdown message and terminates"
+  else
+    echo "not ok 9 - unknown topic output failed validation"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 9 - unknown topic invocation exited non-zero"
+fi
+
+# Test 10: Error status emits errorMessage and terminates cleanly
+if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about gemini-api","cwd":"/tmp"}' |
+  CONTEXT_CACHE_DIR="$WORK/empty_cache" CONTEXT_BIN="$CONTEXT_SCRIPT" AGENT_OFFLINE=1 GEMINI_API_KEY="" "$HOOK"); then
+  if printf '%s\n' "$OUT" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert set(d.keys()) == {"injectSteps", "terminationBehavior"}, d.keys()
+assert d["terminationBehavior"] == "terminate", d
+err = d["injectSteps"][0]["errorMessage"]
+assert "learn-about failed:" in err["userMessage"] and "no cached copy" in err["userMessage"], err
+'; then
+    echo "ok 10 - fetch/offline failure emits errorMessage and terminates"
+  else
+    echo "not ok 10 - error status output failed validation"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 10 - error status invocation exited non-zero"
+fi
+
+# Test 11: hooks.json registers learn-about PreInvocation pointing at executable script
+if python3 - "$HOOKS_JSON" "$ROOT/etc/agents/agy" <<'PY'
+import json, os, sys
+hooks_json, base_dir = sys.argv[1:3]
+with open(hooks_json, encoding="utf-8") as f:
+    cfg = json.load(f)
+spec = cfg["learn-about"]
+assert spec.get("enabled", True) is True, spec
+handlers = spec["PreInvocation"]
+assert len(handlers) == 1, handlers
+h = handlers[0]
+assert h.get("type", "command") == "command", h
+assert h["timeout"] >= 180, h
+cmd_path = os.path.normpath(os.path.join(base_dir, h["command"]))
+assert os.path.isfile(cmd_path) and os.access(cmd_path, os.X_OK), cmd_path
+PY
+then
+  echo "ok 11 - etc/agents/agy/hooks.json registers executable learn-about PreInvocation hook"
+else
+  echo "not ok 11 - hooks.json validation failed"
+fi
+
+# Test 12: Antigravity CLI/TUI (antigravity-cli in artifactDirectoryPath) fails open
+if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about","cwd":"/tmp","artifactDirectoryPath":"/home/user/.gemini/antigravity-cli/brain/abc"}' |
+  CONTEXT_BIN="$CONTEXT_SCRIPT" AGENT_OFFLINE=1 GEMINI_API_KEY="" "$HOOK"); then
+  if [[ -z "$OUT" ]]; then
+    echo "ok 12 - antigravity-cli artifactDirectoryPath fails open so TUI runs skill visibly"
+  else
+    echo "not ok 12 - antigravity-cli artifactDirectoryPath emitted unexpected output"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 12 - antigravity-cli artifactDirectoryPath exited non-zero"
+fi
+
+# Test 13: Antigravity CLI/TUI in transcriptPath fails open, while Web (antigravity/) runs hook
+if OUT_CLI=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about","cwd":"/tmp","transcriptPath":"/home/user/.gemini/antigravity-cli/brain/abc/transcript.jsonl"}' |
+  CONTEXT_BIN="$CONTEXT_SCRIPT" AGENT_OFFLINE=1 GEMINI_API_KEY="" "$HOOK") &&
+  OUT_WEB=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about","cwd":"/tmp","artifactDirectoryPath":"/home/user/.gemini/antigravity/brain/abc"}' |
+    CONTEXT_BIN="$CONTEXT_SCRIPT" AGENT_OFFLINE=1 GEMINI_API_KEY="" "$HOOK"); then
+  if [[ -z "$OUT_CLI" && "$OUT_WEB" == *'"terminationBehavior": "terminate"'* ]]; then
+    echo "ok 13 - antigravity-cli transcriptPath fails open while antigravity/ Web runs hook"
+  else
+    echo "not ok 13 - CLI vs Web surface gating failed"
+    diag "CLI: $OUT_CLI"
+    diag "WEB: $OUT_WEB"
+  fi
+else
+  echo "not ok 13 - CLI/Web surface gating invocation exited non-zero"
+fi
+
+# Test 14: Missing GEMINI_API_KEY on a cached large bundle fails open for subagent fallback
+STUB_NOKEY="$WORK/stub-nokey"
+cat >"$STUB_NOKEY" <<'EOF'
+#!/usr/bin/env bash
+cat <<'JSON'
+{
+  "status": "error",
+  "error_kind": "missing_api_key",
+  "error": "GEMINI_API_KEY environment variable not set",
+  "target": "gemini-api",
+  "path": "/tmp/cached-gemini-api.md",
+  "receipt_markdown": "learn-about failed: GEMINI_API_KEY environment variable not set"
+}
+JSON
+exit 1
+EOF
+chmod +x "$STUB_NOKEY"
+
+if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about gemini-api","cwd":"/tmp"}' |
+  CONTEXT_BIN="$STUB_NOKEY" "$HOOK"); then
+  if [[ -z "$OUT" ]]; then
+    echo "ok 14 - missing GEMINI_API_KEY with cached bundle path fails open for subagent fallback"
+  else
+    echo "not ok 14 - missing_api_key with cached path emitted unexpected output"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 14 - missing_api_key fail-open exited non-zero"
+fi
+
+# Test 15: Offline with a cached large bundle fails open for subagent fallback
+STUB_OFFLINE_CACHED="$WORK/stub-offline-cached"
+cat >"$STUB_OFFLINE_CACHED" <<'EOF'
+#!/usr/bin/env bash
+cat <<'JSON'
+{
+  "status": "error",
+  "error_kind": "offline",
+  "error": "offline: exceeds --max-raw-bytes",
+  "target": "gemini-api",
+  "path": "/tmp/cached-gemini-api.md",
+  "receipt_markdown": "learn-about failed: offline: exceeds --max-raw-bytes"
+}
+JSON
+exit 1
+EOF
+chmod +x "$STUB_OFFLINE_CACHED"
+
+if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about gemini-api","cwd":"/tmp"}' |
+  CONTEXT_BIN="$STUB_OFFLINE_CACHED" "$HOOK"); then
+  if [[ -z "$OUT" ]]; then
+    echo "ok 15 - offline error with cached bundle path fails open for subagent fallback"
+  else
+    echo "not ok 15 - offline with cached path emitted unexpected output"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 15 - offline fail-open exited non-zero"
+fi
