@@ -1,0 +1,183 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+# Tests: skills/learn-about/tests/test-learn-about-codex
+"""Codex UserPromptSubmit adapter for /learn-about and $learn-about priming."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+TRIGGER_RE = re.compile(r"^\s*[\$/]learn-about(?:\s+(.*))?$", re.DOTALL)
+CLI_TIMEOUT_S = 170
+
+
+def resolve_context_bin() -> str | None:
+    override = os.environ.get("CONTEXT_BIN", "").strip()
+    if override and os.access(override, os.X_OK):
+        return override
+    on_path = shutil.which("context")
+    if on_path:
+        return on_path
+    repo_script = Path(__file__).resolve().parents[3] / "scripts" / "context"
+    if repo_script.is_file() and os.access(repo_script, os.X_OK):
+        return str(repo_script)
+    return None
+
+
+def parse_trigger(prompt: str) -> str | None:
+    match = TRIGGER_RE.match(prompt)
+    if not match:
+        return None
+    return (match.group(1) or "").strip()
+
+
+def run_context_brief(request: str, cwd: str | None) -> dict | None:
+    context_bin = resolve_context_bin()
+    if context_bin is None:
+        return None
+    run_cwd = cwd if cwd and os.path.isdir(cwd) else None
+    try:
+        proc = subprocess.run(
+            [context_bin, "brief", "--request", request, "--json"],
+            cwd=run_cwd,
+            text=True,
+            capture_output=True,
+            timeout=CLI_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "error",
+            "error_kind": "timeout",
+            "error": f"context brief timed out after {CLI_TIMEOUT_S}s",
+            "receipt_markdown": (
+                f"learn-about failed: context brief timed out after {CLI_TIMEOUT_S}s"
+            ),
+        }
+    except OSError as exc:
+        return {
+            "status": "error",
+            "error_kind": "runtime",
+            "error": str(exc),
+            "receipt_markdown": f"learn-about failed: {exc}",
+        }
+
+    stdout = proc.stdout.strip()
+    if stdout:
+        try:
+            parsed = json.loads(stdout)
+            if isinstance(parsed, dict) and isinstance(parsed.get("status"), str):
+                return parsed
+        except ValueError:
+            pass
+
+    err_lines = [line.strip() for line in proc.stderr.splitlines() if line.strip()]
+    detail = (
+        " ".join(err_lines[:5]) or f"context brief exited with status {proc.returncode}"
+    )
+    return {
+        "status": "error",
+        "error_kind": "runtime",
+        "error": detail,
+        "receipt_markdown": f"learn-about failed: {detail}",
+    }
+
+
+def format_additional_context(result: dict) -> str | None:
+    status = result.get("status")
+    if (
+        status == "error"
+        and result.get("error_kind") in {"missing_api_key", "offline"}
+        and bool(result.get("path"))
+    ):
+        # Fail open so Codex's skill/subagent fallback can distill the saved bundle.
+        return None
+
+    receipt = str(result.get("receipt_markdown") or "").strip()
+    if status == "ok":
+        sys_ctx = str(
+            result.get("system_context") or result.get("briefing") or ""
+        ).strip()
+        if not sys_ctx:
+            return None
+        return (
+            f"{sys_ctx}\n\n"
+            "Do not read `SKILL.md` or call any tools. Reply with the following "
+            f"Load Receipt verbatim and stop:\n\n{receipt}"
+        )
+
+    if status in {"catalog", "not_found"}:
+        return (
+            "This fulfills the user's `/learn-about` request; do not read `SKILL.md` "
+            "or call any tools. Reply verbatim with:\n\n"
+            f"{receipt}"
+        )
+
+    err_text = (
+        receipt or f"learn-about failed: {result.get('error') or 'unknown error'}"
+    )
+    return (
+        "The `/learn-about` request failed; do not read `SKILL.md`, call tools, or "
+        "answer from pretraining memory. Report this exact error verbatim:\n\n"
+        f"{err_text}"
+    )
+
+
+def handle(event: dict) -> dict:
+    if not isinstance(event, dict):
+        return {}
+    if event.get("hook_event_name") != "UserPromptSubmit":
+        return {}
+    prompt = event.get("prompt")
+    if not isinstance(prompt, str):
+        return {}
+    request = parse_trigger(prompt)
+    if request is None:
+        return {}
+    cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
+    result = run_context_brief(request, cwd)
+    if result is None:
+        return {}
+    additional = format_additional_context(result)
+    if not additional:
+        return {}
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": additional,
+        }
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args()
+    try:
+        raw = sys.stdin.read()
+        if not raw.strip():
+            print("{}")
+            return 0
+        event = json.loads(raw)
+        print(json.dumps(handle(event)))
+    except KeyboardInterrupt:
+        return 130
+    except BrokenPipeError:
+        return 0
+    except Exception as exc:
+        print(f"learn-about Codex hook: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
