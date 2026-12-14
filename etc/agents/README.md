@@ -14,7 +14,7 @@ etc/agents/
 │   └── ensure-commit-hooks
 ├── agy/               # Antigravity and Jetski adapters
 │   ├── hooks.json
-│   ├── hooks/         # PreToolUse, SessionStart
+│   ├── hooks/         # PreToolUse, SessionStart, learn-about (PreInvocation)
 │   └── statusline.sh
 ├── claude/            # Claude Code adapters
 │   ├── settings.json  # Merged into ~/.claude/settings.json
@@ -51,18 +51,19 @@ applied.
 What each agent receives, and where it comes from. "Manual" means the setting is
 configured by hand, as described in the script's header.
 
-| Concern                 | Source                                                       | Claude Code               | Codex                          | Antigravity              | OpenCode                         |
-| ----------------------- | ------------------------------------------------------------ | ------------------------- | ------------------------------ | ------------------------ | -------------------------------- |
-| Global instructions     | `AGENTS.md`, linked by `install.sh`                          | `~/.claude/CLAUDE.md`     | `~/.codex/AGENTS.md`           | `~/.gemini/GEMINI.md`    | `~/.config/opencode/AGENTS.md`   |
-| Launch wrapper          | `fish/functions/<agent>.fish`                                | Session directory         | Sandbox defaults and git hooks | None                     | Binary lookup                    |
-| Commit-hook safety net  | `hooks/ensure-commit-hooks`                                  | `~/.claude/settings.json` | `codex.fish` (at launch)       | `agy/hooks/PreToolUse`   | `plugins/ensure-commit-hooks.ts` |
-| Settings                | `claude/settings.json`, merged by `install.sh`               | `~/.claude/settings.json` | None                           | None                     | None                             |
-| Status line             | `<agent>/statusline.sh`                                      | Manual                    | None                           | Manual                   | None                             |
-| Skills                  | `skill` ([agent-config](../../skills/agent-config/SKILL.md)) | Workspace, session, user  | Workspace, user                | Workspace, session, user | Workspace, user                  |
-| Command permissions     | `permission` (agent-config)                                  | Yes                       | Yes                            | Yes                      | No                               |
-| MCP servers             | `mcp` (agent-config)                                         | Yes                       | Yes                            | No                       | Yes                              |
-| Andon plugin            | [`plugins/andon/`](../../skills/agent-config/plugins/andon/) | `claude/`                 | `chatgpt/`                     | No                       | `opencode/`                      |
-| Directory pre-approvals | `permission path add`, run by `install.sh`                   | Yes                       | Yes                            | Yes                      | No                               |
+| Concern                 | Source                                                       | Claude Code               | Codex                          | Antigravity                               | OpenCode                         |
+| ----------------------- | ------------------------------------------------------------ | ------------------------- | ------------------------------ | ----------------------------------------- | -------------------------------- |
+| Global instructions     | `AGENTS.md`, linked by `install.sh`                          | `~/.claude/CLAUDE.md`     | `~/.codex/AGENTS.md`           | `~/.gemini/GEMINI.md`                     | `~/.config/opencode/AGENTS.md`   |
+| Launch wrapper          | `fish/functions/<agent>.fish`                                | Session directory         | Sandbox defaults and git hooks | None                                      | Binary lookup                    |
+| Commit-hook safety net  | `hooks/ensure-commit-hooks`                                  | `~/.claude/settings.json` | `codex.fish` (at launch)       | `agy/hooks/PreToolUse`                    | `plugins/ensure-commit-hooks.ts` |
+| `/learn-about` priming  | `skills/learn-about/scripts/context`                         | Skill (`context brief`)   | Skill (`context brief`)        | `agy/hooks/learn-about` (`PreInvocation`) | Skill (`context brief`)          |
+| Settings                | `claude/settings.json`, merged by `install.sh`               | `~/.claude/settings.json` | None                           | None                                      | None                             |
+| Status line             | `<agent>/statusline.sh`                                      | Manual                    | None                           | Manual                                    | None                             |
+| Skills                  | `skill` ([agent-config](../../skills/agent-config/SKILL.md)) | Workspace, session, user  | Workspace, user                | Workspace, session, user                  | Workspace, user                  |
+| Command permissions     | `permission` (agent-config)                                  | Yes                       | Yes                            | Yes                                       | No                               |
+| MCP servers             | `mcp` (agent-config)                                         | Yes                       | Yes                            | No                                        | Yes                              |
+| Andon plugin            | [`plugins/andon/`](../../skills/agent-config/plugins/andon/) | `claude/`                 | `chatgpt/`                     | No                                        | `opencode/`                      |
+| Directory pre-approvals | `permission path add`, run by `install.sh`                   | Yes                       | Yes                            | Yes                                       | No                               |
 
 Codex reads skills from `.agents/skills` in workspaces and `~/.agents/skills` in
 user scope, and has no session scope (see

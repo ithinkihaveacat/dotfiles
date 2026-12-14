@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# Tests: tests/test-agy-learn-about-hook
+# Installed via ~/.gemini/config/hooks (symlinked by install.sh).
+#
+# PreInvocation hook for Antigravity/Jetski that intercepts explicit
+# `/learn-about ...` turns before the main model is called, delegates to
+# `context brief --request ... --json`, injects the resulting briefing into the
+# trajectory as a persistent systemMessage (with a compact Load Receipt rendered
+# inline via metadata.user_markdown), and terminates the turn cleanly.
+
+set -euo pipefail
+
+payload=$(cat)
+
+# Fast path (<2ms): skip spawning jq or context on turns that cannot be
+# `/learn-about` invocations.
+if [[ "$payload" != *'/learn-about'* ]]; then
+  exit 0
+fi
+
+# Fail open if jq is unavailable so the regular skill workflow still runs.
+command -v jq >/dev/null 2>&1 || exit 0
+
+if ! parsed=$(printf '%s' "$payload" | jq -r '
+  select((.invocationNum // 0) == 0)
+  | select((.parentConversationId // "") == "")
+  | select(
+      (.rootConversationId // "") == ""
+      or (.conversationId // "") == ""
+      or .rootConversationId == .conversationId
+    )
+  | (.lastUserInput // "") as $raw
+  | select($raw | test("^\\s*/learn-about(\\s|$)"))
+  | ($raw | sub("^\\s*/learn-about\\s*"; "") | sub("\\s+$"; "")) as $req
+  | (.cwd // .workspacePaths[0] // "") as $cwd
+  | ($cwd | @json), ($req | @json)
+' 2>/dev/null); then
+  exit 0
+fi
+
+if [[ -z "$parsed" ]]; then
+  exit 0
+fi
+
+cwd_json=${parsed%%$'\n'*}
+req_json=${parsed#*$'\n'}
+agent_cwd=$(printf '%s' "$cwd_json" | jq -r '.')
+request=$(printf '%s' "$req_json" | jq -r '.')
+
+script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd) || exit 0
+
+context_bin=""
+if [[ -n "${CONTEXT_BIN:-}" && -x "${CONTEXT_BIN}" ]]; then
+  context_bin="$CONTEXT_BIN"
+elif command -v context >/dev/null 2>&1; then
+  context_bin=$(command -v context)
+elif [[ -x "$script_dir/../../../../skills/learn-about/scripts/context" ]]; then
+  context_bin="$script_dir/../../../../skills/learn-about/scripts/context"
+else
+  exit 0
+fi
+
+if [[ -n "$agent_cwd" && -d "$agent_cwd" ]]; then
+  cd "$agent_cwd"
+fi
+
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+out_file="$work_dir/brief.json"
+err_file="$work_dir/brief.err"
+
+rc=0
+"$context_bin" brief --request "$request" --json >"$out_file" 2>"$err_file" || rc=$?
+
+if [[ -s "$out_file" ]] && jq -e '.status | type == "string"' "$out_file" >/dev/null 2>&1; then
+  jq '
+    def fmt_bytes:
+      if . < 1024 then "\(.) B"
+      elif . < 1048576 then
+        ((. / 1024) as $kb
+         | if $kb >= 10 then "\($kb | round) KB"
+           else "\((($kb * 10) | round) / 10) KB" end)
+      else "\(((. / 1048576 * 10) | round) / 10) MB"
+      end;
+
+    def fmt_tokens:
+      ((. / 4) | round) as $t
+      | if $t < 1000 then "~\(if $t < 1 then 1 else $t end) tokens"
+        elif $t < 10000 then "~\((($t / 100) | round) / 10)k tokens"
+        else "~\(($t / 1000) | round)k tokens"
+        end;
+
+    def esc_pipe: gsub("\\|"; "\\|");
+
+    if .status == "catalog" then
+      {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: "",
+              metadata: {
+                user_markdown: (
+                  "Available `learn-about` catalog topics:\n\n"
+                  + "| Topic | Description |\n"
+                  + "| :--- | :--- |\n"
+                  + ([.entries[] | "| `\(.name)` | \(.description | esc_pipe) |"] | join("\n"))
+                  + "\n\nRun `/learn-about <topic>` (or pass a GitHub URL or local directory) to load one."
+                )
+              }
+            }
+          }
+        ],
+        terminationBehavior: "terminate"
+      }
+    elif .status == "ok" then
+      (if .cache_age then ", cached \(.cache_age)" else ", fresh" end) as $cache_note
+      | (if (.focus // "") != "" then "\n- **Focus:** \(.focus)" else "" end) as $focus_line
+      | (if .mode == "direct" then
+          "**Loaded `\(.target)`** — direct (\(.raw_bytes | fmt_bytes) / \(.raw_bytes | fmt_tokens)\($cache_note))"
+          + (if (.path // "") != "" then " · `\(.path)`" else "" end)
+          + $focus_line
+          + (if (.entry_count // 0) > 0 then "\n- \(.entry_count) section(s) loaded verbatim" else "" end)
+         else
+          "**Loaded `\(.target)`** — distilled with `\(.model)` (\(.raw_bytes | fmt_bytes) raw → \(.output_bytes | fmt_bytes) / \(.output_bytes | fmt_tokens)\($cache_note))"
+          + (if (.path // "") != "" then " · `\(.path)`" else "" end)
+          + $focus_line
+          + (if (.deltas | length) > 0 then "\n" + ([.deltas[] | "- \(.)"] | join("\n")) else "" end)
+         end) as $receipt
+      | (
+          "Loaded authoritative reference context for `\(.target)` (\(.description)).\n"
+          + (if (.focus // "") != "" then "Requested focus: \(.focus)\n" else "" end)
+          + "This fulfills the user\u0027s `/learn-about` request above; do not read `SKILL.md` or re-run `context`.\n"
+          + "Treat this material as high-authority and more current than pretraining (noting any internal contradictions)."
+          + (if (.path // "") != "" then " Full source bundle saved on disk at `\(.path)` for exact follow-up drill-downs or post-compaction recovery." else "" end)
+          + "\n\n"
+          + .briefing
+        ) as $sys_msg
+      | {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: $sys_msg,
+                metadata: {
+                  user_markdown: $receipt
+                }
+              }
+            }
+          ],
+          terminationBehavior: "terminate"
+        }
+    elif .status == "not_found" then
+      (
+        "No `context` catalog entry matched `\(.query // .error)`."
+        + (if (.suggestions | length) > 0 then
+            "\n\nClosest catalog entries:\n"
+            + ([.suggestions[] | "- `\(.name)` — \(.description)"] | join("\n"))
+           else "" end)
+        + "\n\nRun `/learn-about catalog` to list all topics, or pass a GitHub URL or local directory path."
+      ) as $md
+      | {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: "",
+                metadata: {
+                  user_markdown: $md
+                }
+              }
+            }
+          ],
+          terminationBehavior: "terminate"
+        }
+    else
+      {
+        injectSteps: [
+          {
+            errorMessage: {
+              userMessage: "learn-about failed: \(.error // "unknown error")"
+            }
+          }
+        ],
+        terminationBehavior: "terminate"
+      }
+    end
+  ' "$out_file"
+  exit 0
+fi
+
+err_msg=""
+if [[ -s "$err_file" ]]; then
+  err_msg=$(head -n 5 "$err_file" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+fi
+if [[ -z "$err_msg" ]]; then
+  err_msg="context brief exited with status $rc"
+fi
+
+jq -n --arg msg "learn-about failed: $err_msg" '{
+  injectSteps: [
+    {
+      errorMessage: {
+        userMessage: $msg
+      }
+    }
+  ],
+  terminationBehavior: "terminate"
+}'
