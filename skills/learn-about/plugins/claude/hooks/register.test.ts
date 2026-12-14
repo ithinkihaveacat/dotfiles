@@ -4,9 +4,7 @@ import type {
   CommandRunResult,
   On,
   SessionAppendInput,
-  SessionMessage,
-  TurnCompleteInput,
-  TurnCompleteResult
+  SessionMessage
 } from "claude-code";
 
 const SYSTEM_CONTEXT =
@@ -86,27 +84,7 @@ test("a loaded briefing reaches the model as hidden command context", async ($, 
   expect(ran.context).toEqual([SYSTEM_CONTEXT]);
 });
 
-test("loaded and clear manage briefings without running context", async ($, on) => {
-  const stub = stubContext(on, OK);
-  const empty = await learnAbout($, "loaded");
-  expect(empty.text).toContain("No `/learn-about` briefings are loaded");
-
-  await learnAbout($, "./doc");
-  const listed = await learnAbout($, "LOADED");
-  expect(listed.text).toContain("- `./doc` (");
-
-  const cleared = await learnAbout($, "clear");
-  expect(cleared.text).toContain("Cleared 1 `/learn-about` briefing from");
-  expect(cleared.context?.[0]).toContain(
-    "cleared the `/learn-about` briefings for `./doc`"
-  );
-
-  const after = await learnAbout($, "loaded");
-  expect(after.text).toContain("No `/learn-about` briefings are loaded");
-  expect(stub.calls.length).toBe(1);
-});
-
-test("a compaction before the model reads a briefing adds it back as a hidden row", async ($, on) => {
+test("compaction right after a load treats the briefing like any message", async ($, on) => {
   stubContext(on, OK);
   const session = mock.session(on);
   on("session.compact", () => ({ messages: [SUMMARY, KEPT] }));
@@ -120,21 +98,6 @@ test("a compaction before the model reads a briefing adds it back as a hidden ro
     SUMMARY.text,
     KEPT.text
   ]);
-  const added = notes(session.appended());
-  expect(added.length).toBe(1);
-  expect(added[0]).toContain("just before this compaction");
-  expect(added[0]).toContain("PERIWINKLE-4471");
-});
-
-test("compaction is left alone with nothing loaded or after clear", async ($, on) => {
-  stubContext(on, OK);
-  const session = mock.session(on);
-  on("session.compact", () => ({ messages: [SUMMARY, KEPT] }));
-
-  await $.session.compact({ trigger: "manual", messages: [SUMMARY, KEPT] });
-  await learnAbout($, "./doc");
-  await learnAbout($, "clear");
-  await $.session.compact({ trigger: "manual", messages: [SUMMARY, KEPT] });
   expect(notes(session.appended())).toEqual([]);
 });
 
@@ -154,80 +117,4 @@ test("offline errors point at the resolved rubric path", async ($, on) => {
     "`/opt/skills/learn-about/references/briefing-rubric.md`"
   );
   expect(ran.context).toBeUndefined();
-});
-
-test("a subagent's compaction never gets the briefings", async ($, on) => {
-  stubContext(on, OK);
-  const session = mock.session(on);
-  on("session.compact", () => ({ messages: [SUMMARY, KEPT] }));
-  await learnAbout($, "./doc");
-
-  await $.session.compact({
-    trigger: "auto",
-    agentId: "a1",
-    messages: [SUMMARY, KEPT]
-  });
-  expect(notes(session.appended())).toEqual([]);
-});
-
-test("a precomputed compaction adds nothing until it is installed", async ($, on) => {
-  stubContext(on, OK);
-  const session = mock.session(on);
-  on("session.compact", () => ({ messages: [SUMMARY, KEPT] }));
-  await learnAbout($, "./doc");
-
-  await $.session.compact({ trigger: "precompute", messages: [SUMMARY, KEPT] });
-  expect(notes(session.appended())).toEqual([]);
-});
-
-type TurnRunner = {
-  turn: {
-    complete: (input: TurnCompleteInput) => Promise<TurnCompleteResult>;
-  };
-};
-
-// End a model turn, the main conversation's unless `agentId` is given.
-function endTurn(
-  $: TurnRunner,
-  reason: "answer" | "aborted",
-  agentId?: string
-): Promise<TurnCompleteResult> {
-  return $.turn.complete({
-    answer: "ok",
-    durationMs: 1,
-    isAborted: reason === "aborted",
-    turnId: "t1",
-    reason,
-    ...(agentId === undefined ? {} : { agentId })
-  });
-}
-
-test("once the model has answered, compaction summarizes briefings like any message", async ($, on) => {
-  stubContext(on, OK);
-  const session = mock.session(on);
-  on("session.compact", () => ({ messages: [SUMMARY, KEPT] }));
-  on("turn.complete", (_, e) => ({ text: e.answer }));
-  await learnAbout($, "./doc");
-
-  await endTurn($, "answer");
-  await $.session.compact({ trigger: "auto", messages: [SUMMARY, KEPT] });
-  expect(notes(session.appended())).toEqual([]);
-
-  const listed = await learnAbout($, "loaded");
-  expect(listed.text).toContain("- `./doc` (");
-});
-
-test("an interrupted or subagent turn does not count as read", async ($, on) => {
-  stubContext(on, OK);
-  const session = mock.session(on);
-  on("session.compact", () => ({ messages: [SUMMARY, KEPT] }));
-  on("turn.complete", (_, e) => ({ text: e.answer }));
-  await learnAbout($, "./doc");
-
-  await endTurn($, "aborted");
-  await endTurn($, "answer", "a1");
-  await $.session.compact({ trigger: "auto", messages: [SUMMARY, KEPT] });
-  // Re-added again on a second compaction before the model answers.
-  await $.session.compact({ trigger: "auto", messages: [SUMMARY, KEPT] });
-  expect(notes(session.appended()).length).toBe(2);
 });

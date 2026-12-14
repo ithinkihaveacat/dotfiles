@@ -9,14 +9,3 @@ export type BriefResponse = {
   receipt_markdown?: string;
   system_context?: string;
 };
-
-declare module "claude-code" {
-  interface PluginState {
-    "learn-about": {
-      /** Briefings loaded in this session, keyed by target. */
-      briefings: Record<string, string>;
-      /** Targets loaded since the main conversation's last answered turn. */
-      unread: string[];
-    };
-  }
-}

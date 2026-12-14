@@ -14,17 +14,12 @@ next compaction. Instead:
 - **On load:** the `command.run` hook returns the briefing in `context`, a
   message the model reads and the person does not see, added after the receipt.
   Earlier messages and the prompt cache are untouched.
-- **Compaction:** once the model has answered a turn after the load, the
-  briefing is an ordinary message and compaction may summarize it (the summary
-  keeps the saved bundle path for drill-downs). Only a compaction that comes
-  before that answer adds the briefing back, as a hidden `$.session.append` row,
-  so the model always reads each briefing whole at least once. Subagent
-  compactions and precomputed summaries (until installed) are left alone.
+- **Compaction:** the briefing is an ordinary message, so compaction may
+  summarize or drop it, even right after the load; the plugin never re-injects
+  it. To recover detail, the model re-reads the saved bundle named in the
+  briefing, or the user runs `/learn-about` again.
 - **Subagents:** they never see the briefings; pass what they need in the task.
-
-`/learn-about loaded` lists the briefings loaded in this session, and
-`/learn-about clear` forgets them and tells the model to stop treating them as
-loaded. Both run before `context`, so neither word can be routed to a topic.
+- **State:** none; the conversation is the only record of what was loaded.
 
 ## Install
 
@@ -60,14 +55,12 @@ In a live session (with `--plugin-dir` or installed at user scope):
 1. Run `/learn-about ./skills/learn-about` — prints the Load Receipt.
 1. Ask about a specific detail in the loaded bundle to confirm the model sees
    it.
-1. Load again and run `/compact` before asking anything; ask to confirm the
-   briefing was added back after the summary.
+1. Run `/compact` and ask again: the plugin adds nothing back (the summary may
+   still hold the answer).
 
 ## Limits
 
 - **Hooks modules off:** `--bare` and a managed `disableAllHooks` run no hooks
   modules; the regular `learn-about` skill workflow applies there.
-- **Clearing:** `/learn-about clear` cannot remove messages already sent; they
-  stay in the conversation until it is compacted or cleared.
 - **Plugin API version:** Uses the function-hooks API (Claude Code 2.1.299+,
   same as `skills/agent-config/plugins/andon/claude`).

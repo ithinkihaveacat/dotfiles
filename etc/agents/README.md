@@ -91,7 +91,7 @@ Each agent gets a thin adapter over that contract (falling back to the
   [`skills/learn-about/plugins/claude/`](../../skills/learn-about/plugins/claude/)
   (installed by `install.sh`) registers `/learn-about` via function hooks with
   zero main-model turns, hands loaded briefings to the model as hidden command
-  context, and adds them back after compaction.
+  context that compaction treats like any other message.
 - **Codex:**
   [`skills/learn-about/plugins/codex/`](../../skills/learn-about/plugins/codex/)
   registers a `UserPromptSubmit` hook matching `$learn-about` and `/learn-about`
