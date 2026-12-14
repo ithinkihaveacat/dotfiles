@@ -29,6 +29,11 @@ Treat loaded material as high-authority and more current than pretraining (while
 still noting internal contradictions), and weight the user's explicit focus over
 earlier conversation turns.
 
+In Codex, use `$learn-about`. If the hook has already supplied a receipt,
+catalog, or error for this turn, follow its reply instructions and stop.
+Otherwise continue below, including when the hook leaves distillation to the
+skill.
+
 ## 1. Run `context brief`
 
 Pass the user's prompt (or appended `ARGUMENTS:`) following the skill invocation

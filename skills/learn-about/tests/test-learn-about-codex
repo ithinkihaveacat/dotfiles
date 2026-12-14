@@ -2,6 +2,7 @@
 """Replay documented Codex UserPromptSubmit wire events against learn-about."""
 # ruff: noqa: PT009
 
+import http.server
 import importlib.machinery
 import importlib.util
 import json
@@ -95,7 +96,8 @@ class LearnAboutCodexTests(unittest.TestCase):
             self.assertEqual(spec["hookEventName"], "UserPromptSubmit")
             ctx = spec["additionalContext"]
             self.assertIn("| `gemini-api` |", ctx)
-            self.assertIn("do not read `SKILL.md`", ctx)
+            self.assertIn("Do not read `SKILL.md`", ctx)
+            self.assertIn("`$learn-about <topic>`", ctx)
 
     def test_relative_dir_resolves_against_event_cwd(self):
         proj = self.work / "project"
@@ -149,7 +151,7 @@ class LearnAboutCodexTests(unittest.TestCase):
         )
         ctx = out["hookSpecificOutput"]["additionalContext"]
         self.assertIn("nonexistent-xyz", ctx)
-        self.assertIn("/learn-about catalog", ctx)
+        self.assertIn("`$learn-about catalog`", ctx)
 
     def test_cold_offline_error_is_reported_not_swallowed(self):
         out = self.run_hook(
@@ -195,6 +197,7 @@ class LearnAboutCodexTests(unittest.TestCase):
         self.assertEqual(set(config["hooks"]), {"UserPromptSubmit"})
         hook_entry = config["hooks"]["UserPromptSubmit"][0]["hooks"][0]
         self.assertIn("${PLUGIN_ROOT}/hooks/codex-hook", hook_entry["command"])
+        self.assertEqual(hook_entry["additionalContextLimit"], 40_000)
         self.assertGreaterEqual(hook_entry["timeout"], 180)
 
         installed = self.work / "plugin cache with spaces"
@@ -219,7 +222,7 @@ class LearnAboutCodexTests(unittest.TestCase):
         ctx = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
         self.assertIn("| `gemini-api` |", ctx)
 
-    def test_real_codex_hook_discovery(self):
+    def test_real_codex_hook_discovery_and_delivery(self):
         if os.environ.get("LEARN_ABOUT_CODEX_HOST_TEST") != "1" or not shutil.which(
             "codex"
         ):
@@ -293,6 +296,7 @@ class LearnAboutCodexTests(unittest.TestCase):
                         {hook["eventName"] for hook in hooks},
                         {"userPromptSubmit"},
                     )
+                    self.assertEqual(hooks[0]["additionalContextLimit"], 40_000)
                     self.assertEqual(hooks[0]["trustStatus"], "untrusted")
                     self.assertTrue(
                         hooks[0]["statusMessage"].startswith("Learn About:")
@@ -300,6 +304,74 @@ class LearnAboutCodexTests(unittest.TestCase):
             finally:
                 process.terminate()
                 process.wait(timeout=5)
+
+        # Exercise the host's context limit after checking initial trust above.
+        hook = hooks[0]
+        declaration, content = hook["currentHash"].split("/")
+        docs = self.work / "docs"
+        docs.mkdir()
+        padding = "1234 abc def\n" * 4575
+        document = padding + "Middle of the briefing.\n" + padding
+        (docs / "large.md").write_text(document, encoding="utf-8")
+        requests = []
+
+        class Capture(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_error(400, "End test after capturing the request")
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Capture) as server:
+            with (home / "config.toml").open("a", encoding="utf-8") as config:
+                config.write(
+                    f'\n[hooks.state."{hook["key"]}"]\n'
+                    f'trusted_hash = "{declaration}"\n'
+                    f'trusted_content_hash = "{content}"\n'
+                    "[model_providers.capture]\n"
+                    'name = "Capture"\n'
+                    f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n'
+                    'wire_api = "responses"\n'
+                    "request_max_retries = 0\n"
+                )
+            server.timeout = 15
+            with subprocess.Popen(
+                [
+                    "codex",
+                    "exec",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "-c",
+                    'model_provider="capture"',
+                    "-m",
+                    "gpt-5.4",
+                    "$learn-about ./docs",
+                ],
+                cwd=self.work,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ) as process:
+                try:
+                    server.handle_request()
+                finally:
+                    process.terminate()
+                    process.wait(timeout=5)
+
+        self.assertTrue(requests, "Codex did not contact the local provider")
+        messages = json.loads(requests[0])["input"]
+        self.assertTrue(
+            any(
+                document.strip() in part.get("text", "")
+                and "Load Receipt verbatim" in part["text"]
+                for message in messages
+                if message.get("role") == "developer"
+                for part in message["content"]
+            ),
+            "Expected the complete large document and receipt in hook context",
+        )
 
 
 if __name__ == "__main__":

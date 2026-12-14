@@ -1,10 +1,17 @@
 # Learn About for Codex
 
 A local Codex plugin that registers a `UserPromptSubmit` hook to intercept
-standalone `$learn-about` and `/learn-about` priming prompts, run the shared
+standalone `$learn-about` priming prompts, run the shared
 `context brief --request ... --json` CLI locally, and inject the briefing and
 Load Receipt into the turn via `additionalContext` (1 short echo turn, 0 tool
 calls).
+
+Use `$learn-about` in the CLI. The terminal UI handles slash commands before the
+hook runs. The hook also accepts `/learn-about` when a client forwards it.
+
+The hook sets [`additionalContextLimit`](https://learn.chatgpt.com/docs/hooks)
+to 40,000 approximate tokens. The default of 2,500 can remove the middle of a
+direct briefing while leaving its receipt intact.
 
 When a cached large bundle (> ~120 KB) cannot use Gemini distillation because
 `GEMINI_API_KEY` is unset or `AGENT_OFFLINE=1` is active, the hook fails open
@@ -35,8 +42,9 @@ Deterministic replay and package checks:
 prove skills/learn-about/tests/test-learn-about-codex
 ```
 
-Real Codex host hook discovery (uses an isolated temporary `CODEX_HOME`, does
-not alter your real config or trust hooks):
+Check hook discovery and delivery of a large briefing with the installed CLI.
+The test trusts the plugin only in a temporary `CODEX_HOME` and captures the
+model request on a local HTTP server.
 
 ```bash
 LEARN_ABOUT_CODEX_HOST_TEST=1 prove skills/learn-about/tests/test-learn-about-codex
@@ -45,6 +53,6 @@ LEARN_ABOUT_CODEX_HOST_TEST=1 prove skills/learn-about/tests/test-learn-about-co
 In a live trusted Codex session:
 
 1. Run `$learn-about catalog` — displays the catalog table with 0 tool calls.
-1. Run `$learn-about ./skills/learn-about` — injects the bundle via
+1. Run `$learn-about ./skills/learn-about/references` — injects the bundle via
    `additionalContext` and echoes the Load Receipt with 0 tool calls.
 1. Ask a follow-up question about a detail in the loaded bundle.
