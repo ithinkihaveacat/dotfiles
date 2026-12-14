@@ -2,33 +2,26 @@
 // Tests: ../tests/learn-about.test.ts
 //
 // Registers a `/learn-about` slash command that runs `context brief --request
-// ... --json` locally with zero main-model turns, prints the shared
-// `receipt_markdown` via a synthetic session message, and injects loaded
-// `system_context` briefings into subsequent primary model requests via the
-// `session:context` hook (surviving compaction). `/learn-about loaded` lists
-// pinned briefings and `/learn-about clear` drops them.
+// ... --json` locally and queues the result as one synthetic message with
+// `resume: false`. The user sees the Load Receipt through the message
+// description; the model reads the full briefing on the next turn, so the
+// command does not start a turn of its own.
+//
+// The briefing is then an ordinary conversation message: compaction may
+// summarize or drop it, and nothing is re-injected. No state is written to
+// disk.
 //
 // Loaded as a plain V2 plugin definition (`id` + `setup`), so no runtime import
 // of `@opencode/plugin` or build step is needed.
 
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  writeFileSync
-} from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const TIMEOUT_MS = 180_000;
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
-const MAX_SESSIONS = 128;
+const FALLBACK_RUBRIC_PATH = "skills/learn-about/references/briefing-rubric.md";
 
 export type BriefResponse = {
   status: "ok" | "catalog" | "not_found" | "error";
@@ -47,10 +40,11 @@ export type BriefRunner = (
   cwd?: string
 ) => Promise<BriefResponse>;
 
-export type SessionContextEvent = {
+export type SyntheticInput = {
   sessionID: string;
-  system: { type: string; text: string }[];
-  tools?: Record<string, unknown>;
+  text: string;
+  description?: string;
+  resume?: boolean;
 };
 
 export type PluginContext = {
@@ -58,11 +52,7 @@ export type PluginContext = {
     get?(input: {
       sessionID: string;
     }): Promise<{ location?: { directory?: string } }>;
-    synthetic(input: { sessionID: string; text: string }): Promise<unknown>;
-    hook(
-      name: "context",
-      callback: (event: SessionContextEvent) => Promise<void> | void
-    ): Promise<unknown>;
+    synthetic(input: SyntheticInput): Promise<unknown>;
   };
   command?: {
     transform(
@@ -154,8 +144,7 @@ export function formatErrorReceipt(response: BriefResponse): string {
       response.error_kind === "offline") &&
     response.path
   ) {
-    const rubricPath =
-      response.rubric_path ?? "skills/learn-about/references/briefing-rubric.md";
+    const rubricPath = response.rubric_path ?? FALLBACK_RUBRIC_PATH;
     return (
       `${base}\n\n` +
       `Raw bundle is already saved at \`${response.path}\`. ` +
@@ -166,130 +155,31 @@ export function formatErrorReceipt(response: BriefResponse): string {
   return base;
 }
 
-export function stateDir(): string {
-  const override = process.env.LEARN_ABOUT_STATE_DIR;
-  if (override) return override;
-  const xdg = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
-  return join(xdg, "learn-about", "opencode");
-}
-
-function sessionStatePath(dir: string, sessionID: string): string {
-  const key = createHash("sha256").update(sessionID).digest("hex");
-  return join(dir, `${key}.json`);
-}
-
-function readPersistedBriefings(
-  dir: string,
-  sessionID: string
-): Map<string, string> {
-  const result = new Map<string, string>();
-  try {
-    const raw = readFileSync(sessionStatePath(dir, sessionID), "utf8");
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-        if (typeof v === "string" && v.length > 0) result.set(k, v);
-      }
-    }
-  } catch {
-    // Missing or unreadable state is treated as empty.
-  }
-  return result;
-}
-
-function writePersistedBriefings(
-  dir: string,
-  sessionID: string,
-  entries: Map<string, string>
-): void {
-  try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const target = sessionStatePath(dir, sessionID);
-    const tmp = `${target}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(Object.fromEntries(entries)), {
-      mode: 0o600
-    });
-    renameSync(tmp, target);
-  } catch {
-    // Persistence failure must never break in-memory priming.
-  }
-}
-
-function removePersistedBriefings(dir: string, sessionID: string): void {
-  try {
-    rmSync(sessionStatePath(dir, sessionID), { force: true });
-  } catch {
-    // Removal failure must never break the command.
-  }
-}
-
-function formatSize(text: string): string {
-  const bytes = Buffer.byteLength(text, "utf8");
-  return bytes < 1024 ? `${bytes} B` : `${Math.round(bytes / 1024)} KB`;
-}
-
 export async function setup(
   ctx: PluginContext,
-  runBrief: BriefRunner = (request, cwd) => runContextBrief(request, cwd),
-  persistDir: string | null = stateDir()
+  runBrief: BriefRunner = (request, cwd) => runContextBrief(request, cwd)
 ) {
   if (!ctx.command || !ctx.session) return () => {};
-  const briefingsBySession = new Map<string, Map<string, string>>();
 
-  function getSessionEntries(sessionID: string): Map<string, string> {
-    let entries = briefingsBySession.get(sessionID);
-    if (!entries) {
-      if (briefingsBySession.size >= MAX_SESSIONS) {
-        const oldest = briefingsBySession.keys().next().value;
-        if (oldest !== undefined) briefingsBySession.delete(oldest);
-      }
-      entries = persistDir
-        ? readPersistedBriefings(persistDir, sessionID)
-        : new Map<string, string>();
-      briefingsBySession.set(sessionID, entries);
-    }
-    return entries;
-  }
-
-  function storeBriefing(sessionID: string, target: string, text: string) {
-    const entries = getSessionEntries(sessionID);
-    entries.set(target, text);
-    if (persistDir) writePersistedBriefings(persistDir, sessionID, entries);
-  }
-
-  async function handleLifecycle(sessionID: string, action: string) {
-    const entries = getSessionEntries(sessionID);
-    if (action === "clear") {
-      const count = entries.size;
-      entries.clear();
-      if (persistDir) removePersistedBriefings(persistDir, sessionID);
-      await ctx.session!.synthetic({
-        sessionID,
-        text:
-          count === 0
-            ? "No `/learn-about` briefings were loaded in this session."
-            : `Cleared ${count} \`/learn-about\` briefing${count === 1 ? "" : "s"} from this session.`
-      });
-      return;
-    }
-    if (entries.size === 0) {
-      await ctx.session!.synthetic({
-        sessionID,
-        text: "No `/learn-about` briefings are loaded in this session."
-      });
-      return;
-    }
-    const lines = ["Loaded `/learn-about` briefings:"];
-    for (const [target, text] of entries) {
-      lines.push(`- \`${target}\` (${formatSize(text)})`);
-    }
-    await ctx.session!.synthetic({ sessionID, text: lines.join("\n") });
+  // Queue a message the model reads on the next turn without starting one. The
+  // description is what the transcript shows instead of the full text.
+  async function queueMessage(
+    sessionID: string,
+    text: string,
+    description: string
+  ): Promise<void> {
+    await ctx.session!.synthetic({
+      sessionID,
+      text,
+      description,
+      resume: false
+    });
   }
 
   await ctx.command.transform((editor) => {
     editor.add({
       name: "learn-about",
-      description: "Load, list, or clear reference documentation in context",
+      description: "Load or distill reference documentation into context",
       execute: async ({ sessionID, prompt }) => {
         let cwd: string | undefined;
         try {
@@ -298,51 +188,25 @@ export async function setup(
         } catch {
           cwd = undefined;
         }
-        const request = (prompt.text ?? "").trim();
-        const action = request.toLowerCase();
-        if (action === "clear" || action === "loaded") {
-          await handleLifecycle(sessionID, action);
-          return;
-        }
-        const result = await runBrief(request, cwd);
+        const result = await runBrief((prompt.text ?? "").trim(), cwd);
         if (result.status === "ok") {
           const sysText = result.system_context ?? result.briefing ?? "";
-          if (sysText) {
-            storeBriefing(sessionID, result.target || request || "default", sysText);
-          }
-          await ctx.session!.synthetic({
-            sessionID,
-            text: result.receipt_markdown ?? `Loaded \`${result.target ?? "context"}\`.`
-          });
+          const receipt =
+            result.receipt_markdown ??
+            `Loaded \`${result.target ?? "context"}\`.`;
+          await queueMessage(sessionID, sysText || receipt, receipt);
           return;
         }
-        if (result.status === "catalog" || result.status === "not_found") {
-          await ctx.session!.synthetic({
-            sessionID,
-            text: result.receipt_markdown ?? result.error ?? ""
-          });
-          return;
-        }
-        await ctx.session!.synthetic({
-          sessionID,
-          text: formatErrorReceipt(result)
-        });
+        const text =
+          result.status === "catalog" || result.status === "not_found"
+            ? result.receipt_markdown ?? result.error ?? ""
+            : formatErrorReceipt(result);
+        await queueMessage(sessionID, text, text);
       }
     });
   });
 
-  await ctx.session.hook("context", (event) => {
-    if (!event.tools || Object.keys(event.tools).length === 0) return;
-    const entries = getSessionEntries(event.sessionID);
-    if (entries.size === 0) return;
-    for (const text of entries.values()) {
-      event.system.push({ type: "text", text });
-    }
-  });
-
-  return () => {
-    briefingsBySession.clear();
-  };
+  return () => {};
 }
 
 export default {
