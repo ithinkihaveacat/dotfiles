@@ -10,11 +10,13 @@ import {
   setup,
   type BriefResponse,
   type BriefRunner,
-  type PluginContext,
-  type SessionContextEvent
+  type PluginContext
 } from "../plugins/learn-about.ts";
 
 const temporaryDirs: string[] = [];
+const SYSTEM_CONTEXT =
+  "Loaded authoritative reference context for `./doc`.\n\n" +
+  "The codeword is PERIWINKLE-9.";
 
 function temporary(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -28,11 +30,14 @@ after(() => {
   }
 });
 
-async function makeHarness(
-  runner: BriefRunner,
-  cwd = "/tmp/workspace",
-  persistDir: string | null = null
-) {
+type SyntheticCall = {
+  sessionID: string;
+  text: string;
+  description?: string;
+  resume?: boolean;
+};
+
+async function makeHarness(runner: BriefRunner, cwd = "/repo/work") {
   const commands = new Map<
     string,
     {
@@ -42,18 +47,16 @@ async function makeHarness(
       }): Promise<void>;
     }
   >();
-  const contextHooks: ((event: SessionContextEvent) => Promise<void> | void)[] =
-    [];
-  const synthetic: { sessionID: string; text: string }[] = [];
+  const synthetics: SyntheticCall[] = [];
 
+  // Deliberately no session hook or event stream: the adapter must not pin
+  // context or watch compaction.
   const ctx: PluginContext = {
     session: {
       get: async () => ({ location: { directory: cwd } }),
       synthetic: async (input) => {
-        synthetic.push(input);
-      },
-      hook: async (_name, callback) => {
-        contextHooks.push(callback);
+        synthetics.push(input);
+        return {};
       }
     },
     command: {
@@ -67,7 +70,7 @@ async function makeHarness(
     }
   };
 
-  const cleanup = await setup(ctx, runner, persistDir);
+  const cleanup = await setup(ctx, runner);
 
   async function runCmd(text: string, sessionID = "s1") {
     const cmd = commands.get("learn-about");
@@ -75,82 +78,47 @@ async function makeHarness(
     await cmd.execute({ sessionID, prompt: { text } });
   }
 
-  async function emitContext(sessionID = "s1", hasTools = true) {
-    const event: SessionContextEvent = {
-      sessionID,
-      system: [],
-      tools: hasTools ? { shell: {} } : {}
-    };
-    for (const hook of contextHooks) await hook(event);
-    return event;
-  }
-
-  return { runCmd, emitContext, synthetic, cleanup };
+  return { runCmd, synthetics, cleanup };
 }
 
-test("loads briefing into session context and emits synthetic receipt", async () => {
-  const seen: { request: string; cwd?: string }[] = [];
-  const h = await makeHarness(async (request, cwd): Promise<BriefResponse> => {
-    seen.push({ request, cwd });
-    return {
-      status: "ok",
-      target: "gemini-api",
-      receipt_markdown: "**Loaded `gemini-api`** — distilled",
-      system_context: "Loaded authoritative reference context for `gemini-api`."
-    };
-  }, "/repo/work");
+function okResponse(target = "./doc"): BriefResponse {
+  return {
+    status: "ok",
+    target,
+    receipt_markdown: `**Loaded \`${target}\`** — direct`,
+    system_context: SYSTEM_CONTEXT
+  };
+}
 
-  await h.runCmd("gemini-api, system instructions", "sess-a");
-  assert.deepEqual(seen, [
-    { request: "gemini-api, system instructions", cwd: "/repo/work" }
-  ]);
-  assert.deepEqual(h.synthetic, [
-    { sessionID: "sess-a", text: "**Loaded `gemini-api`** — distilled" }
-  ]);
+test("load queues one hidden briefing with the receipt and starts no turn", async () => {
+  const h = await makeHarness(async () => okResponse());
 
-  const primary = await h.emitContext("sess-a", true);
-  assert.equal(primary.system.length, 1);
-  assert.match(primary.system[0].text, /gemini-api/);
-
-  const aux = await h.emitContext("sess-a", false);
-  assert.deepEqual(aux.system, []);
-
-  const other = await h.emitContext("sess-b", true);
-  assert.deepEqual(other.system, []);
+  await h.runCmd("./doc");
+  assert.equal(h.synthetics.length, 1);
+  const sent = h.synthetics[0];
+  assert.equal(sent.sessionID, "s1");
+  assert.equal(sent.resume, false);
+  assert.equal(sent.description, "**Loaded `./doc`** — direct");
+  assert.equal(sent.text, SYSTEM_CONTEXT);
   h.cleanup();
 });
 
-test("reloading the same topic updates in place while distinct topics accumulate", async () => {
-  let count = 0;
-  const h = await makeHarness(async (request): Promise<BriefResponse> => {
-    count++;
-    const target = request.split(" ")[0];
-    return {
-      status: "ok",
-      target,
-      receipt_markdown: `receipt-${count}`,
-      system_context: `body-${target}-${count}`
-    };
-  });
-
-  await h.runCmd("skills");
-  await h.runCmd("mcp");
-  await h.runCmd("skills refresh");
-
-  const ctx = await h.emitContext();
-  assert.deepEqual(
-    ctx.system.map((item) => item.text),
-    ["body-skills-3", "body-mcp-2"]
-  );
-  h.cleanup();
-});
-
-test("catalog and not_found emit receipt_markdown without polluting system context", async () => {
+test("catalog and errors are queued as hidden messages without a turn", async () => {
   const h = await makeHarness(async (request): Promise<BriefResponse> => {
     if (!request) {
       return {
         status: "catalog",
         receipt_markdown: "| `skills` | Agent skills |"
+      };
+    }
+    if (request === "big") {
+      return {
+        status: "error",
+        error_kind: "offline",
+        error: "offline and no cached copy",
+        path: "/tmp/cached-gemini-api.md",
+        rubric_path: "/opt/dotfiles/skills/learn-about/references/briefing-rubric.md",
+        receipt_markdown: "learn-about failed: offline and no cached copy"
       };
     }
     return {
@@ -162,10 +130,13 @@ test("catalog and not_found emit receipt_markdown without polluting system conte
 
   await h.runCmd("");
   await h.runCmd("nope");
-  assert.equal(h.synthetic.length, 2);
-  assert.match(h.synthetic[0].text, /\| `skills` \|/);
-  assert.match(h.synthetic[1].text, /nope/);
-  assert.deepEqual((await h.emitContext()).system, []);
+  await h.runCmd("big");
+
+  assert.equal(h.synthetics.length, 3);
+  assert.ok(h.synthetics.every((call) => call.resume === false));
+  assert.match(h.synthetics[0].description ?? "", /\| `skills` \|/);
+  assert.match(h.synthetics[1].description ?? "", /nope/);
+  assert.match(h.synthetics[2].description ?? "", /briefing-rubric\.md/);
   h.cleanup();
 });
 
@@ -190,10 +161,7 @@ test("cached missing_api_key and offline errors include subagent fallback hint",
     path: "/tmp/cached-gemini-api.md",
     receipt_markdown: "learn-about failed: offline and no cached copy"
   });
-  assert.match(
-    legacy,
-    /`skills\/learn-about\/references\/briefing-rubric\.md`/
-  );
+  assert.match(legacy, /`skills\/learn-about\/references\/briefing-rubric\.md`/);
 
   const cold = formatErrorReceipt({
     status: "error",
@@ -223,65 +191,4 @@ test("end-to-end runContextBrief resolves relative dir via real context CLI", as
     if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevKey;
   }
-});
-
-test("persisted session briefings survive plugin restart", async () => {
-  const state = temporary("opencode-la-state-");
-  const h1 = await makeHarness(
-    async (): Promise<BriefResponse> => ({
-      status: "ok",
-      target: "skills",
-      receipt_markdown: "**Loaded `skills`**",
-      system_context: "Persisted skills briefing."
-    }),
-    "/repo",
-    state
-  );
-  await h1.runCmd("skills", "sess-persist");
-  h1.cleanup();
-
-  const h2 = await makeHarness(async () => {
-    throw new Error("should not re-run brief");
-  }, "/repo", state);
-  const ctx = await h2.emitContext("sess-persist", true);
-  assert.deepEqual(
-    ctx.system.map((item) => item.text),
-    ["Persisted skills briefing."]
-  );
-  h2.cleanup();
-});
-
-test("loaded lists pinned briefings and clear drops them without calling context", async () => {
-  let calls = 0;
-  const h = await makeHarness(async (request): Promise<BriefResponse> => {
-    calls++;
-    return {
-      status: "ok",
-      target: request,
-      receipt_markdown: `receipt-${request}`,
-      system_context: `body-${request}`
-    };
-  });
-
-  await h.runCmd("skills");
-  await h.runCmd("mcp");
-  assert.equal(calls, 2);
-
-  await h.runCmd("loaded");
-  const listed = h.synthetic[h.synthetic.length - 1].text;
-  assert.match(listed, /Loaded `\/learn-about` briefings:/);
-  assert.match(listed, /`skills`/);
-  assert.match(listed, /`mcp`/);
-
-  await h.runCmd("CLEAR");
-  assert.match(h.synthetic[h.synthetic.length - 1].text, /Cleared 2/);
-  assert.equal(calls, 2, "lifecycle commands must not call context");
-  assert.deepEqual((await h.emitContext()).system, []);
-
-  await h.runCmd("loaded");
-  assert.match(
-    h.synthetic[h.synthetic.length - 1].text,
-    /No `\/learn-about` briefings/
-  );
-  h.cleanup();
 });
