@@ -5,7 +5,8 @@
 // ... --json` locally with zero main-model turns, prints the shared
 // `receipt_markdown` via a synthetic session message, and injects loaded
 // `system_context` briefings into subsequent primary model requests via the
-// `session:context` hook (surviving compaction).
+// `session:context` hook (surviving compaction). `/learn-about loaded` lists
+// pinned briefings and `/learn-about clear` drops them.
 //
 // Loaded as a plain V2 plugin definition (`id` + `setup`), so no runtime import
 // of `@opencode/plugin` or build step is needed.
@@ -18,6 +19,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   writeFileSync
 } from "node:fs";
 import { homedir } from "node:os";
@@ -34,6 +36,7 @@ export type BriefResponse = {
   error_kind?: string;
   error?: string;
   path?: string;
+  rubric_path?: string;
   briefing?: string;
   receipt_markdown?: string;
   system_context?: string;
@@ -151,11 +154,13 @@ export function formatErrorReceipt(response: BriefResponse): string {
       response.error_kind === "offline") &&
     response.path
   ) {
+    const rubricPath =
+      response.rubric_path ?? "skills/learn-about/references/briefing-rubric.md";
     return (
       `${base}\n\n` +
       `Raw bundle is already saved at \`${response.path}\`. ` +
       "Ask the agent to delegate that file to a read-only subagent using " +
-      "`skills/learn-about/references/briefing-rubric.md` (or set `GEMINI_API_KEY` / `AGENT_OFFLINE=0`)."
+      `\`${rubricPath}\` (or set \`GEMINI_API_KEY\` / \`AGENT_OFFLINE=0\`).`
     );
   }
   return base;
@@ -210,6 +215,19 @@ function writePersistedBriefings(
   }
 }
 
+function removePersistedBriefings(dir: string, sessionID: string): void {
+  try {
+    rmSync(sessionStatePath(dir, sessionID), { force: true });
+  } catch {
+    // Removal failure must never break the command.
+  }
+}
+
+function formatSize(text: string): string {
+  const bytes = Buffer.byteLength(text, "utf8");
+  return bytes < 1024 ? `${bytes} B` : `${Math.round(bytes / 1024)} KB`;
+}
+
 export async function setup(
   ctx: PluginContext,
   runBrief: BriefRunner = (request, cwd) => runContextBrief(request, cwd),
@@ -239,10 +257,39 @@ export async function setup(
     if (persistDir) writePersistedBriefings(persistDir, sessionID, entries);
   }
 
+  async function handleLifecycle(sessionID: string, action: string) {
+    const entries = getSessionEntries(sessionID);
+    if (action === "clear") {
+      const count = entries.size;
+      entries.clear();
+      if (persistDir) removePersistedBriefings(persistDir, sessionID);
+      await ctx.session!.synthetic({
+        sessionID,
+        text:
+          count === 0
+            ? "No `/learn-about` briefings were loaded in this session."
+            : `Cleared ${count} \`/learn-about\` briefing${count === 1 ? "" : "s"} from this session.`
+      });
+      return;
+    }
+    if (entries.size === 0) {
+      await ctx.session!.synthetic({
+        sessionID,
+        text: "No `/learn-about` briefings are loaded in this session."
+      });
+      return;
+    }
+    const lines = ["Loaded `/learn-about` briefings:"];
+    for (const [target, text] of entries) {
+      lines.push(`- \`${target}\` (${formatSize(text)})`);
+    }
+    await ctx.session!.synthetic({ sessionID, text: lines.join("\n") });
+  }
+
   await ctx.command.transform((editor) => {
     editor.add({
       name: "learn-about",
-      description: "Load or distill reference documentation into context",
+      description: "Load, list, or clear reference documentation in context",
       execute: async ({ sessionID, prompt }) => {
         let cwd: string | undefined;
         try {
@@ -252,6 +299,11 @@ export async function setup(
           cwd = undefined;
         }
         const request = (prompt.text ?? "").trim();
+        const action = request.toLowerCase();
+        if (action === "clear" || action === "loaded") {
+          await handleLifecycle(sessionID, action);
+          return;
+        }
         const result = await runBrief(request, cwd);
         if (result.status === "ok") {
           const sysText = result.system_context ?? result.briefing ?? "";
