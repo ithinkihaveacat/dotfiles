@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+# Tests: skills/agent-tools/tests/test-attest
+"""Bind cold-review attestation receipts to exact Git working-tree digests."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, NoReturn
+
+PROG = "attest"
+DEFAULT_TTL = 900
+DEFAULT_ISSUER = "cold-subagent"
+
+
+class AttestError(Exception):
+    """A failure reported as one line on stderr, exit status 1."""
+
+
+# --- Store -------------------------------------------------------------------
+
+
+def state_dir() -> Path:
+    if override := os.environ.get("ATTEST_STATE_DIR"):
+        return Path(override).expanduser()
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "attest"
+
+
+def ledger_path() -> Path:
+    return state_dir() / "ledger.jsonl"
+
+
+def write_hint(path: Path, err: OSError) -> AttestError:
+    return AttestError(
+        f"cannot write {path}: {err.strerror or err}; "
+        "run outside the sandbox or set ATTEST_STATE_DIR to a writable directory"
+    )
+
+
+def load_records() -> list[dict[str, Any]]:
+    """Read the ledger without taking the lock (safe on read-only mounts)."""
+    path = ledger_path()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except OSError as err:
+        raise AttestError(f"cannot read {path}: {err.strerror or err}") from err
+    records: list[dict[str, Any]] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+            if isinstance(item, dict):
+                records.append(item)
+        except json.JSONDecodeError:
+            print(
+                f"{PROG}: warning: {path}:{lineno}: skipping bad line", file=sys.stderr
+            )
+    return records
+
+
+@contextlib.contextmanager
+def locked_records():
+    """Yield the ledger under an exclusive lock and save atomically."""
+    directory = state_dir()
+    path = ledger_path()
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        lock = open(directory / "ledger.jsonl.lock", "a")  # noqa: SIM115
+    except OSError as err:
+        raise write_hint(directory, err) from err
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        records = load_records()
+        yield records
+        try:
+            fd, tmp = tempfile.mkstemp(dir=directory, prefix=".ledger.", suffix=".tmp")
+        except OSError as err:
+            raise write_hint(directory, err) from err
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                for rec in records:
+                    out.write(json.dumps(rec, ensure_ascii=False, sort_keys=True))
+                    out.write("\n")
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, path)
+        except BaseException as err:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            if isinstance(err, OSError):
+                raise write_hint(path, err) from err
+            raise
+
+
+# --- Git Working-Tree Fingerprinting -----------------------------------------
+
+
+def _run_git(
+    repo: Path, args: list[str], *, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    except FileNotFoundError as err:
+        raise AttestError("git not found on PATH") from err
+
+
+def compute_tree_subject(repo: Path) -> tuple[str, Path, str | None]:
+    """Snapshot staged, unstaged, and untracked non-ignored files via a temp index."""
+    resolved = repo.expanduser().resolve()
+    if not resolved.exists():
+        raise AttestError(f"repository path does not exist: {resolved}")
+    top = _run_git(resolved, ["rev-parse", "--show-toplevel"])
+    if top.returncode != 0:
+        detail = top.stderr.strip() or "not a git repository"
+        raise AttestError(f"{resolved}: {detail}")
+    toplevel = Path(top.stdout.strip())
+    idx_proc = _run_git(toplevel, ["rev-parse", "--git-path", "index"])
+    if idx_proc.returncode != 0:
+        raise AttestError(
+            f"{toplevel}: cannot locate git index: {idx_proc.stderr.strip()}"
+        )
+    index_path = Path(idx_proc.stdout.strip())
+    if not index_path.is_absolute():
+        index_path = toplevel / index_path
+    head_proc = _run_git(toplevel, ["rev-parse", "--verify", "HEAD"])
+    head = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+    with tempfile.TemporaryDirectory(prefix="attest-tree-") as tmpdir:
+        tmp_index = Path(tmpdir) / "index"
+        if index_path.is_file():
+            shutil.copy2(index_path, tmp_index)
+        env = {**os.environ, "GIT_INDEX_FILE": str(tmp_index)}
+        add_proc = _run_git(toplevel, ["add", "-A"], env=env)
+        if add_proc.returncode != 0:
+            raise AttestError(
+                f"{toplevel}: git add -A failed: {add_proc.stderr.strip()}"
+            )
+        tree_proc = _run_git(toplevel, ["write-tree"], env=env)
+        if tree_proc.returncode != 0:
+            raise AttestError(
+                f"{toplevel}: git write-tree failed: {tree_proc.stderr.strip()}"
+            )
+        tree_sha = tree_proc.stdout.strip()
+    return f"git-tree:{tree_sha}", toplevel, head
+
+
+# --- Helpers -----------------------------------------------------------------
+
+
+def _now_utc() -> str:
+    return _format_iso_utc(datetime.now(UTC))
+
+
+def _format_iso_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _parse_iso_utc(raw: str) -> datetime:
+    return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+
+
+def _is_expired(record: dict[str, Any], *, at: datetime | None = None) -> bool:
+    expires_raw = record.get("expires_at")
+    if not isinstance(expires_raw, str):
+        return True
+    try:
+        return (at or datetime.now(UTC)) >= _parse_iso_utc(expires_raw)
+    except ValueError:
+        return True
+
+
+def effective_ttl(override: int | None = None) -> int:
+    if override is not None:
+        return override
+    if (env := os.environ.get("ATTEST_TTL")) is not None:
+        if not env.isdigit() or int(env) < 1:
+            raise AttestError(f"ATTEST_TTL must be a positive integer, got {env!r}")
+        return int(env)
+    return DEFAULT_TTL
+
+
+def parse_vars(raw_vars: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in raw_vars or []:
+        if "=" not in item:
+            raise AttestError(f"--var must be KEY=VALUE, got {item!r}")
+        key, value = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise AttestError(f"--var key must not be empty: {item!r}")
+        out[key] = value
+    return out
+
+
+def read_rubric(path: Path) -> tuple[str, str, Path]:
+    resolved = path.expanduser().resolve()
+    try:
+        data = resolved.read_bytes()
+    except OSError as err:
+        raise AttestError(
+            f"cannot read rubric {resolved}: {err.strerror or err}"
+        ) from err
+    digest = hashlib.sha256(data).hexdigest()[:16]
+    return data.decode("utf-8"), f"sha256:{digest}", resolved
+
+
+def emit_json(value: Any) -> None:
+    json.dump(value, sys.stdout, ensure_ascii=False, indent=2)
+    sys.stdout.write("\n")
+
+
+def evaluate_predicate(predicate: str, repo: Path) -> dict[str, Any]:
+    live_subject, toplevel, head = compute_tree_subject(repo)
+    records = [r for r in load_records() if r.get("predicate") == predicate]
+    now_dt = datetime.now(UTC)
+    matching = [r for r in records if r.get("subject") == live_subject]
+    recorded = [r for r in matching if r.get("status") in ("pass", "fail")]
+    latest: dict[str, Any] | None
+    if not records:
+        state = "missing"
+        latest = None
+    elif recorded:
+        latest = recorded[-1]
+        if latest["status"] == "pass":
+            state = "expired" if _is_expired(latest, at=now_dt) else "pass"
+        else:
+            state = "fail"
+    elif matching:
+        latest = matching[-1]
+        state = "expired" if _is_expired(latest, at=now_dt) else "pending"
+    else:
+        latest = records[-1]
+        state = "stale"
+    return {
+        "status": state,
+        "predicate": predicate,
+        "subject": live_subject,
+        "repo": str(toplevel),
+        "head": head,
+        "latest": latest,
+        "attempts": records,
+    }
+
+
+def render_fetch_prompt(record: dict[str, Any], rubric_text: str) -> str:
+    ev = record["evidence"]
+    repo = ev["repo"]
+    nonce = record["nonce"]
+    subject = record["subject"]
+    predicate = record["predicate"]
+    variables: dict[str, str] = ev.get("vars") or {}
+
+    rendered_rubric = rubric_text
+    substitutions = {
+        "nonce": nonce,
+        "subject": subject,
+        "predicate": predicate,
+        "repo": repo,
+        "expires_at": record["expires_at"],
+        **variables,
+    }
+    for key, val in substitutions.items():
+        rendered_rubric = rendered_rubric.replace(f"{{{{{key}}}}}", val)
+
+    lines = [
+        f"# Cold Review Attestation (`{predicate}`)",
+        "",
+        (
+            "You are an independent, read-only reviewer. Do not edit any files "
+            "in the repository. Inspect the live working tree against the rubric "
+            "below and record an honest pass or fail verdict."
+        ),
+        "",
+        "## Target",
+        "",
+        f"- **Nonce**: `{nonce}`",
+        f"- **Predicate**: `{predicate}`",
+        f"- **Subject**: `{subject}`",
+        f"- **Repository**: `{repo}`",
+        f"- **Rubric**: `{ev['rubric_path']}` (`{record['rubric_version']}`)",
+        f"- **Expires at**: `{record['expires_at']}`",
+    ]
+    if variables:
+        lines += ["", "## Context", ""]
+        for key, val in sorted(variables.items()):
+            lines.append(f"- **{key}**: `{val}`")
+    lines += [
+        "",
+        "## Rubric",
+        "",
+        rendered_rubric.rstrip(),
+        "",
+        "## Record Your Verdict",
+        "",
+        "Run exactly one of the commands below (do not modify any files):",
+        "",
+        "If the target passes all checks:",
+        (
+            f"```bash\nattest record --nonce {nonce} --subject {subject} "
+            '--status pass --summary "<concise verification summary>"\n```'
+        ),
+        "",
+        "If any check fails (repeat `--blocker` for each concrete defect):",
+        (
+            f"```bash\nattest record --nonce {nonce} --subject {subject} "
+            '--status fail --summary "<concise failure summary>" '
+            '--blocker "<specific defect>"\n```'
+        ),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+# --- Commands ----------------------------------------------------------------
+
+
+def cmd_subject(args: argparse.Namespace) -> int:
+    subject, toplevel, head = compute_tree_subject(Path(args.repo))
+    if args.json:
+        emit_json({"subject": subject, "repo": str(toplevel), "head": head})
+    else:
+        print(subject)
+    return 0
+
+
+def cmd_challenge(args: argparse.Namespace) -> int:
+    predicate = args.predicate.strip()
+    if not predicate:
+        raise AttestError("--predicate must not be empty")
+    _, rubric_version, rubric_path = read_rubric(Path(args.rubric))
+    variables = parse_vars(args.var)
+    ttl = effective_ttl(args.ttl)
+    subject, toplevel, head = compute_tree_subject(Path(args.repo))
+    created = datetime.now(UTC)
+    expires = created + timedelta(seconds=ttl)
+    nonce = f"att-{secrets.token_hex(12)}"
+    record: dict[str, Any] = {
+        "version": 1,
+        "nonce": nonce,
+        "subject": subject,
+        "predicate": predicate,
+        "rubric_version": rubric_version,
+        "issuer": args.issuer,
+        "status": "pending",
+        "summary": None,
+        "blockers": [],
+        "evidence": {
+            "repo": str(toplevel),
+            "head": head,
+            "rubric_path": str(rubric_path),
+            "vars": variables,
+        },
+        "created_at": _format_iso_utc(created),
+        "expires_at": _format_iso_utc(expires),
+        "recorded_at": None,
+    }
+    with locked_records() as records:
+        records.append(record)
+    fetch_cmd = f"attest fetch --nonce {nonce}"
+    if args.json:
+        emit_json({**record, "fetch_command": fetch_cmd})
+    else:
+        print(f"nonce      {nonce}")
+        print(f"predicate  {predicate}")
+        print(f"subject    {subject}")
+        print(f"repo       {toplevel}")
+        print(f"expires_at {record['expires_at']}")
+        print(f"next       {fetch_cmd}")
+    return 0
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    records = load_records()
+    record = next((r for r in records if r.get("nonce") == args.nonce), None)
+    if record is None:
+        raise AttestError(f"unknown nonce: {args.nonce}")
+    if record.get("status") != "pending":
+        raise AttestError(
+            f"nonce {args.nonce} already recorded as {record.get('status')}"
+        )
+    if _is_expired(record):
+        raise AttestError(f"nonce {args.nonce} expired at {record.get('expires_at')}")
+    ev = record.get("evidence") or {}
+    repo_raw = ev.get("repo")
+    rubric_raw = ev.get("rubric_path")
+    if not repo_raw or not rubric_raw:
+        raise AttestError(
+            f"nonce {args.nonce} has no rubric_path (created by a domain-specific tool)"
+        )
+    live_subject, _, _ = compute_tree_subject(Path(repo_raw))
+    if live_subject != record["subject"]:
+        raise AttestError(
+            f"working tree changed since challenge {args.nonce} "
+            f"(expected {record['subject']}, got {live_subject}); "
+            "request a new challenge"
+        )
+    rubric_text, current_version, _ = read_rubric(Path(rubric_raw))
+    if current_version != record.get("rubric_version"):
+        raise AttestError(
+            f"rubric {rubric_raw} changed since challenge {args.nonce} "
+            f"(expected {record.get('rubric_version')}, got {current_version}); "
+            "request a new challenge"
+        )
+    prompt = render_fetch_prompt(record, rubric_text)
+    if args.json:
+        emit_json({**record, "prompt": prompt})
+    else:
+        sys.stdout.write(prompt)
+    return 0
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    blockers = [b.strip() for b in (args.blocker or []) if b.strip()]
+    summary = (args.summary or "").strip()
+    if args.status == "pass" and not summary:
+        raise AttestError("--summary is required when recording pass")
+    if args.status == "fail":
+        if not summary and not blockers:
+            raise AttestError("--summary or --blocker is required when recording fail")
+        if not summary:
+            summary = blockers[0]
+    with locked_records() as records:
+        record = next((r for r in records if r.get("nonce") == args.nonce), None)
+        if record is None:
+            raise AttestError(f"unknown nonce: {args.nonce}")
+        if record.get("status") != "pending":
+            raise AttestError(
+                f"nonce {args.nonce} already recorded as {record.get('status')}"
+            )
+        if _is_expired(record):
+            raise AttestError(
+                f"nonce {args.nonce} expired at {record.get('expires_at')}"
+            )
+        if args.subject != record.get("subject"):
+            raise AttestError(
+                f"subject mismatch for {args.nonce}: "
+                f"expected {record.get('subject')}, got {args.subject}"
+            )
+        repo_raw = (record.get("evidence") or {}).get("repo")
+        if repo_raw:
+            live_subject, _, _ = compute_tree_subject(Path(repo_raw))
+            if live_subject != record["subject"]:
+                raise AttestError(
+                    f"working tree changed during review "
+                    f"(expected {record['subject']}, got {live_subject}); "
+                    "request a new challenge"
+                )
+        record["status"] = args.status
+        record["summary"] = summary
+        record["blockers"] = blockers
+        if args.issuer is not None:
+            record["issuer"] = args.issuer
+        record["recorded_at"] = _now_utc()
+        updated = dict(record)
+    if args.json:
+        emit_json(updated)
+    else:
+        print(
+            f"recorded {updated['status']} for {updated['predicate']} "
+            f"({updated['subject']})",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def _print_status(ev: dict[str, Any]) -> None:
+    print(f"status     {ev['status']}")
+    print(f"predicate  {ev['predicate']}")
+    print(f"subject    {ev['subject']}")
+    print(f"repo       {ev['repo']}")
+    print(f"attempts   {len(ev['attempts'])}")
+    if latest := ev["latest"]:
+        print(f"latest     {latest['nonce']} ({latest['status']})")
+        if latest.get("subject") != ev["subject"]:
+            print(f"attested   {latest['subject']}")
+        if latest.get("summary"):
+            print(f"summary    {latest['summary']}")
+        for blocker in latest.get("blockers") or []:
+            print(f"blocker    {blocker}")
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    ev = evaluate_predicate(args.predicate, Path(args.repo))
+    if args.json:
+        emit_json(ev)
+    else:
+        _print_status(ev)
+    return 0
+
+
+def cmd_require(args: argparse.Namespace) -> int:
+    ev = evaluate_predicate(args.predicate, Path(args.repo))
+    state = ev["status"]
+    if state == "pass":
+        if args.json:
+            emit_json(ev)
+        else:
+            _print_status(ev)
+        return 0
+    latest = ev["latest"]
+    if state == "missing":
+        raise AttestError(f"no attestation for {ev['predicate']} on {ev['subject']}")
+    if state == "pending":
+        raise AttestError(
+            f"challenge {latest['nonce']} for {ev['predicate']} is still pending"
+        )
+    if state == "expired":
+        raise AttestError(
+            f"attestation for {ev['predicate']} expired at {latest['expires_at']}"
+        )
+    if state == "fail":
+        blockers = latest.get("blockers") or []
+        detail = (
+            "; ".join(blockers) if blockers else (latest.get("summary") or "failed")
+        )
+        raise AttestError(f"latest attestation for {ev['predicate']} failed ({detail})")
+    raise AttestError(
+        f"attestation for {ev['predicate']} is stale "
+        f"(working tree is {ev['subject']}, last attested {latest['subject']} "
+        f"[{latest['status']}])"
+    )
+
+
+# --- Entry point -------------------------------------------------------------
+
+EPILOG = """\
+Examples:
+  # Snapshot the working tree and issue a short-lived nonce for a skill rubric
+  attest challenge --predicate complexity-audit:pass3 \\
+      --rubric skills/agent-review/references/rubrics/complexity-pass3.md \\
+      --repo /tmp/scratch-copy --var base_ref=origin/main
+
+  # Cold reviewer fetches the untrimmed brief and records its verdict
+  attest fetch --nonce att-0123456789abcdef01234567
+  attest record --nonce att-0123456789abcdef01234567 \\
+      --subject git-tree:<sha> --status pass --summary "Verified correctness"
+
+  # Inspect or enforce against the live working tree
+  attest status --predicate complexity-audit:pass3 --repo /tmp/scratch-copy
+  attest require --predicate complexity-audit:pass3 --repo /tmp/scratch-copy
+
+Receipts live in $ATTEST_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/attest.
+Reads never take the ledger lock, so subject, status, require and fetch work
+from a read-only sandbox. Tree hashing uses a temporary GIT_INDEX_FILE and
+never modifies .git/index.
+
+Environment:
+  ATTEST_STATE_DIR  Directory holding ledger.jsonl.
+  ATTEST_TTL        Default challenge lifetime in seconds (default: 900).
+"""
+
+
+def positive_int(raw: str) -> int:
+    if not raw.isdigit() or int(raw) < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return int(raw)
+
+
+class Parser(argparse.ArgumentParser):
+    """Exits 1 on a usage error, as every tool in this repository does."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(
+            1,
+            f"{self.prog}: {message}\nTry '{self.prog} --help' for more information.\n",
+        )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = Parser(
+        prog=PROG,
+        description="Bind cold-review attestation receipts to exact Git "
+        "working-tree digests.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    def command(name: str, help_text: str) -> argparse.ArgumentParser:
+        return sub.add_parser(name, help=help_text, description=help_text)
+
+    subj = command("subject", "Print the live working-tree digest (git-tree:<sha>)")
+    subj.add_argument(
+        "--repo", default=".", metavar="DIR", help="repository to snapshot (default: .)"
+    )
+    subj.add_argument("--json", action="store_true", help="print JSON")
+
+    ch = command(
+        "challenge",
+        "Snapshot the working tree and issue a short-lived review nonce",
+    )
+    ch.add_argument(
+        "--predicate",
+        required=True,
+        metavar="NAME",
+        help="predicate identifier (e.g. complexity-audit:pass3)",
+    )
+    ch.add_argument(
+        "--rubric",
+        required=True,
+        metavar="FILE",
+        help="skill-owned Markdown rubric file to serve on fetch",
+    )
+    ch.add_argument(
+        "--repo", default=".", metavar="DIR", help="repository to snapshot (default: .)"
+    )
+    ch.add_argument(
+        "--var",
+        action="append",
+        metavar="KEY=VAL",
+        help="template/context variable for the rubric (repeatable)",
+    )
+    ch.add_argument(
+        "--ttl",
+        type=positive_int,
+        metavar="SECONDS",
+        help=f"challenge lifetime in seconds (default: {DEFAULT_TTL})",
+    )
+    ch.add_argument(
+        "--issuer",
+        default=DEFAULT_ISSUER,
+        metavar="NAME",
+        help=f"expected issuer label (default: {DEFAULT_ISSUER})",
+    )
+    ch.add_argument("--json", action="store_true", help="print JSON")
+
+    ft = command("fetch", "Print the untrimmed review brief for a challenge nonce")
+    ft.add_argument("--nonce", required=True, metavar="TOKEN", help="challenge nonce")
+    ft.add_argument("--json", action="store_true", help="print JSON")
+
+    rec = command("record", "Record a pass or fail verdict for a challenge nonce")
+    rec.add_argument("--nonce", required=True, metavar="TOKEN", help="challenge nonce")
+    rec.add_argument(
+        "--subject",
+        required=True,
+        metavar="HASH",
+        help="tree digest printed by fetch (git-tree:<sha>)",
+    )
+    rec.add_argument(
+        "--status", required=True, choices=("pass", "fail"), help="review verdict"
+    )
+    rec.add_argument("--summary", help="concise summary of the review outcome")
+    rec.add_argument(
+        "--blocker",
+        action="append",
+        metavar="TEXT",
+        help="concrete defect blocking pass (repeatable)",
+    )
+    rec.add_argument("--issuer", metavar="NAME", help="override issuer label")
+    rec.add_argument("--json", action="store_true", help="print JSON")
+
+    for name, help_text in (
+        ("status", "Show attestation state for a predicate against the live tree"),
+        ("require", "Exit 0 if a non-expired pass matches the live tree, else exit 1"),
+    ):
+        p = command(name, help_text)
+        p.add_argument(
+            "--predicate", required=True, metavar="NAME", help="predicate identifier"
+        )
+        p.add_argument(
+            "--repo",
+            default=".",
+            metavar="DIR",
+            help="repository to inspect (default: .)",
+        )
+        p.add_argument("--json", action="store_true", help="print JSON")
+
+    return parser
+
+
+HANDLERS = {
+    "subject": cmd_subject,
+    "challenge": cmd_challenge,
+    "fetch": cmd_fetch,
+    "record": cmd_record,
+    "status": cmd_status,
+    "require": cmd_require,
+}
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.command is None:
+        parser.print_help()
+        return 0
+    try:
+        return HANDLERS[args.command](args)
+    except AttestError as err:
+        print(f"{PROG} {args.command}: {err}", file=sys.stderr)
+        return 1
+
+
+def sigterm_handler(signum: int, frame: Any) -> NoReturn:
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, sigterm_handler)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+        sys.exit(130)
+    except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        sys.exit(141)

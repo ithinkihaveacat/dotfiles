@@ -3,9 +3,10 @@ name: agent-tools
 description: >-
   CLI AI tools for Gemini-backed research (oracle, scout, emerson), multi-file
   repo editing (caxton), image and screenshot analysis, smart cropping, receipt
-  extraction (pacioli), boolean text checks (satisfies), GitHub and doc context
-  fetchers, Android UI automation (popper), and Markdown cleanup. Use when
-  running these tools or choosing between them.
+  extraction (pacioli), boolean text checks (satisfies), cold-review working-tree
+  attestation (attest), GitHub and doc context fetchers, Android UI automation
+  (popper), and Markdown cleanup. Use when running these tools or choosing
+  between them.
 compatibility: >-
   Requires curl, jq, and uv. Image tools also need base64 and magick
   (ImageMagick). Gemini tools need GEMINI_API_KEY and network access to
@@ -61,6 +62,10 @@ whole file.
 
 ### Checks, Extraction, and Benchmarks
 
+- **`attest`** — Binds cold-review attestation receipts to exact Git
+  working-tree digests (`subject`, `challenge`, `fetch`, `record`, `status`,
+  `require`) without mutating `.git/index`.
+  `attest challenge --predicate NAME --rubric FILE --repo DIR`
 - **`satisfies`** — Boolean check on `stdin`; exit code is the answer (`0` true,
   `1` false). `satisfies "CONDITION" < file.txt`
 - **`pacioli`** — Extracts a structured purchase record from a receipt email.
