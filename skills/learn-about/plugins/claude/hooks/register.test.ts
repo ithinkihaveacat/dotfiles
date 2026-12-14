@@ -84,26 +84,6 @@ test("a loaded briefing reaches the model as hidden command context", async ($, 
   expect(ran.context).toEqual([SYSTEM_CONTEXT]);
 });
 
-test("loaded and clear manage briefings without running context", async ($, on) => {
-  const stub = stubContext(on, OK);
-  const empty = await learnAbout($, "loaded");
-  expect(empty.text).toContain("No `/learn-about` briefings are loaded");
-
-  await learnAbout($, "./doc");
-  const listed = await learnAbout($, "LOADED");
-  expect(listed.text).toContain("- `./doc` (");
-
-  const cleared = await learnAbout($, "clear");
-  expect(cleared.text).toContain("Cleared 1 `/learn-about` briefing from");
-  expect(cleared.context?.[0]).toContain(
-    "cleared the `/learn-about` briefings for `./doc`"
-  );
-
-  const after = await learnAbout($, "loaded");
-  expect(after.text).toContain("No `/learn-about` briefings are loaded");
-  expect(stub.calls.length).toBe(1);
-});
-
 test("compaction right after a load treats the briefing like any message", async ($, on) => {
   stubContext(on, OK);
   const session = mock.session(on);

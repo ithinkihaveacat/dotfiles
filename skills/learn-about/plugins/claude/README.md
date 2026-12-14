@@ -19,10 +19,7 @@ next compaction. Instead:
   it. To recover detail, the model re-reads the saved bundle named in the
   briefing, or the user runs `/learn-about` again.
 - **Subagents:** they never see the briefings; pass what they need in the task.
-
-`/learn-about loaded` lists the briefings loaded in this session, and
-`/learn-about clear` forgets them and tells the model to stop treating them as
-loaded. Both run before `context`, so neither word can be routed to a topic.
+- **State:** none; the conversation is the only record of what was loaded.
 
 ## Install
 
@@ -65,7 +62,5 @@ In a live session (with `--plugin-dir` or installed at user scope):
 
 - **Hooks modules off:** `--bare` and a managed `disableAllHooks` run no hooks
   modules; the regular `learn-about` skill workflow applies there.
-- **Clearing:** `/learn-about clear` cannot remove messages already sent; they
-  stay in the conversation until it is compacted or cleared.
 - **Plugin API version:** Uses the function-hooks API (Claude Code 2.1.299+,
   same as `skills/agent-config/plugins/andon/claude`).
