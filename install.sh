@@ -2491,7 +2491,7 @@ function feature_agents {
       xmkdir "$HOME/.codex"
       link_agent_file "$agents_context" "$HOME/.codex/AGENTS.md"
     fi
-    if exists agy; then
+    if exists agy || exists jetski; then
       xmkdir "$HOME/.gemini"
       link_agent_file "$agents_context" "$HOME/.gemini/GEMINI.md"
     fi
@@ -2505,7 +2505,7 @@ function feature_agents {
     fi
   fi
 
-  if exists agy; then
+  if exists agy || exists jetski; then
     xmkdir "$HOME/.gemini/config"
     link_agent_path "etc/agents/agy/hooks.json" "$HOME/.gemini/config/hooks.json"
     link_agent_path "etc/agents/agy/hooks" "$HOME/.gemini/config/hooks"
