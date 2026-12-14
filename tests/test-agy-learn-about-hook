@@ -16,7 +16,7 @@ fi
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-echo "1..15"
+echo "1..22"
 
 diag() {
   while IFS= read -r line; do
@@ -350,4 +350,249 @@ if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about gemini-ap
   fi
 else
   echo "not ok 15 - offline fail-open exited non-zero"
+fi
+
+# Helper to wrap a briefing in Antigravity's transcript SYSTEM_MESSAGE envelope
+write_transcript() {
+  local dir=$1
+  mkdir -p "$dir"
+  cat >"$dir/transcript.jsonl"
+  cp "$dir/transcript.jsonl" "$dir/transcript_full.jsonl"
+}
+
+# Test 16: Rule 2 - unread briefing compacted before answered turn is re-added whole
+T16_DIR="$WORK/t16"
+write_transcript "$T16_DIR" <<'JSONL'
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"READY"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"READY"}
+{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"/learn-about ./canary"}
+{"step_index":3,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\nLoaded authoritative reference context for `./canary` (Local Directory: ./canary).\n\nUNIQUE-CODEWORD-991\n</SYSTEM_MESSAGE>"}
+{"step_index":4,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","content":"# Resuming from a compaction\nSummary omitting details."}
+JSONL
+# Simulate truncated compact transcript.jsonl vs full transcript_full.jsonl
+python3 - "$T16_DIR/transcript.jsonl" <<'PY'
+import json, sys
+p = sys.argv[1]
+rows = [json.loads(l) for l in open(p, encoding="utf-8")]
+rows[3]["content"] = rows[3]["content"].replace("UNIQUE-CODEWORD-991", "[truncated]")
+rows[3]["truncated_fields"] = ["content"]
+with open(p, "w", encoding="utf-8") as f:
+    for r in rows:
+        f.write(json.dumps(r) + "\n")
+PY
+
+PAYLOAD16=$(jq -n --arg tp "$T16_DIR/transcript.jsonl" '{
+  invocationNum: 0,
+  lastUserInput: "What is the codeword?",
+  cwd: "/tmp",
+  transcriptPath: $tp,
+  artifactDirectoryPath: "/home/user/.gemini/antigravity/brain/t16"
+}')
+if OUT=$(printf '%s' "$PAYLOAD16" | "$HOOK"); then
+  # shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
+  if printf '%s\n' "$OUT" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert set(d.keys()) == {"injectSteps"}, d.keys()
+msg = d["injectSteps"][0]["systemMessage"]["systemMessage"]
+assert msg.startswith("Reference context loaded by `/learn-about` just before this compaction"), msg
+assert "UNIQUE-CODEWORD-991" in msg, msg
+assert "<SYSTEM_MESSAGE>" not in msg, msg
+assert "metadata" not in d["injectSteps"][0]["systemMessage"], d
+'; then
+    echo "ok 16 - unread briefing compacted before answered turn is re-added whole from transcript_full"
+  else
+    echo "not ok 16 - post-compaction re-add output failed validation"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 16 - post-compaction re-add exited non-zero"
+fi
+
+# Test 17: Tool-only and errored model steps do not count as an answered turn
+T17_DIR="$WORK/t17"
+write_transcript "$T17_DIR" <<'JSONL'
+{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\nLoaded authoritative reference context for `skills` (Agent skills).\n\nSKILLS-SECRET-77\n</SYSTEM_MESSAGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Working on it...","tool_calls":[{"name":"read_file"}]}
+{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"ERROR","content":"API failure"}
+{"step_index":3,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","content":"# Resuming from a compaction"}
+JSONL
+PAYLOAD17=$(jq -n --arg tp "$T17_DIR/transcript.jsonl" '{
+  invocationNum: 0,
+  lastUserInput: "Try again",
+  cwd: "/tmp",
+  transcriptPath: $tp,
+  artifactDirectoryPath: "/home/user/.gemini/antigravity/brain/t17"
+}')
+if OUT=$(printf '%s' "$PAYLOAD17" | "$HOOK"); then
+  if printf '%s\n' "$OUT" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+msg = d["injectSteps"][0]["systemMessage"]["systemMessage"]
+assert "SKILLS-SECRET-77" in msg, msg
+'; then
+    echo "ok 17 - tool-call and errored model steps do not mark briefing as read"
+  else
+    echo "not ok 17 - interrupted/tool-only turn unexpectedly cleared unread state"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 17 - interrupted/tool-only test exited non-zero"
+fi
+
+# Test 18: Already re-added briefing is not duplicated, but a second compaction re-adds cleanly
+T18_DIR="$WORK/t18"
+write_transcript "$T18_DIR" <<'JSONL'
+{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\nLoaded authoritative reference context for `mcp` (MCP spec).\n\nMCP-TOKEN-55\n</SYSTEM_MESSAGE>"}
+{"step_index":1,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","content":"# First compaction"}
+{"step_index":2,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\nReference context loaded by `/learn-about` just before this compaction, re-added so it is read whole:\n\nLoaded authoritative reference context for `mcp` (MCP spec).\n\nMCP-TOKEN-55\n</SYSTEM_MESSAGE>"}
+JSONL
+PAYLOAD18=$(jq -n --arg tp "$T18_DIR/transcript.jsonl" '{
+  invocationNum: 0,
+  lastUserInput: "Retry after interrupt",
+  cwd: "/tmp",
+  transcriptPath: $tp,
+  artifactDirectoryPath: "/home/user/.gemini/antigravity/brain/t18"
+}')
+OUT18_NOOP=$(printf '%s' "$PAYLOAD18" | "$HOOK")
+printf '%s\n' '{"step_index":3,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","content":"# Second compaction"}' >>"$T18_DIR/transcript.jsonl"
+cp "$T18_DIR/transcript.jsonl" "$T18_DIR/transcript_full.jsonl"
+OUT18_SECOND=$(printf '%s' "$PAYLOAD18" | "$HOOK")
+# shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
+if [[ -z "$OUT18_NOOP" ]] && printf '%s\n' "$OUT18_SECOND" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+msg = d["injectSteps"][0]["systemMessage"]["systemMessage"]
+assert "MCP-TOKEN-55" in msg, msg
+assert msg.count("re-added so it is read whole:") == 1, msg
+'; then
+  echo "ok 18 - re-add is idempotent after one checkpoint and re-adds cleanly after a second"
+else
+  echo "not ok 18 - double-compaction idempotency failed"
+  diag "NOOP: $OUT18_NOOP"
+  diag "SECOND: $OUT18_SECOND"
+fi
+
+# Test 19: Rule 3 - answered main turn before compaction prevents re-injection
+T19_DIR="$WORK/t19"
+write_transcript "$T19_DIR" <<'JSONL'
+{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\nLoaded authoritative reference context for `./canary` (Canary).\n\nCODE-123\n</SYSTEM_MESSAGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"CODE-123"}
+{"step_index":2,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","content":"# Resuming from a compaction"}
+JSONL
+PAYLOAD19=$(jq -n --arg tp "$T19_DIR/transcript.jsonl" '{
+  invocationNum: 0,
+  lastUserInput: "Ask again after compaction",
+  cwd: "/tmp",
+  transcriptPath: $tp,
+  artifactDirectoryPath: "/home/user/.gemini/antigravity/brain/t19"
+}')
+if OUT=$(printf '%s' "$PAYLOAD19" | "$HOOK"); then
+  if [[ -z "$OUT" ]]; then
+    echo "ok 19 - briefing read by an answered main turn is not re-injected after compaction"
+  else
+    echo "not ok 19 - read briefing was unexpectedly re-injected after compaction"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 19 - read-then-compact check exited non-zero"
+fi
+
+# Test 20: Rule 4 - subagent never receives post-compaction re-injection
+PAYLOAD20=$(jq -n --arg tp "$T16_DIR/transcript.jsonl" '{
+  invocationNum: 0,
+  parentConversationId: "parent-123",
+  lastUserInput: "Subagent task",
+  cwd: "/tmp",
+  transcriptPath: $tp,
+  artifactDirectoryPath: "/home/user/.gemini/antigravity/brain/sub"
+}')
+if OUT=$(printf '%s' "$PAYLOAD20" | "$HOOK"); then
+  if [[ -z "$OUT" ]]; then
+    echo "ok 20 - subagent does not receive post-compaction briefing re-injection"
+  else
+    echo "not ok 20 - subagent unexpectedly received re-injection"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 20 - subagent re-injection check exited non-zero"
+fi
+
+# Test 21: Rule 6 - /learn-about loaded lists session briefings before context runs
+FAIL_CTX="$WORK/fail-context"
+printf '#!/usr/bin/env bash\necho "context should not run" >&2\nexit 99\n' >"$FAIL_CTX"
+chmod +x "$FAIL_CTX"
+PAYLOAD21=$(jq -n --arg tp "$T16_DIR/transcript.jsonl" '{
+  invocationNum: 0,
+  lastUserInput: "/learn-about loaded",
+  cwd: "/tmp",
+  transcriptPath: $tp,
+  artifactDirectoryPath: "/home/user/.gemini/antigravity/brain/t16"
+}')
+if OUT=$(printf '%s' "$PAYLOAD21" | CONTEXT_BIN="$FAIL_CTX" "$HOOK"); then
+  # shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
+  if printf '%s\n' "$OUT" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["terminationBehavior"] == "terminate", d
+step = d["injectSteps"][0]["systemMessage"]
+assert step["systemMessage"] == "", step
+md = step["metadata"]["user_markdown"]
+assert "`./canary`" in md and "Loaded `/learn-about` briefings:" in md, md
+'; then
+    echo "ok 21 - /learn-about loaded lists briefings from transcript without calling context"
+  else
+    echo "not ok 21 - /learn-about loaded output failed validation"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 21 - /learn-about loaded exited non-zero"
+fi
+
+# Test 22: Rule 6 - /learn-about clear tells model to stop treating briefings as loaded and blocks re-add
+PAYLOAD22=$(jq -n --arg tp "$T16_DIR/transcript.jsonl" '{
+  invocationNum: 0,
+  lastUserInput: "/learn-about clear",
+  cwd: "/tmp",
+  transcriptPath: $tp,
+  artifactDirectoryPath: "/home/user/.gemini/antigravity/brain/t16"
+}')
+if OUT_CLR=$(printf '%s' "$PAYLOAD22" | CONTEXT_BIN="$FAIL_CTX" "$HOOK"); then
+  # Append the clear systemMessage step and another checkpoint, then verify no re-add and empty loaded
+  CLR_SYS=$(printf '%s' "$OUT_CLR" | jq -r '.injectSteps[0].systemMessage.systemMessage')
+  python3 - "$T16_DIR" "$CLR_SYS" <<'PY'
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+msg = sys.argv[2]
+for name in ("transcript.jsonl", "transcript_full.jsonl"):
+    with (d / name).open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"step_index": 5, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": f"<SYSTEM_MESSAGE>\n{msg}\n</SYSTEM_MESSAGE>"}) + "\n")
+        f.write(json.dumps({"step_index": 6, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "# Post-clear compaction"}) + "\n")
+PY
+  OUT_AFTER_ASK=$(printf '%s' "$PAYLOAD16" | "$HOOK")
+  OUT_AFTER_LOADED=$(printf '%s' "$PAYLOAD21" | CONTEXT_BIN="$FAIL_CTX" "$HOOK")
+  # shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
+  if [[ -z "$OUT_AFTER_ASK" ]] &&
+    printf '%s\n%s\n' "$OUT_CLR" "$OUT_AFTER_LOADED" | python3 -c '
+import json, sys
+raw = sys.stdin.read().lstrip()
+dec = json.JSONDecoder()
+clr, idx = dec.raw_decode(raw)
+ld, _ = dec.raw_decode(raw[idx:].lstrip())
+assert clr["terminationBehavior"] == "terminate", clr
+step = clr["injectSteps"][0]["systemMessage"]
+assert "Do not treat them as loaded reference context" in step["systemMessage"], step
+assert "Cleared 1 `/learn-about` briefing" in step["metadata"]["user_markdown"], step
+assert "No `/learn-about` briefings are loaded" in ld["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"], ld
+'; then
+    echo "ok 22 - /learn-about clear forgets briefings, notifies model, and suppresses post-compaction re-add"
+  else
+    echo "not ok 22 - /learn-about clear post-state failed validation"
+    diag "CLR: $OUT_CLR"
+    diag "ASK: $OUT_AFTER_ASK"
+    diag "LOADED: $OUT_AFTER_LOADED"
+  fi
+else
+  echo "not ok 22 - /learn-about clear exited non-zero"
 fi

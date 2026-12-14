@@ -5,8 +5,19 @@
 # PreInvocation hook for Antigravity/Jetski that intercepts standalone
 # `/learn-about ...` priming turns before the main model is called, delegates
 # to `context brief --request ... --json`, injects the resulting briefing into
-# the trajectory as a persistent systemMessage (with a compact Load Receipt
+# the trajectory as a `systemMessage` step (with a compact Load Receipt
 # rendered inline via metadata.user_markdown), and terminates the turn cleanly.
+#
+# Compaction semantics (derived purely from the conversation transcript with no
+# separate on-disk state):
+# - Injected `systemMessage` steps stay in the trajectory for later turns and
+#   compact away like ordinary messages once the model has answered a turn.
+# - If `/compact` (or auto-compaction) writes a CHECKPOINT after a load but
+#   before the main conversation answers a turn, the next model turn re-adds
+#   the unread briefing(s) whole so the model always reads each briefing at
+#   least once.
+# - `/learn-about loaded` and `/learn-about clear` run before `context` so
+#   neither word can be routed to a topic.
 #
 # Fails open (exits 0 with no output so the regular `learn-about` skill runs):
 # - In Antigravity CLI/TUI (`antigravity-cli/`), where `metadata.user_markdown`
@@ -23,10 +34,26 @@ set -euo pipefail
 
 payload=$(cat)
 
-# Fast path (<2ms): skip spawning jq or context on turns that cannot be
-# `/learn-about` invocations.
+# Fast path (<2ms): skip spawning jq/python/context on ordinary turns unless
+# this is either a `/learn-about` turn or a post-compaction turn in a
+# conversation whose transcript contains both a CHECKPOINT and a loaded
+# briefing.
 if [[ "$payload" != *'/learn-about'* ]]; then
-  exit 0
+  re_nonzero='"invocationNum"[[:space:]]*:[[:space:]]*[1-9]'
+  if [[ "$payload" =~ $re_nonzero ]]; then
+    exit 0
+  fi
+  re_tp='"transcriptPath"[[:space:]]*:[[:space:]]*"([^"]+)"'
+  if [[ "$payload" =~ $re_tp ]]; then
+    fast_tp="${BASH_REMATCH[1]}"
+    if [[ ! -f "$fast_tp" ]] ||
+      ! grep -qF '"CHECKPOINT"' "$fast_tp" ||
+      ! grep -qF 'Loaded authoritative reference context for `' "$fast_tp"; then
+      exit 0
+    fi
+  else
+    exit 0
+  fi
 fi
 
 # Fail open if jq is unavailable so the regular skill workflow still runs.
@@ -42,11 +69,10 @@ if ! parsed=$(printf '%s' "$payload" | jq -r '
     )
   | select(((.artifactDirectoryPath // "") | test("(^|/)antigravity-cli(/|$)")) | not)
   | select(((.transcriptPath // "") | test("(^|/)antigravity-cli(/|$)")) | not)
-  | (.lastUserInput // "") as $raw
-  | select($raw | test("^\\s*/learn-about(\\s|$)"))
-  | ($raw | sub("^\\s*/learn-about\\s*"; "") | sub("\\s+$"; "")) as $req
   | (.cwd // .workspacePaths[0] // "") as $cwd
-  | ($cwd | @json), ($req | @json)
+  | (.lastUserInput // "") as $raw
+  | (.transcriptPath // "") as $tp
+  | ($cwd | @json), ($raw | @json), ($tp | @json)
 ' 2>/dev/null); then
   exit 0
 fi
@@ -55,10 +81,231 @@ if [[ -z "$parsed" ]]; then
   exit 0
 fi
 
-cwd_json=${parsed%%$'\n'*}
-req_json=${parsed#*$'\n'}
+IFS=$'\n' read -r -d '' cwd_json raw_json tp_json < <(printf '%s\0' "$parsed") || true
 agent_cwd=$(printf '%s' "$cwd_json" | jq -r '.')
-request=$(printf '%s' "$req_json" | jq -r '.')
+raw_input=$(printf '%s' "$raw_json" | jq -r '.')
+transcript_path=$(printf '%s' "$tp_json" | jq -r '.')
+
+run_transcript_helper() {
+  local mode=$1 tp=$2
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$mode" "$tp" <<'PY'
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+mode = sys.argv[1]
+tp_arg = sys.argv[2]
+
+LOAD_RE = re.compile(r"^Loaded authoritative reference context for `([^`]+)`")
+LOAD_ALL_RE = re.compile(r"(?m)^Loaded authoritative reference context for `([^`]+)`")
+READD_PREFIX = (
+    "Reference context loaded by `/learn-about` just before this compaction, "
+    "re-added so it is read whole:"
+)
+CLEAR_PREFIX = "The user cleared the `/learn-about` briefings for "
+
+
+def strip_system_envelope(content: str) -> str:
+    m = re.search(
+        r"(?m)^<SYSTEM_MESSAGE>\s*\n(.*)\n</SYSTEM_MESSAGE>\s*$",
+        content,
+        re.DOTALL,
+    )
+    inner = m.group(1).strip() if m else content.strip()
+    hook_prefix = "The following system message was injected by a PreInvocation hook:\n"
+    if inner.startswith(hook_prefix):
+        inner = inner[len(hook_prefix) :]
+    return inner.strip()
+
+
+def format_size(text: str) -> str:
+    size = len(text.encode("utf-8"))
+    return f"{size} B" if size < 1024 else f"{round(size / 1024)} KB"
+
+
+def format_targets(targets: list[str]) -> str:
+    return ", ".join(f"`{t}`" for t in targets)
+
+
+def read_steps(path_str: str) -> list[dict]:
+    if not path_str:
+        return []
+    tp = Path(path_str)
+    full = tp.with_name("transcript_full.jsonl")
+    src = full if full.is_file() else tp
+    if not src.is_file():
+        return []
+    steps: list[dict] = []
+    try:
+        with src.open(encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    steps.append(obj)
+    except OSError:
+        return []
+    return steps
+
+
+steps = read_steps(tp_arg)
+loaded: dict[str, str] = {}
+# target -> (latest_present_step_idx, clean_briefing_text)
+unread: dict[str, tuple[int, str]] = {}
+last_checkpoint = -1
+
+for pos, step in enumerate(steps):
+    idx = step.get("step_index")
+    if not isinstance(idx, int):
+        idx = pos
+    stype = step.get("type")
+    if stype == "CHECKPOINT":
+        last_checkpoint = idx
+        continue
+    if (
+        stype == "PLANNER_RESPONSE"
+        and step.get("source") == "MODEL"
+        and step.get("status") == "DONE"
+        and bool(str(step.get("content") or "").strip())
+        and not step.get("tool_calls")
+    ):
+        unread.clear()
+        continue
+    if stype != "SYSTEM_MESSAGE" or step.get("source") != "SYSTEM_SDK":
+        continue
+    inner = strip_system_envelope(str(step.get("content") or ""))
+    if not inner:
+        continue
+    if inner.startswith(CLEAR_PREFIX):
+        loaded.clear()
+        unread.clear()
+        continue
+    if inner.startswith(READD_PREFIX):
+        for target in LOAD_ALL_RE.findall(inner):
+            if target in unread:
+                unread[target] = (idx, unread[target][1])
+        continue
+    m = LOAD_RE.match(inner)
+    if m:
+        target = m.group(1)
+        loaded.pop(target, None)
+        loaded[target] = inner
+        unread.pop(target, None)
+        unread[target] = (idx, inner)
+
+if mode == "readd":
+    if last_checkpoint < 0:
+        sys.exit(0)
+    texts = [
+        text for _target, (present_idx, text) in unread.items() if present_idx < last_checkpoint
+    ]
+    if not texts:
+        sys.exit(0)
+    body = f"{READD_PREFIX}\n\n" + "\n\n---\n\n".join(texts)
+    print(
+        json.dumps(
+            {
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": body,
+                        }
+                    }
+                ]
+            }
+        )
+    )
+    sys.exit(0)
+
+if mode == "loaded":
+    if not loaded:
+        md = "No `/learn-about` briefings are loaded in this session."
+    else:
+        lines = ["Loaded `/learn-about` briefings:"]
+        for target, text in loaded.items():
+            lines.append(f"- `{target}` ({format_size(text)})")
+        md = "\n".join(lines)
+    print(
+        json.dumps(
+            {
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": "",
+                            "metadata": {"user_markdown": md},
+                        }
+                    }
+                ],
+                "terminationBehavior": "terminate",
+            }
+        )
+    )
+    sys.exit(0)
+
+if mode == "clear":
+    targets = list(loaded.keys())
+    if not targets:
+        md = "No `/learn-about` briefings were loaded in this session."
+        sys_msg = ""
+    else:
+        count = len(targets)
+        plural = "" if count == 1 else "s"
+        md = (
+            f"Cleared {count} `/learn-about` briefing{plural} from this session. "
+            "Messages already sent stay in the conversation until it is compacted or cleared."
+        )
+        sys_msg = (
+            f"{CLEAR_PREFIX}{format_targets(targets)}. "
+            "Do not treat them as loaded reference context any more."
+        )
+    print(
+        json.dumps(
+            {
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": sys_msg,
+                            "metadata": {"user_markdown": md},
+                        }
+                    }
+                ],
+                "terminationBehavior": "terminate",
+            }
+        )
+    )
+    sys.exit(0)
+PY
+}
+
+# Non-`/learn-about` turns: re-add any unread briefing compacted before the
+# main conversation answered a turn (skipping `/compact` turns themselves).
+re_learn_about='^[[:space:]]*/learn-about([[:space:]]|$)'
+if [[ ! "$raw_input" =~ $re_learn_about ]]; then
+  re_compact='^[[:space:]]*/compact([[:space:]]|$)'
+  if [[ "$raw_input" =~ $re_compact ]]; then
+    exit 0
+  fi
+  run_transcript_helper readd "$transcript_path"
+  exit 0
+fi
+
+# Extract request text after leading `/learn-about`.
+request=$(printf '%s' "$raw_json" | jq -r 'sub("^\\s*/learn-about\\s*"; "") | sub("\\s+$"; "")')
+action=$(printf '%s' "$request" | tr '[:upper:]' '[:lower:]')
+
+# Handle `loaded` and `clear` before `context` runs so neither can route to a topic.
+if [[ "$action" == "loaded" || "$action" == "clear" ]]; then
+  run_transcript_helper "$action" "$transcript_path"
+  exit 0
+fi
 
 script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd) || exit 0
 
