@@ -3,11 +3,34 @@
 Use this rubric for a cold-start, read-only review of an agent-authored patch,
 tricky concurrency/state fix, or high-risk change before publishing or merging.
 
-## Isolation
+## Isolation and Attestation
 
 Start with **no author conversation history**. Inspect only the candidate diff,
 the draft PR/commit description, and the surrounding repository files. Do not
 modify any files.
+
+When an authoring session invokes this review as a gate (Capability-First),
+check whether `attest` is on `PATH` (`command -v attest`):
+
+- **When `attest` is available (required):**
+  1. Snapshot the target repository and issue a challenge:
+     `attest challenge --predicate adversarial-review --rubric <skill-dir>/references/adversarial-review.md --repo <repo>`
+     (add `--var base_ref=<ref>` or `--var description=<summary>` as needed).
+  1. Launch a fresh, read-only subagent with **only** the nonce and this
+     instruction:
+     `Run 'attest fetch --nonce <nonce>' and follow its instructions.` Do not
+     paraphrase or trim this rubric.
+  1. On `fail` (or an incomplete/expired/stale review), fix confirmed blockers
+     and repeat from step 1 (up to 3 attempts total). If a blocker or incomplete
+     review remains unresolved after bounded retries, stop and escalate
+     honestly.
+  1. Verify the exact challenge against the final tree with
+     `attest require --nonce <nonce> --repo <repo>` and stamp the handoff with
+     `attested: pass (<worktree-sha256:...>)`, `attested: fail (escalated)`, or
+     `attestation incomplete (<status>)`.
+- **Fallback only when `attest` is unavailable on `PATH`:** Launch a fresh,
+  read-only subagent directly against this rubric and label the handoff
+  `unattested (attest unavailable)`.
 
 ## What to Check
 

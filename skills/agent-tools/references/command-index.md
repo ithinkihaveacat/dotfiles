@@ -879,11 +879,13 @@ Bind cold-review attestation receipts to exact Git working-tree digests.
 
 positional arguments:
   COMMAND
-    subject    Print the live working-tree digest (git-tree:<sha>)
+    subject    Print the live read-only working-tree digest (worktree-
+               sha256:<hex>)
     challenge  Snapshot the working tree and issue a short-lived review nonce
     fetch      Print the untrimmed review brief for a challenge nonce
     record     Record a pass or fail verdict for a challenge nonce
-    status     Show attestation state for a predicate against the live tree
+    status     Show attestation state for a predicate or nonce against the
+               live tree
     require    Exit 0 if a non-expired pass matches the live tree, else exit 1
 
 options:
@@ -898,16 +900,18 @@ Examples:
   # Cold reviewer fetches the untrimmed brief and records its verdict
   attest fetch --nonce att-0123456789abcdef01234567
   attest record --nonce att-0123456789abcdef01234567 \
-      --subject git-tree:<sha> --status pass --summary "Verified correctness"
+      --subject worktree-sha256:<hex> --status pass --summary "Verified correctness"
 
-  # Inspect or enforce against the live working tree
+  # Inspect or enforce against the live working tree (by nonce or predicate)
+  attest require --nonce att-0123456789abcdef01234567 --repo /tmp/scratch-copy
   attest status --predicate complexity-audit:pass3 --repo /tmp/scratch-copy
-  attest require --predicate complexity-audit:pass3 --repo /tmp/scratch-copy
 
 Receipts live in $ATTEST_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/attest.
-Reads never take the ledger lock, so subject, status, require and fetch work
-from a read-only sandbox. Tree hashing uses a temporary GIT_INDEX_FILE and
-never modifies .git/index.
+Fingerprinting is strictly read-only (hashing HEAD, staged index entries, and
+live disk contents without writing to .git/index or .git/objects). Cooperative
+subagent mode is a drift and bias guardrail rather than an adversarial security
+boundary; per-agent session IDs are compared when available to surface
+self-signed receipts.
 
 Environment:
   ATTEST_STATE_DIR  Directory holding ledger.jsonl.

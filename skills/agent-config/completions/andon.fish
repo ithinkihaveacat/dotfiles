@@ -52,6 +52,9 @@ complete -c andon -n "__fish_seen_subcommand_from list stats show level" -l json
 complete -c andon -n "__fish_seen_subcommand_from show prompt resolve dismiss reopen" -xa "(__fish_andon_ids)"
 complete -c andon -n "__fish_seen_subcommand_from resolve dismiss reopen" -l note -x -d 'What was done'
 complete -c andon -n "__fish_seen_subcommand_from resolve dismiss reopen" -l all-matching -d 'Every alert sharing its fingerprint'
+complete -c andon -n "__fish_seen_subcommand_from resolve" -l repo -xa "(__fish_complete_directories)" -d 'Repository to check attestation against'
+complete -c andon -n "__fish_seen_subcommand_from resolve" -l nonce -x -d 'Exact attest challenge nonce to require'
+complete -c andon -n "__fish_seen_subcommand_from resolve" -l force -d 'Resolve without a passing attestation'
 
 # level
 complete -c andon -n "__fish_seen_subcommand_from level" -xa "1 2 3 4 5"

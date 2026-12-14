@@ -189,13 +189,17 @@ result:
        instruction:
        `Run 'attest fetch --nonce <nonce>' and follow its instructions.` Do not
        paraphrase or trim the rubric.
-    1. If the reviewer records `fail`, repair confirmed defects surgically in
-       the scratch copy, re-run the build and tests, and repeat from step 1 (up
-       to 3 attempts total). If a disputed or fuzzy blocker remains unresolved
-       after bounded retries, stop instead of looping and carry the recorded
-       `fail` status and blockers into Pass 4.
-    1. Before starting Pass 4, confirm the final scratch tree state with
-       `attest status --predicate complexity-audit:pass3 --repo <scratch-copy>`.
+    1. If the reviewer records `fail`—or if the review expires, crashes, or goes
+       stale before completion—repair confirmed defects surgically in the
+       scratch copy, re-run the build and tests, and repeat from step 1 (up to 3
+       attempts total). If a disputed blocker or incomplete review remains
+       unresolved after bounded retries, stop instead of looping and carry the
+       honest outcome into Pass 4.
+    1. Before starting Pass 4, verify the exact challenge against the final
+       scratch tree with `attest require --nonce <nonce> --repo <scratch-copy>`.
+       If it fails, inspect
+       `attest status --nonce <nonce> --repo <scratch-copy>` and report the
+       actual state honestly rather than claiming a pass.
   - **Fallback only when `attest` is unavailable on `PATH`:** Run a fresh,
     read-only subagent directly against
     [Pass 3 Correctness Rubric](rubrics/complexity-pass3.md) without modifying
@@ -219,8 +223,9 @@ clear layout. Adapt the structure and length to fit the project rather than
 following a rigid template.
 
 Open with what the project is for, the Pass 3 verification provenance
-(`attested: pass (<git-tree:...>)`,
-`attested: fail (escalated after N attempts)` with remaining blockers, or
+(`attested: pass (<worktree-sha256:...>)`,
+`attested: fail (escalated after N attempts)` with remaining blockers,
+`attestation incomplete (<pending|expired|stale|error>)`, or
 `unattested (attest unavailable)`), and a clean, high-signal summary of the
 embarrassing mistakes uncovered and what fixing them brings: wasted wake-ups,
 power, CPU, memory, or latency saved, binary or dependency footprint cut, leaks
