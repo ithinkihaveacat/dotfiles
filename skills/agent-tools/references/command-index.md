@@ -15,8 +15,8 @@
 - [caxton](#caxton) - Transform, refactor or audit selected repository paths
 - [emerson](#emerson) - Generate essay-length analysis from text
 - [pascal](#pascal) - Ask a question and get a short response
-- [attest](#attest) - Bind cold-review attestation receipts to Git working-tree
-  digests
+- [attest](#attest) - Bind cold-review attestation receipts to read-only
+  workspace digests
 - [satisfies](#satisfies) - Evaluate boolean conditions against text
 - [pacioli](#pacioli) - Extract a structured purchase record from a receipt
   email
@@ -864,8 +864,8 @@ ______________________________________________________________________
 
 ## attest
 
-Bind cold-review attestation receipts to exact Git working-tree digests using a
-temporary index and a shared JSONL ledger under
+Bind cold-review attestation receipts to exact read-only workspace digests
+(built-in Git plus pluggable workspace backends) in a shared JSONL ledger under
 `${XDG_STATE_HOME:-~/.local/state}/attest`.
 
 ### Help

@@ -378,6 +378,11 @@ def plugins_dir() -> Path:
     return Path(base) / "attest" / "plugins"
 
 
+def _env_bool(name: str) -> bool:
+    """Parse boolean env vars per repo CLI standard (1/true/yes/on, case-insensitive)."""
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _invoke_plugin_register(mod: Any, api: PluginAPI) -> None:
     register = getattr(mod, "register", None)
     if not callable(register):
@@ -391,11 +396,13 @@ def _load_plugin_file(filepath: Path, api: PluginAPI) -> None:
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot create module spec for {filepath}")
     mod = importlib.util.module_from_spec(spec)
+    saved_backends = list(api._backends)
     sys.modules[module_name] = mod
     try:
         spec.loader.exec_module(mod)
         _invoke_plugin_register(mod, api)
     except Exception:
+        api._backends = saved_backends
         sys.modules.pop(module_name, None)
         raise
 
@@ -404,7 +411,7 @@ def load_backends() -> list[WorkspaceBackend]:
     """Load alphabetical plugin backends, with built-in GitBackend last."""
     api = PluginAPI()
     directory = plugins_dir()
-    debug = os.environ.get("ATTEST_DEBUG") == "1"
+    debug = _env_bool("ATTEST_DEBUG")
     if directory.is_dir():
         for filepath in sorted(directory.glob("*.py")):
             try:
@@ -417,7 +424,7 @@ def load_backends() -> list[WorkspaceBackend]:
                 if debug:
                     traceback.print_exc(file=sys.stderr)
     backends = list(api._backends)
-    if not any(b.name == GitBackend.name for b in backends):
+    if not any((b.name or "").strip() == GitBackend.name for b in backends):
         backends.append(GitBackend())
     return backends
 
@@ -446,7 +453,7 @@ def _call_backend_snapshot(backend: WorkspaceBackend, target: Path) -> Snapshot:
     except AttestError:
         raise
     except Exception as err:
-        if os.environ.get("ATTEST_DEBUG") == "1":
+        if _env_bool("ATTEST_DEBUG"):
             traceback.print_exc(file=sys.stderr)
         raise AttestError(f"backend {name!r} failed: {err}") from err
     return _validate_snapshot(snap, name)
@@ -468,7 +475,7 @@ def resolve_snapshot(target: Path, *, expected_backend: str | None = None) -> Sn
                 f"(checked {plugins_dir()})"
             )
         return _call_backend_snapshot(match, expanded)
-    debug = os.environ.get("ATTEST_DEBUG") == "1"
+    debug = _env_bool("ATTEST_DEBUG")
     for backend in backends:
         bname = (backend.name or "").strip()
         try:
@@ -484,7 +491,7 @@ def resolve_snapshot(target: Path, *, expected_backend: str | None = None) -> Sn
         if matched:
             return _call_backend_snapshot(backend, expanded)
     # Fall through to GitBackend so standard non-git error messages remain clear.
-    git_backend = next(b for b in backends if b.name == GitBackend.name)
+    git_backend = next(b for b in backends if (b.name or "").strip() == GitBackend.name)
     return _call_backend_snapshot(git_backend, expanded)
 
 
@@ -746,7 +753,7 @@ def evaluate_target(
         for idx, r in enumerate(records)
         if r.get("predicate") == predicate
         and (r.get("evidence") or {}).get("repo") == repo_str
-        and (r.get("evidence") or {}).get("backend", "git") == backend
+        and ((r.get("evidence") or {}).get("backend") or "git") == backend
         and (rubric_version is None or r.get("rubric_version") == rubric_version)
         and (not req_vars or _vars_match(r, req_vars))
         and (after is None or _created_after(r, after))
@@ -965,7 +972,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         raise AttestError(
             f"nonce {args.nonce} has no rubric_path (created by a domain-specific tool)"
         )
-    live = resolve_snapshot(Path(repo_raw), expected_backend=ev.get("backend", "git"))
+    live = resolve_snapshot(Path(repo_raw), expected_backend=ev.get("backend") or "git")
     if live.subject != record["subject"]:
         raise AttestError(
             f"working tree changed since challenge {args.nonce} "
@@ -1018,7 +1025,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         repo_raw = ev.get("repo")
         if repo_raw:
             live = resolve_snapshot(
-                Path(repo_raw), expected_backend=ev.get("backend", "git")
+                Path(repo_raw), expected_backend=ev.get("backend") or "git"
             )
             if live.subject != record["subject"]:
                 raise AttestError(
