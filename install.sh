@@ -2540,10 +2540,20 @@ function feature_agents {
       [ -d "$src" ] && ro_paths+=("$src")
     done
 
+    # Grant read-only access to ~/workspace if present: primary checkouts stay
+    # clean on their default branch while agents edit in ~/.worktrees.
+    if [ -d "$HOME/workspace" ]; then
+      ro_paths+=("$HOME/workspace")
+    fi
+
     # Include user projects repository if present
     if [ -d "$HOME/.projects" ]; then
       rw_paths+=("$HOME/.projects")
     fi
+
+    # Allow agents to create and edit isolated git worktrees
+    xmkdir "$HOME/.worktrees"
+    rw_paths+=("$HOME/.worktrees")
 
     # Allow agent sandboxes to write uv tool state and Andon alert logs
     # when ~/.local is otherwise mounted read-only.

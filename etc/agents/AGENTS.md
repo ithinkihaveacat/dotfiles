@@ -122,10 +122,11 @@ When giving the user commands to copy and paste into their terminal:
 
 Repository instructions (`AGENTS.md`, `CLAUDE.md`) override this section.
 
-- **Prefer a worktree.** When a change can be made and checked from committed
-  files alone (text and documentation edits, or code whose tests run from a
-  fresh clone), work in a worktree of an up-to-date default branch at
-  `~/.worktrees/<repo>/<slug>`, not in the original checkout.
+- **Prefer a worktree.** Primary checkouts in `~/workspace` stay clean on their
+  default branch and are read-only by default. When a change can be made and
+  checked from committed files alone (text and documentation edits, or code
+  whose tests run from a fresh clone), work in a worktree of an up-to-date
+  default branch at `~/.worktrees/<repo>/<slug>`, not in the original checkout.
 - **Use the original checkout when you must**: when the work depends on files
   that aren't committed (large or generated artifacts, local data, untracked
   configuration, or uncommitted changes already there). Don't block on this; say
