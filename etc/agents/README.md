@@ -19,6 +19,8 @@ etc/agents/
 ├── claude/            # Claude Code adapters
 │   ├── settings.json  # Merged into ~/.claude/settings.json
 │   └── statusline.sh
+├── codex/
+│   └── codex-remote-control.service  # Optional Linux user service
 └── opencode/          # OpenCode adapters
     └── plugins/
         └── ensure-commit-hooks.ts
@@ -40,9 +42,9 @@ etc/agents/
   understands: its hook manifest, wrappers that adapt shared hooks to its API,
   and its status line script.
 
-Every path here is resolved through the overlays (`overlay_path` or
-`link_overlay_path`), so `~/.private` or `~/.corp` can replace any file by
-providing the same relative path. See
+Every path installed by `install.sh` is resolved through the overlays
+(`overlay_path` or `link_overlay_path`), so `~/.private` or `~/.corp` can
+replace any file by providing the same relative path. See
 [Overlay-aware paths](../../README.md#overlay-aware-paths) for how each one is
 applied.
 
@@ -73,6 +75,39 @@ there, with no session scope. The Codex Andon plugin lives in `chatgpt/` because
 it also serves the ChatGPT desktop app. `install.sh` links the OpenCode Andon
 adapter from `skills/agent-config/plugins/andon/opencode` into
 `~/.config/opencode/plugins/andon`; that plugin's README covers manual installs.
+
+## Headless Codex on Linux
+
+The experimental
+[Codex Remote Control](https://developers.openai.com/codex/cli/reference/#codex-remote-control)
+can pair a Linux host with ChatGPT mobile without a desktop app. Mobile support
+varies by app version. Enable this only on a host you want to control remotely.
+The normal dotfiles install leaves it disabled.
+
+Use the CLI installed by `agent install codex` in `~/.local/bin`. Sign in with
+ChatGPT if needed, then enable the service as the same user who will run Codex.
+
+```sh
+~/.local/bin/codex login --device-auth
+systemctl --user enable --now ~/.dotfiles/etc/agents/codex/codex-remote-control.service
+~/.local/bin/codex remote-control pair
+```
+
+In ChatGPT mobile, select the same account and workspace, open Codex or Remote,
+and enter the short-lived code under manual pairing. Keep the code private. If
+it expires, run the pairing command again. For startup at boot and continued
+access after logout, enable lingering with `loginctl enable-linger "$USER"`.
+
+The unit starts the managed daemon because `pair` needs its socket.
+`--no-daemon` uses a private socket. The service bypasses the interactive fish
+wrapper, including its hook setup and sandbox overrides. Review
+`~/.codex/config.toml` for the permissions you want remote sessions to use.
+
+`active (exited)` means the start command succeeded. Check the phone for
+connectivity. For startup errors, run
+`journalctl --user -u codex-remote-control.service -b`. To turn it off, run
+`systemctl --user disable --now codex-remote-control.service`. Stopping or
+restarting the shared daemon can interrupt other Codex sessions.
 
 ## Adding an agent
 
