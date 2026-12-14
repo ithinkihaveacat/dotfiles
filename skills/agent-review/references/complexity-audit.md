@@ -225,7 +225,7 @@ following a rigid template.
 Open with what the project is for, the Pass 3 verification provenance
 (`attested: pass (<worktree-sha256:...>)`,
 `attested: fail (escalated after N attempts)` with remaining blockers,
-`attestation incomplete (<pending|expired|stale|error>)`, or
+`attestation incomplete (<missing|pending|expired|stale|error>)`, or
 `unattested (attest unavailable)`), and a clean, high-signal summary of the
 embarrassing mistakes uncovered and what fixing them brings: wasted wake-ups,
 power, CPU, memory, or latency saved, binary or dependency footprint cut, leaks

@@ -19,8 +19,8 @@ the isolated scratch copy at `{{repo}}`.
 
 ## Inspection Steps
 
-1. Inspect the full diff in `{{repo}}` (`git -C {{repo}} status --short`,
-   `git -C {{repo}} diff`, `git -C {{repo}} diff --cached`) and read any
+1. Inspect the full diff in `{{repo}}` (`git -C "{{repo}}" status --short`,
+   `git -C "{{repo}}" diff`, `git -C "{{repo}}" diff --cached`) and read any
    untracked files plus the full surrounding context of every modified file.
 1. Check whether deleted white-box tests left outward behavior uncovered by kept
    black-box tests.

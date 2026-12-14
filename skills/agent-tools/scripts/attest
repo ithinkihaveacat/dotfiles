@@ -135,6 +135,25 @@ def locked_records():
 # --- Read-Only Git Working-Tree Fingerprinting -------------------------------
 
 
+# Repo-local Git env vars that would override `git -C <repo>` (e.g. from hooks).
+GIT_LOCAL_ENV_VARS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_SUPER_PREFIX",
+    }
+)
+
+
+def _sanitized_git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV_VARS}
+
+
 def _run_git_bytes(
     repo: Path | bytes, args: list[str]
 ) -> subprocess.CompletedProcess[bytes]:
@@ -143,6 +162,7 @@ def _run_git_bytes(
             [b"git", b"-C", os.fsencode(repo), *(a.encode("utf-8") for a in args)],
             check=False,
             capture_output=True,
+            env=_sanitized_git_env(),
         )
     except FileNotFoundError as err:
         raise AttestError("git not found on PATH") from err
@@ -214,7 +234,11 @@ def compute_worktree_subject(repo: Path) -> tuple[str, Path, str | None]:
 
     top_bytes = os.fsencode(toplevel)
     rel_paths = sorted({p for p in files_proc.stdout.split(b"\0") if p})
+    symlink_prefixes: list[bytes] = []
     for rel in rel_paths:
+        if any(rel.startswith(prefix) for prefix in symlink_prefixes):
+            h.update(b"D\0" + rel + b"\0")
+            continue
         full = os.path.join(top_bytes, rel)
         try:
             st = os.lstat(full)
@@ -228,6 +252,7 @@ def compute_worktree_subject(repo: Path) -> tuple[str, Path, str | None]:
         mode = st.st_mode
         if stat.S_ISLNK(mode):
             target = os.readlink(full)
+            symlink_prefixes.append(rel + b"/")
             h.update(b"L\0" + rel + b"\0" + target + b"\0")
         elif stat.S_ISDIR(mode):
             if os.path.exists(os.path.join(full, b".git")):

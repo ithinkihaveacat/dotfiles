@@ -8,9 +8,9 @@ Andon alert `{{alert_id}}`.
 1. Read the full alert record (read-only):
    - `andon show {{alert_id}}`
 1. Inspect the working tree and diffs in `{{repo}}`:
-   - `git -C {{repo}} status --short`
-   - `git -C {{repo}} diff`
-   - `git -C {{repo}} diff --cached`
+   - `git -C "{{repo}}" status --short`
+   - `git -C "{{repo}}" diff`
+   - `git -C "{{repo}}" diff --cached`
 1. Read any untracked files shown by `git status --short` and the full
    surrounding context around modified files. Do not edit any files.
 

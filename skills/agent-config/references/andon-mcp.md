@@ -60,7 +60,9 @@ The format is the one every MCP server in this repository writes, documented in
 
 `id` accepts a full alert ID or a unique suffix of at least four characters.
 `all_matching` defaults to false. When true, resolve/dismiss also close matching
-open reports; reopen also restores matching closed reports.
+open reports; reopen also restores matching closed reports. Because MCP sessions
+have no local working-tree `--repo`, MCP `resolve` serves human board triage and
+bypasses the CLI's `attest` gate (equivalent to `andon resolve --force`).
 
 `list` defaults to open alerts, newest first, with a page size of 100. `limit`
 accepts 1–1000 and `offset` is a nonnegative integer. Pass `next_offset` as the
