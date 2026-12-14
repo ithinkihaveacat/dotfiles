@@ -893,8 +893,8 @@ options:
 
 Examples:
   # Snapshot the working tree and issue a short-lived nonce for a skill rubric
-  attest challenge --predicate complexity-audit:pass3 \
-      --rubric skills/agent-review/references/rubrics/complexity-pass3.md \
+  attest challenge --predicate correctness-review \
+      --rubric skills/agent-review/rubrics/correctness-review.md \
       --repo /tmp/scratch-copy --var base_ref=origin/main
 
   # Cold reviewer fetches the untrimmed brief and records its verdict
@@ -904,7 +904,7 @@ Examples:
 
   # Inspect or enforce against the live working tree (by nonce or predicate)
   attest require --nonce att-0123456789abcdef01234567 --repo /tmp/scratch-copy
-  attest status --predicate complexity-audit:pass3 --repo /tmp/scratch-copy
+  attest status --predicate correctness-review --repo /tmp/scratch-copy
 
 Receipts live in $ATTEST_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/attest.
 Fingerprinting is strictly read-only (hashing HEAD, staged index entries, and

@@ -1,4 +1,4 @@
-# Review Rubric
+# Code Review Rubric
 
 ## Finding Threshold
 

@@ -125,10 +125,10 @@ Jetski, user-wide).
   `${XDG_STATE_HOME:-~/.local/state}/andon`. Triage with `andon list`,
   `andon prompt <id>`, and `andon resolve <id> --all-matching --note "..."`.
   `andon resolve` requires a passing `attest` receipt against
-  `references/rubrics/andon-fix.md` matching the live working tree (`--repo` /
-  `--nonce`), with `--force` for explicit human override. `andon doctor` checks
-  the store itself, not open alerts. Each session locks its trigger level
-  (`$ANDON_LEVEL` > `config.json` > `3`).
+  [Andon fix rubric](rubrics/andon-fix.md) matching the live working tree
+  (`--repo` / `--nonce`), with `--force` for explicit human override.
+  `andon doctor` checks the store itself, not open alerts. Each session locks
+  its trigger level (`$ANDON_LEVEL` > `config.json` > `3`).
 
 ## Reference Material
 
@@ -143,6 +143,8 @@ Load only when needed:
   repo's MCP servers and read by `mcp logs`.
 - [Andon MCP](references/andon-mcp.md) — `andon mcp` client setup, tools, and
   attribution boundaries.
+- [Andon fix rubric](rubrics/andon-fix.md) — Read-only review rubric served by
+  `attest` before resolving an Andon alert.
 - [Andon plugins](plugins/andon/README.md) — Design and install guides for
   Claude Code, [OpenCode](plugins/andon/opencode/README.md), and
   [ChatGPT desktop / Codex](plugins/andon/chatgpt/README.md).

@@ -169,44 +169,16 @@ result:
 - **Scope to fit the project.** Review the merged diff by default so cross-fix
   interactions across shared lifecycles, configs, or files are caught in one
   pass, or review per fix when individual changes are large and independent.
-- **Keep strict separation of concerns.** This pass takes the new design as
-  given and looks solely for correctness defects: crashes, null or destroy
-  re-entrancy, race conditions, lost wake-ups, stale state, config or dependency
-  side effects, dropped flags, non-hermetic caches or tests, and weakened
-  assertions. Do not ask this pass to judge whether the change eliminated enough
-  complexity, and do not re-add speculative fallback layers unless a concrete
-  failure path requires them.
-- **Cold-review attestation (Capability-First).** Use
-  [Pass 3 Correctness Rubric](rubrics/complexity-pass3.md) as the review
-  criteria (you may read it up front so Pass 2 fixes land cleanly). Check
-  whether `attest` is on `PATH` (`command -v attest`):
-  - **When `attest` is available (required):**
-    1. Snapshot the merged scratch copy and request a challenge:
-       `attest challenge --predicate complexity-audit:pass3 --rubric <skill-dir>/references/rubrics/complexity-pass3.md --repo <scratch-copy>`
-       (add `--var key=val` for any relevant context such as test commands or
-       base commit).
-    1. Launch a fresh, read-only subagent with **only** the nonce and this
-       instruction:
-       `Run 'attest fetch --nonce <nonce>' and follow its instructions.` Do not
-       paraphrase or trim the rubric.
-    1. If the reviewer records `fail`—or if the review expires, crashes, or goes
-       stale before completion—repair confirmed defects surgically in the
-       scratch copy, re-run the build and tests, and repeat from step 1 (up to 3
-       attempts total). If a disputed blocker or incomplete review remains
-       unresolved after bounded retries, stop instead of looping and carry the
-       honest outcome into Pass 4.
-    1. Before starting Pass 4, verify the exact challenge against the final
-       scratch tree with `attest require --nonce <nonce> --repo <scratch-copy>`.
-       If it fails, inspect
-       `attest status --nonce <nonce> --repo <scratch-copy>` and report the
-       actual state honestly rather than claiming a pass.
-  - **Fallback only when `attest` is unavailable on `PATH`:** Run a fresh,
-    read-only subagent directly against
-    [Pass 3 Correctness Rubric](rubrics/complexity-pass3.md) without modifying
-    files, repair confirmed defects surgically, and label the Pass 4 report
-    `unattested (attest unavailable)`.
-- **Fix defects surgically.** Repair confirmed bugs in the scratch copy and
-  re-run the build and tests.
+- **Run the attested cold-review gate.** Use
+  [Correctness Review Rubric](../rubrics/correctness-review.md) as the criteria
+  (you may read it up front so Pass 2 fixes land cleanly), and follow the
+  [Attested Cold-Review Gate](../SKILL.md#attested-cold-review-gate-capability-first)
+  in `SKILL.md` with predicate `correctness-review`, `--repo <scratch-copy>`,
+  and any relevant `--var` context (such as base commit or test commands).
+- **Fix defects surgically.** Repair confirmed blockers in the scratch copy and
+  re-run the build and tests before requesting a fresh challenge (up to 3
+  attempts total). Carry the final provenance outcome into Pass 4 rather than
+  looping indefinitely.
 
 ## Pass 4: Evaluating and summarizing
 
