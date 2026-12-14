@@ -4,7 +4,9 @@ import type {
   CommandRunResult,
   On,
   SessionAppendInput,
-  SessionMessage
+  SessionMessage,
+  TurnCompleteInput,
+  TurnCompleteResult
 } from "claude-code";
 
 const SYSTEM_CONTEXT =
@@ -104,7 +106,7 @@ test("loaded and clear manage briefings without running context", async ($, on) 
   expect(stub.calls.length).toBe(1);
 });
 
-test("briefings are re-added as a hidden row when the main conversation compacts", async ($, on) => {
+test("a compaction before the model reads a briefing adds it back as a hidden row", async ($, on) => {
   stubContext(on, OK);
   const session = mock.session(on);
   on("session.compact", () => ({ messages: [SUMMARY, KEPT] }));
@@ -120,7 +122,7 @@ test("briefings are re-added as a hidden row when the main conversation compacts
   ]);
   const added = notes(session.appended());
   expect(added.length).toBe(1);
-  expect(added[0]).toContain("re-added after compaction");
+  expect(added[0]).toContain("just before this compaction");
   expect(added[0]).toContain("PERIWINKLE-4471");
 });
 
@@ -176,4 +178,56 @@ test("a precomputed compaction adds nothing until it is installed", async ($, on
 
   await $.session.compact({ trigger: "precompute", messages: [SUMMARY, KEPT] });
   expect(notes(session.appended())).toEqual([]);
+});
+
+type TurnRunner = {
+  turn: {
+    complete: (input: TurnCompleteInput) => Promise<TurnCompleteResult>;
+  };
+};
+
+// End a model turn, the main conversation's unless `agentId` is given.
+function endTurn(
+  $: TurnRunner,
+  reason: "answer" | "aborted",
+  agentId?: string
+): Promise<TurnCompleteResult> {
+  return $.turn.complete({
+    answer: "ok",
+    durationMs: 1,
+    isAborted: reason === "aborted",
+    turnId: "t1",
+    reason,
+    ...(agentId === undefined ? {} : { agentId })
+  });
+}
+
+test("once the model has answered, compaction summarizes briefings like any message", async ($, on) => {
+  stubContext(on, OK);
+  const session = mock.session(on);
+  on("session.compact", () => ({ messages: [SUMMARY, KEPT] }));
+  on("turn.complete", (_, e) => ({ text: e.answer }));
+  await learnAbout($, "./doc");
+
+  await endTurn($, "answer");
+  await $.session.compact({ trigger: "auto", messages: [SUMMARY, KEPT] });
+  expect(notes(session.appended())).toEqual([]);
+
+  const listed = await learnAbout($, "loaded");
+  expect(listed.text).toContain("- `./doc` (");
+});
+
+test("an interrupted or subagent turn does not count as read", async ($, on) => {
+  stubContext(on, OK);
+  const session = mock.session(on);
+  on("session.compact", () => ({ messages: [SUMMARY, KEPT] }));
+  on("turn.complete", (_, e) => ({ text: e.answer }));
+  await learnAbout($, "./doc");
+
+  await endTurn($, "aborted");
+  await endTurn($, "answer", "a1");
+  await $.session.compact({ trigger: "auto", messages: [SUMMARY, KEPT] });
+  // Re-added again on a second compaction before the model answers.
+  await $.session.compact({ trigger: "auto", messages: [SUMMARY, KEPT] });
+  expect(notes(session.appended()).length).toBe(2);
 });

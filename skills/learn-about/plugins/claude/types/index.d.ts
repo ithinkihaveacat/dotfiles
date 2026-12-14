@@ -13,8 +13,10 @@ export type BriefResponse = {
 declare module "claude-code" {
   interface PluginState {
     "learn-about": {
-      /** Loaded briefings keyed by target, re-added after compaction. */
+      /** Briefings loaded in this session, keyed by target. */
       briefings: Record<string, string>;
+      /** Targets loaded since the main conversation's last answered turn. */
+      unread: string[];
     };
   }
 }
