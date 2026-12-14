@@ -15,8 +15,6 @@ declare module "claude-code" {
     "learn-about": {
       /** Briefings loaded in this session, keyed by target. */
       briefings: Record<string, string>;
-      /** Targets loaded since the main conversation's last answered turn. */
-      unread: string[];
     };
   }
 }

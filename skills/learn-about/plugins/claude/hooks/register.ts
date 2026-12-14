@@ -8,21 +8,13 @@ type Engine = EngineInterface;
 const CLI_TIMEOUT_MS = 180_000;
 const FALLBACK_RUBRIC_PATH = "skills/learn-about/references/briefing-rubric.md";
 
-// Briefings loaded in this session, keyed by target. They reach the model as
-// hidden messages from the command (not the system prompt, which Claude Code
-// fixes once a thread has sent it), so compaction treats them like any other
-// message once the model has read them.
+// Briefings loaded in this session, keyed by target, for `loaded` and `clear`.
+// They reach the model as hidden messages from the command (not the system
+// prompt, which Claude Code fixes once a thread has sent it), so compaction
+// treats them like any other message.
 const briefings = atom(
   { plugin: "learn-about", key: "briefings" } as const,
   {} as Record<string, string>
-);
-
-// Targets loaded since the main conversation's last answered turn: a
-// compaction before the model has read them adds them back, so it never
-// summarizes a briefing the model has not seen whole.
-const unread = atom(
-  { plugin: "learn-about", key: "unread" } as const,
-  [] as string[]
 );
 
 async function contextPath($: Engine): Promise<string> {
@@ -138,7 +130,6 @@ async function clearLoaded($: Engine): Promise<CommandRunResult> {
     return { text: "No `/learn-about` briefings were loaded in this session." };
   }
   await update($, briefings, () => ({}));
-  await update($, unread, () => []);
   const count = targets.length;
 
   return {
@@ -153,14 +144,6 @@ async function clearLoaded($: Engine): Promise<CommandRunResult> {
         "Do not treat them as loaded reference context any more."
     ]
   };
-}
-
-function formatReAdded(texts: readonly string[]): string {
-  return (
-    "Reference context loaded by `/learn-about` just before this compaction, " +
-    "re-added so it is read whole:\n\n" +
-    texts.join("\n\n---\n\n")
-  );
 }
 
 export const register: Register = (on) => {
@@ -190,10 +173,6 @@ export const register: Register = (on) => {
       if (sysText.length === 0) return { text };
       const key = result.target || request || "default";
       await update($, briefings, (prev) => ({ ...prev, [key]: sysText }));
-      await update($, unread, (prev) => [
-        ...prev.filter((t) => t !== key),
-        key
-      ]);
 
       return { text, context: [sysText] };
     }
@@ -202,39 +181,5 @@ export const register: Register = (on) => {
     }
 
     return { text: formatErrorReceipt(result) };
-  });
-
-  on("session.compact", async ($, e, next) => {
-    const compacted = await next(e);
-    // Only the main conversation's installed compactions: a subagent never had
-    // the briefings, and a precomputed summary is re-dispatched when installed.
-    if (e.agentId !== undefined || e.trigger === "precompute") return compacted;
-    if (compacted.messages === undefined) return compacted;
-    const loaded = await read($, briefings);
-    const texts = (await read($, unread))
-      .map((target) => loaded[target])
-      .filter((text): text is string => text !== undefined);
-    if (texts.length === 0) return compacted;
-    // A hidden row the model reads: the engine stores it with the next request,
-    // after the summary and never between a tool call and its result.
-    await $.session.append({
-      message: {
-        type: "user",
-        content: [{ type: "text", text: formatReAdded(texts) }]
-      }
-    });
-
-    return compacted;
-  });
-
-  on("turn.complete", async ($, e, next) => {
-    const completed = await next(e);
-    // An answered main turn has read every briefing loaded before it; from now
-    // on compaction may summarize them like any other message.
-    if (e.agentId === undefined && e.reason === "answer") {
-      await update($, unread, () => []);
-    }
-
-    return completed;
   });
 };
