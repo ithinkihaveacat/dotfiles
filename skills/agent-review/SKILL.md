@@ -90,8 +90,8 @@ complexity-audit Pass 3; optional for standard code reviews), check whether
      rubric (`<name>` = `code-review`, `adversarial-review`, or
      `correctness-review`):
      `attest challenge --predicate <name> --rubric <skill-dir>/rubrics/<name>.md --repo <repo>`
-     (add `--var key=val` for relevant context such as `base_ref` or test
-     commands).
+     (pass `--var base_ref=<ref>` whenever the changes under review include
+     commits, plus any other relevant context such as test commands).
   1. Launch a fresh, read-only subagent with **only** the nonce and this
      instruction:
      `Run 'attest fetch --nonce <nonce>' and follow its instructions.` Do not

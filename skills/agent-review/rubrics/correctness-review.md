@@ -20,9 +20,15 @@ after landing adapted fixes onto `HEAD`).
 
 ## Inspection Steps
 
-1. Inspect the full diff in the target repository (`git status --short`,
-   `git diff`, `git diff --cached`) and read any untracked files plus the full
-   surrounding context of every modified file.
+1. Inspect the full change set in the target repository:
+   - Committed changes (when `base_ref` is given in Context or the branch has
+     commits ahead of its base): `git diff <base_ref>...HEAD`.
+   - Uncommitted and untracked changes: `git status --short`, `git diff`, and
+     `git diff --cached`.
+   - Read any untracked files plus the full surrounding context of every
+     modified file.
+   - If all diff commands are empty because committed changes lack a clear base
+     revision, do not record `pass`—flag the missing review range as a blocker.
 1. Check whether deleted white-box tests left outward behavior uncovered by kept
    black-box tests.
 1. Verify that build and test commands (if named in Context or obvious from the
