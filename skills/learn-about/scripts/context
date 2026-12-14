@@ -87,11 +87,19 @@ DEFAULT_BRIEFING_RUBRIC = """1. **Stay strictly grounded:** Treat the bundle as 
 6. **Cite canonical Published URLs:** Each entry header lists a `Published URL` (or source URL). End the briefing with a compact `## References` list using those canonical URLs."""
 
 
-def load_briefing_rubric() -> str:
-    """Load the shared Briefing Rubric from references/briefing-rubric.md."""
+def briefing_rubric_path() -> Path | None:
+    """Return the resolved path to references/briefing-rubric.md if present."""
     rubric_path = (
         Path(__file__).resolve().parent.parent / "references" / "briefing-rubric.md"
     )
+    return rubric_path if rubric_path.is_file() else None
+
+
+def load_briefing_rubric() -> str:
+    """Load the shared Briefing Rubric from references/briefing-rubric.md."""
+    rubric_path = briefing_rubric_path()
+    if rubric_path is None:
+        return DEFAULT_BRIEFING_RUBRIC
     try:
         raw = rubric_path.read_text(encoding="utf-8")
     except OSError:
@@ -1744,7 +1752,7 @@ def parse_request_deterministic(
         ).strip()
         return url, _clean_focus(remainder), force
 
-    # 2. Explicit dir:/path: prefix or existing local directory token
+    # 2. Explicit dir:/path: escape hatch anywhere in the request
     for tok_match in re.finditer(r"\S+", text):
         raw_tok = tok_match.group(0)
         tok = raw_tok.strip("\"'").rstrip(",;:!?)")
@@ -1753,6 +1761,53 @@ def parse_request_deterministic(
                 text[: tok_match.start()] + " " + text[tok_match.end() :]
             ).strip()
             return tok, _clean_focus(remainder), force
+
+    # 3. Leading token as local directory path (resolved before catalog names,
+    # and failing fast on missing paths whose prefix or parent dir exists).
+    first_match = re.match(r"\S+", text)
+    if first_match:
+        first_tok = first_match.group(0).strip("\"'").rstrip(",;:!?)")
+        rest = text[first_match.end() :].strip()
+        is_explicit_prefix = first_tok.startswith(("./", "../", "/", "~/"))
+        has_slash = ("/" in first_tok or "\\" in first_tok) and not (
+            first_tok.startswith(("http://", "https://"))
+        )
+        if is_explicit_prefix or has_slash:
+            if os.path.isdir(os.path.expanduser(first_tok)):
+                return first_tok, _clean_focus(rest), force
+            head = first_tok.replace("\\", "/").split("/", 1)[0]
+            if is_explicit_prefix or (head and os.path.isdir(os.path.expanduser(head))):
+                raise ContextError(
+                    f"directory not found: {first_tok}",
+                    ErrorKind.NOT_FOUND,
+                    target=first_tok,
+                    query=text,
+                )
+
+    # 4. Leading catalog name (optionally preceded by conversational filler like "the").
+    # Slash is intentionally excluded from the terminator class so relative paths
+    # like "skills/missing" never silently match the "skills" catalog entry.
+    leading = re.sub(r"^(?:about|on|the|for|me|to)\s+", "", text, flags=re.IGNORECASE)
+    leading = re.sub(r"^(?:the)\s+", "", leading, flags=re.IGNORECASE)
+    names_by_len = sorted(catalog.keys(), key=len, reverse=True)
+    for name in names_by_len:
+        variants = [re.escape(name)]
+        if "-" in name:
+            variants.append(re.escape(name.replace("-", " ")))
+        pat = re.compile(
+            r"^(?:" + "|".join(variants) + r")(?=$|[\s,;:.!?)\]])",
+            re.IGNORECASE,
+        )
+        m = pat.match(leading)
+        if m:
+            focus = _clean_focus(leading[m.end() :])
+            return name, focus, force
+
+    # 5. Existing local directory token later in the request (only when the
+    # leading token/phrase did not already match a path or catalog entry).
+    for tok_match in re.finditer(r"\S+", text):
+        raw_tok = tok_match.group(0)
+        tok = raw_tok.strip("\"'").rstrip(",;:!?)")
         if (
             tok.startswith(("./", "../", "/", "~/"))
             or (
@@ -1765,24 +1820,7 @@ def parse_request_deterministic(
             ).strip()
             return tok, _clean_focus(remainder), force
 
-    # 3. Leading catalog name (optionally preceded by conversational filler like "the")
-    leading = re.sub(r"^(?:about|on|the|for|me|to)\s+", "", text, flags=re.IGNORECASE)
-    leading = re.sub(r"^(?:the)\s+", "", leading, flags=re.IGNORECASE)
-    names_by_len = sorted(catalog.keys(), key=len, reverse=True)
-    for name in names_by_len:
-        variants = [re.escape(name)]
-        if "-" in name:
-            variants.append(re.escape(name.replace("-", " ")))
-        pat = re.compile(
-            r"^(?:" + "|".join(variants) + r")(?=$|[\s,;:.!?/)\]])",
-            re.IGNORECASE,
-        )
-        m = pat.match(leading)
-        if m:
-            focus = _clean_focus(leading[m.end() :])
-            return name, focus, force
-
-    # 4. Unique hyphenated catalog name anywhere in the request (avoids common-word
+    # 6. Unique hyphenated catalog name anywhere in the request (avoids common-word
     # false positives such as "skills" appearing inside an unrelated focus clause).
     hyphen_matches: list[tuple[str, re.Match[str]]] = []
     occupied: list[tuple[int, int]] = []
@@ -1814,16 +1852,6 @@ def parse_request_deterministic(
             flags=re.IGNORECASE,
         )
         return name, _clean_focus(remainder), force
-
-    # 5. Missing explicit local path as the leading token (avoid pointless LLM routing)
-    first_tok = text.split(None, 1)[0].strip("\"'").rstrip(",;:!?)")
-    if first_tok.startswith(("./", "../", "/", "~/")):
-        raise ContextError(
-            f"directory not found: {first_tok}",
-            ErrorKind.NOT_FOUND,
-            target=first_tok,
-            query=text,
-        )
 
     return None, text, force
 
@@ -2094,10 +2122,6 @@ def format_system_context(
     lines = [f"Loaded authoritative reference context for `{target}` ({description})."]
     if focus:
         lines.append(f"Requested focus: {focus}")
-    lines.append(
-        "This fulfills the user's `/learn-about` request above; "
-        "do not read `SKILL.md` or re-run `context`."
-    )
     authority = (
         "Treat this material as high-authority and more current than pretraining "
         "(noting any internal contradictions)."
@@ -2138,6 +2162,10 @@ def _emit_brief_error(err: ContextError, as_json: bool) -> None:
             payload["query"] = err.query
         if err.path:
             payload["path"] = err.path
+            if err.kind in (ErrorKind.MISSING_API_KEY, ErrorKind.OFFLINE):
+                rubric_path = briefing_rubric_path()
+                if rubric_path is not None:
+                    payload["rubric_path"] = str(rubric_path)
         if err.suggestions:
             payload["suggestions"] = err.suggestions
         print(json.dumps(payload, indent=2))

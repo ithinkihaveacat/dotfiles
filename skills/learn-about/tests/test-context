@@ -14,7 +14,7 @@ CACHE_DIR="$WORK/cache"
 MD_DIR="$WORK/md_dir"
 trap 'if [[ -n "${MOCK_PID:-}" ]]; then kill "$MOCK_PID" 2>/dev/null || true; wait "$MOCK_PID" 2>/dev/null || true; fi; rm -rf "$WORK"' EXIT
 
-echo "1..22"
+echo "1..25"
 
 diag() {
   while IFS= read -r line; do
@@ -193,7 +193,9 @@ assert d["entry_count"] == 2, d
 assert d["path"] and os.path.isfile(d["path"]), d
 assert "Root file" in d["briefing"] and "Subdir file" in d["briefing"]
 assert "**Loaded `" in d["receipt_markdown"] and "direct" in d["receipt_markdown"], d
-assert "Root file" in d["system_context"] and "do not read `SKILL.md`" in d["system_context"], d
+assert "Loaded authoritative reference context" in d["system_context"], d
+assert "Root file" in d["system_context"], d
+assert "request above" not in d["system_context"], d
 '; then
     echo "ok 11 - brief loads small local directory directly without network or API key"
   else
@@ -298,11 +300,13 @@ fi
 if ! BRIEF_OFF=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=1 GEMINI_API_KEY="dummy" \
   "$BIN" brief gemini-api --max-raw-bytes 10 --json 2>"$WORK/err15"); then
   if printf '%s\n' "$BRIEF_OFF" | python3 -c '
-import json, sys
+import json, os, sys
 d = json.load(sys.stdin)
 assert d["status"] == "error", d
 assert d["error_kind"] == "offline", d
 assert d["path"].endswith("gemini-api.md"), d
+assert os.path.isabs(d["rubric_path"]) and os.path.isfile(d["rubric_path"]), d
+assert d["rubric_path"].endswith("references/briefing-rubric.md"), d
 assert "AGENT_OFFLINE" in d["error"] and "gemini-api.md" in d["error"], d
 '; then
     echo "ok 15 - brief blocks large-bundle distillation under AGENT_OFFLINE=1"
@@ -318,11 +322,13 @@ fi
 if ! BRIEF_NOKEY=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=0 GEMINI_API_KEY="" \
   "$BIN" brief gemini-api --max-raw-bytes 10 --json 2>"$WORK/err16"); then
   if printf '%s\n' "$BRIEF_NOKEY" | python3 -c '
-import json, sys
+import json, os, sys
 d = json.load(sys.stdin)
 assert d["status"] == "error", d
 assert d["error_kind"] == "missing_api_key", d
 assert d["path"].endswith("gemini-api.md"), d
+assert os.path.isabs(d["rubric_path"]) and os.path.isfile(d["rubric_path"]), d
+assert d["rubric_path"].endswith("references/briefing-rubric.md"), d
 assert "GEMINI_API_KEY" in d["error"], d
 '; then
     echo "ok 16 - brief reports missing GEMINI_API_KEY for large bundles"
@@ -592,4 +598,84 @@ then
   echo "ok 22 - references/briefing-rubric.md exists with all 6 rules"
 else
   echo "not ok 22 - references/briefing-rubric.md missing or malformed"
+fi
+
+# Seed cached "skills" entry and a matching local skills/learn-about tree
+cat >"$SEED_CACHE/skills.md" <<'EOF'
+# Context: Agent skills format specification and authoring guide
+
+### Table of Contents
+
+1. [Entry 1](#entry-1) (lines 9-12) — `curl -sfSL 'https://example.com/skills.md'`
+
+---
+
+### <a id="entry-1"></a>Entry 1: `curl -sfSL 'https://example.com/skills.md'`
+
+```markdown
+Skills spec content.
+```
+EOF
+HIJACK_DIR="$WORK/hijack_cwd"
+mkdir -p "$HIJACK_DIR/skills/learn-about"
+printf 'Local skill file.\n' >"$HIJACK_DIR/skills/learn-about/SKILL.md"
+
+# Test 23: local dir mentioned in focus clause does not hijack leading catalog entry
+if BRIEF_CAT_FOCUS=$(cd "$HIJACK_DIR" && TMPDIR="$WORK" CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=1 GEMINI_API_KEY="" \
+  "$BIN" brief --request "skills, compare with skills/learn-about" --json 2>"$WORK/err23"); then
+  if printf '%s\n' "$BRIEF_CAT_FOCUS" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "ok", d
+assert d["target"] == "skills", d
+assert d["focus"] == "compare with skills/learn-about", d
+assert "Skills spec content." in d["briefing"], d
+'; then
+    echo "ok 23 - focus-clause local directory does not hijack leading catalog entry"
+  else
+    echo "not ok 23 - leading catalog entry with path in focus routed wrongly"
+    diag "$BRIEF_CAT_FOCUS"
+  fi
+else
+  echo "not ok 23 - brief --request with path in focus failed"
+  diag "$(cat "$WORK/err23")"
+fi
+
+# Test 24: typo in relative slash path under existing parent fails fast without matching catalog
+LOG_LINES_BEFORE=$(wc -l <"$MOCK_LOG")
+if ! BRIEF_TYPO=$(cd "$HIJACK_DIR" && CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=0 GEMINI_API_KEY="test-key" \
+  GEMINI_API_BASE_URL="$MOCK_URL" \
+  "$BIN" brief --request "skills/learn-abotu" --json 2>"$WORK/err24"); then
+  LOG_LINES_AFTER=$(wc -l <"$MOCK_LOG")
+  if [[ "$LOG_LINES_BEFORE" == "$LOG_LINES_AFTER" ]] &&
+    printf '%s\n' "$BRIEF_TYPO" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "not_found", d
+assert "directory not found" in d["error"], d
+'; then
+    echo "ok 24 - typo in relative slash path fails fast instead of matching catalog or LLM router"
+  else
+    echo "not ok 24 - typo in relative slash path did not fail fast as expected"
+    diag "$BRIEF_TYPO"
+  fi
+else
+  echo "not ok 24 - typo in relative slash path unexpectedly succeeded"
+fi
+
+# Test 25: slash token without matching local parent still does not silently match catalog entry
+if ! BRIEF_SLASH_MISS=$(cd "$WORK" && CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=1 GEMINI_API_KEY="" \
+  "$BIN" brief --request "skills/learn-abotu" --json 2>"$WORK/err25"); then
+  if printf '%s\n' "$BRIEF_SLASH_MISS" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "not_found", d
+'; then
+    echo "ok 25 - slash token without local parent does not silently match catalog entry"
+  else
+    echo "not ok 25 - slash token returned unexpected JSON"
+    diag "$BRIEF_SLASH_MISS"
+  fi
+else
+  echo "not ok 25 - slash token unexpectedly matched catalog entry"
 fi
