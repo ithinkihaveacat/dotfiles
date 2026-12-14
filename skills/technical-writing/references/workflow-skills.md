@@ -297,6 +297,29 @@ widget's layout (cards, icons, or progress indicators) rather than a blank or
 solid-color placeholder.
 ```
 
+## Supporting Files & Subagent Prompts
+
+Structure supporting files for progressive disclosure without multi-hop
+indirection or audience confusion:
+
+- **Keep references one level deep from `SKILL.md`:** Link every reference,
+  asset, or prompt file directly from `SKILL.md` with a short note on when to
+  load it. Avoid nested subdirectories inside `references/` (such as
+  `references/<subdir>/`) and thin wrapper files that exist only to point to
+  another file—models routinely preview multi-hop chains only partially.
+- **Separate delegated prompts from orchestration instructions:** When a skill
+  delegates work to a fresh subagent or independent reviewer, keep the
+  subagent's criteria in a pure, standalone file (for example, under a top-level
+  `rubrics/` or `assets/` directory) and keep the shared delegation or
+  verification-gate protocol once in `SKILL.md`. Mixing orchestration prose into
+  a reviewer rubric risks recursive delegation and duplicates boilerplate across
+  workflows.
+- **Name prompt files by role, not step number:** Prefer role-based names such
+  as `rubrics/correctness-review.md` over workflow-step fragments like
+  `pass3.md`, and avoid redundant template placeholders when a runner already
+  supplies target metadata so the file reads cleanly both directly and when
+  hydrated by a tool.
+
 ## Bundled Scripts & Generated Command Indexes
 
 When a skill bundles executable utilities or helper tools in `scripts/`:
@@ -365,6 +388,9 @@ Before publishing or committing a reusable skill, verify that:
   meaning-changing qualifiers, and explicitly label projections or mechanisms
   under study, while detailed raw benchmark tables are recorded in associated
   persistent project/git storage when available.
+- [ ] Supporting files sit one level deep from `SKILL.md` and link directly from
+  it, with delegated subagent or reviewer prompts kept free of orchestration
+  prose and named by role rather than step number.
 - [ ] If the skill includes `references/command-index.md` (for multi-tool or
   permission-gated use), it is refreshed via `command-index-format` and linked
   from `SKILL.md` as a read-only `grep` fallback.
