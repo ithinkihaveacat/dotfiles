@@ -62,10 +62,13 @@ whole file.
 
 ### Checks, Extraction, and Benchmarks
 
-- **`attest`** — Binds cold-review attestation receipts to exact, read-only Git
-  working-tree digests (`subject`, `challenge`, `fetch`, `record`, `status`,
-  `require`) without touching `.git/index` or `.git/objects`.
-  `attest challenge --predicate NAME --rubric FILE --repo DIR`
+- **`attest`** — Binds cold-review attestation receipts to exact, read-only
+  workspace digests (`subject`, `challenge`, `fetch`, `record`, `status`,
+  `require`) without mutating `.git/index` or `.git/objects`, with pluggable
+  workspace backends under `~/.config/attest/plugins/*.py`
+  (`--plugin-template`).
+  `attest challenge --predicate NAME --rubric FILE --target DIR` (`--repo`
+  alias)
 - **`satisfies`** — Boolean check on `stdin`; exit code is the answer (`0` true,
   `1` false). `satisfies "CONDITION" < file.txt`
 - **`pacioli`** — Extracts a structured purchase record from a receipt email.

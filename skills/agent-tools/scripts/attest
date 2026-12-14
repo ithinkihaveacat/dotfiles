@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 # Tests: skills/agent-tools/tests/test-attest
-"""Bind cold-review attestation receipts to exact Git working-tree digests."""
+"""Bind cold-review attestation receipts to exact read-only workspace digests."""
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -17,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import traceback
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn
@@ -25,7 +28,16 @@ PROG = "attest"
 DEFAULT_TTL = 900
 DEFAULT_ISSUER = "cold-subagent"
 RESERVED_VARS = frozenset(
-    {"nonce", "subject", "predicate", "repo", "expires_at", "rubric_version"}
+    {
+        "nonce",
+        "subject",
+        "predicate",
+        "repo",
+        "target",
+        "review_path",
+        "expires_at",
+        "rubric_version",
+    }
 )
 _VAR_RE = re.compile(r"\{\{([A-Za-z0-9_.-]+)\}\}")
 # Env vars that uniquely identify an individual agent/subagent invocation.
@@ -275,6 +287,247 @@ def compute_worktree_subject(repo: Path) -> tuple[str, Path, str | None]:
     return f"worktree-sha256:{h.hexdigest()}", toplevel, head
 
 
+# --- Workspace Backends & Plugins --------------------------------------------
+
+
+@dataclasses.dataclass(slots=True, frozen=True)
+class Snapshot:
+    """Immutable read-only fingerprint of a target repository or workspace."""
+
+    subject: str
+    root: Path
+    revision: str | None = None
+    backend: str = ""
+    review_path: Path | None = None
+    inspect_hints: tuple[str, ...] = ()
+
+
+class WorkspaceBackend:
+    """Base class for attest workspace backends (built-in Git or plugins)."""
+
+    name: str = ""
+
+    def detect(self, target: Path) -> bool:
+        """Return True if this backend owns `target` (must be fast and read-only)."""
+        return False
+
+    def snapshot(self, target: Path) -> Snapshot:
+        """Compute a strictly read-only Snapshot for `target`."""
+        raise NotImplementedError
+
+
+class GitBackend(WorkspaceBackend):
+    """Built-in read-only Git working-tree backend."""
+
+    name = "git"
+
+    def detect(self, target: Path) -> bool:
+        cur = target.resolve()
+        if cur.is_file():
+            cur = cur.parent
+        return any((candidate / ".git").exists() for candidate in (cur, *cur.parents))
+
+    def snapshot(self, target: Path) -> Snapshot:
+        subject, toplevel, head = compute_worktree_subject(target)
+        return Snapshot(
+            subject=subject,
+            root=toplevel,
+            revision=head,
+            backend=self.name,
+        )
+
+
+class PluginAPI:
+    """API surface passed to each plugin's top-level `register(api)`."""
+
+    Snapshot = Snapshot
+    WorkspaceBackend = WorkspaceBackend
+    AttestError = AttestError
+
+    def __init__(self) -> None:
+        self._backends: list[WorkspaceBackend] = []
+
+    def register_backend(
+        self, backend: WorkspaceBackend | type[WorkspaceBackend]
+    ) -> None:
+        if isinstance(backend, type):
+            if not issubclass(backend, WorkspaceBackend):
+                raise TypeError(
+                    f"expected WorkspaceBackend instance or subclass, got {backend.__name__}"
+                )
+            instance = backend()
+        elif isinstance(backend, WorkspaceBackend):
+            instance = backend
+        else:
+            raise TypeError(
+                f"expected WorkspaceBackend instance or subclass, got {type(backend).__name__}"
+            )
+        name = (instance.name or "").strip()
+        if not name:
+            raise ValueError(
+                f"backend {type(instance).__name__} must set a non-empty 'name'"
+            )
+        self._backends = [b for b in self._backends if (b.name or "").strip() != name]
+        self._backends.append(instance)
+
+
+def plugins_dir() -> Path:
+    if override := os.environ.get("ATTEST_PLUGINS_DIR"):
+        return Path(override).expanduser()
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "attest" / "plugins"
+
+
+def _invoke_plugin_register(mod: Any, api: PluginAPI) -> None:
+    register = getattr(mod, "register", None)
+    if not callable(register):
+        raise TypeError("plugin defines no callable register(api)")
+    register(api)
+
+
+def _load_plugin_file(filepath: Path, api: PluginAPI) -> None:
+    module_name = f"attest_plugin_{filepath.stem}"
+    spec = importlib.util.spec_from_file_location(module_name, filepath)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot create module spec for {filepath}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+        _invoke_plugin_register(mod, api)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+
+
+def load_backends() -> list[WorkspaceBackend]:
+    """Load alphabetical plugin backends, with built-in GitBackend last."""
+    api = PluginAPI()
+    directory = plugins_dir()
+    debug = os.environ.get("ATTEST_DEBUG") == "1"
+    if directory.is_dir():
+        for filepath in sorted(directory.glob("*.py")):
+            try:
+                _load_plugin_file(filepath, api)
+            except Exception as err:
+                print(
+                    f"{PROG}: warning: failed to load plugin {filepath}: {err}",
+                    file=sys.stderr,
+                )
+                if debug:
+                    traceback.print_exc(file=sys.stderr)
+    backends = list(api._backends)
+    if not any(b.name == GitBackend.name for b in backends):
+        backends.append(GitBackend())
+    return backends
+
+
+def _validate_snapshot(snap: Snapshot, backend_name: str) -> Snapshot:
+    if not isinstance(snap, Snapshot):
+        raise AttestError(
+            f"backend {backend_name!r} returned {type(snap).__name__}, expected Snapshot"
+        )
+    if not snap.subject or not snap.subject.strip():
+        raise AttestError(f"backend {backend_name!r} returned an empty subject digest")
+    actual_backend = (snap.backend or "").strip()
+    if not actual_backend:
+        return dataclasses.replace(snap, backend=backend_name)
+    if actual_backend != backend_name:
+        raise AttestError(
+            f"backend {backend_name!r} returned mismatched snapshot backend {actual_backend!r}"
+        )
+    return dataclasses.replace(snap, backend=backend_name)
+
+
+def _call_backend_snapshot(backend: WorkspaceBackend, target: Path) -> Snapshot:
+    name = (backend.name or "").strip()
+    try:
+        snap = backend.snapshot(target)
+    except AttestError:
+        raise
+    except Exception as err:
+        if os.environ.get("ATTEST_DEBUG") == "1":
+            traceback.print_exc(file=sys.stderr)
+        raise AttestError(f"backend {name!r} failed: {err}") from err
+    return _validate_snapshot(snap, name)
+
+
+def resolve_snapshot(target: Path, *, expected_backend: str | None = None) -> Snapshot:
+    """Resolve `target` through registered workspace plugins (defaulting to Git)."""
+    expanded = target.expanduser()
+    if not expanded.exists():
+        raise AttestError(f"target path does not exist: {expanded}")
+    backends = load_backends()
+    if expected_backend is not None:
+        match = next(
+            (b for b in backends if (b.name or "").strip() == expected_backend), None
+        )
+        if match is None:
+            raise AttestError(
+                f"attest backend {expected_backend!r} is not installed "
+                f"(checked {plugins_dir()})"
+            )
+        return _call_backend_snapshot(match, expanded)
+    debug = os.environ.get("ATTEST_DEBUG") == "1"
+    for backend in backends:
+        bname = (backend.name or "").strip()
+        try:
+            matched = backend.detect(expanded)
+        except Exception as err:
+            print(
+                f"{PROG}: warning: backend {bname!r} detect() failed: {err}",
+                file=sys.stderr,
+            )
+            if debug:
+                traceback.print_exc(file=sys.stderr)
+            continue
+        if matched:
+            return _call_backend_snapshot(backend, expanded)
+    # Fall through to GitBackend so standard non-git error messages remain clear.
+    git_backend = next(b for b in backends if b.name == GitBackend.name)
+    return _call_backend_snapshot(git_backend, expanded)
+
+
+PLUGIN_TEMPLATE = '''\
+"""Example attest workspace backend plugin.
+
+Install under ${XDG_CONFIG_HOME:-~/.config}/attest/plugins/ (use numeric
+prefixes such as 10_myvcs.py to control detection order; built-in git runs
+last). Keep register(api) fast and side-effect-free (no network calls,
+subprocesses, or disk writes).
+"""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+
+def register(api):
+    class CustomBackend(api.WorkspaceBackend):
+        name = "custom"
+
+        def detect(self, target: Path) -> bool:
+            """Return True when this backend owns `target` (fast, read-only)."""
+            return (target.resolve() / ".custom-vcs").is_dir()
+
+        def snapshot(self, target: Path):
+            """Compute a strictly read-only Snapshot for `target`."""
+            root = target.resolve()
+            digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()
+            return api.Snapshot(
+                subject=f"custom-sha256:{digest}",
+                root=root,
+                revision=None,
+                backend=self.name,
+                review_path=None,
+                inspect_hints=("Status: custom-vcs status", "Diff: custom-vcs diff"),
+            )
+
+    api.register_backend(CustomBackend)
+'''
+
+
 # --- Helpers -----------------------------------------------------------------
 
 
@@ -404,8 +657,6 @@ def evaluate_target(
     expected_vars: dict[str, str] | None = None,
     after: datetime | None = None,
 ) -> dict[str, Any]:
-    live_subject, toplevel, head = compute_worktree_subject(repo)
-    repo_str = str(toplevel)
     rubric_version: str | None = None
     if rubric is not None:
         _, rubric_version, _ = read_rubric(rubric)
@@ -416,20 +667,32 @@ def evaluate_target(
     if nonce is not None:
         record = next((r for r in records if r.get("nonce") == nonce), None)
         if record is None:
+            snap = resolve_snapshot(repo)
+            repo_str = str(snap.root)
             return {
                 "status": "missing",
                 "nonce": nonce,
                 "predicate": predicate,
-                "subject": live_subject,
+                "subject": snap.subject,
                 "repo": repo_str,
-                "head": head,
+                "target": repo_str,
+                "head": snap.revision,
+                "revision": snap.revision,
+                "backend": snap.backend,
                 "latest": None,
                 "attempts": [],
             }
-        rec_repo = (record.get("evidence") or {}).get("repo")
+        rec_ev = record.get("evidence") or {}
+        rec_backend = rec_ev.get("backend") or "git"
+        snap = resolve_snapshot(repo, expected_backend=rec_backend)
+        live_subject = snap.subject
+        repo_str = str(snap.root)
+        head = snap.revision
+        backend = snap.backend
+        rec_repo = rec_ev.get("repo")
         if rec_repo != repo_str:
             raise AttestError(
-                f"nonce {nonce} belongs to repository {rec_repo}, not {repo_str}"
+                f"nonce {nonce} belongs to target {rec_repo}, not {repo_str}"
             )
         if predicate is not None and record.get("predicate") != predicate:
             raise AttestError(
@@ -445,7 +708,7 @@ def evaluate_target(
                 f"not {rubric_version}"
             )
         if req_vars and not _vars_match(record, req_vars):
-            actual = (record.get("evidence") or {}).get("vars") or {}
+            actual = rec_ev.get("vars") or {}
             mismatches = ", ".join(
                 f"{k} (expected {v!r}, got {actual.get(k)!r})"
                 for k, v in sorted(req_vars.items())
@@ -464,17 +727,26 @@ def evaluate_target(
             "predicate": record.get("predicate"),
             "subject": live_subject,
             "repo": repo_str,
+            "target": repo_str,
             "head": head,
+            "revision": head,
+            "backend": backend,
             "latest": record,
             "attempts": [record],
         }
 
+    snap = resolve_snapshot(repo)
+    live_subject = snap.subject
+    repo_str = str(snap.root)
+    head = snap.revision
+    backend = snap.backend
     assert predicate is not None
     scoped_indexed = [
         (idx, r)
         for idx, r in enumerate(records)
         if r.get("predicate") == predicate
         and (r.get("evidence") or {}).get("repo") == repo_str
+        and (r.get("evidence") or {}).get("backend", "git") == backend
         and (rubric_version is None or r.get("rubric_version") == rubric_version)
         and (not req_vars or _vars_match(r, req_vars))
         and (after is None or _created_after(r, after))
@@ -498,7 +770,10 @@ def evaluate_target(
         "predicate": predicate,
         "subject": live_subject,
         "repo": repo_str,
+        "target": repo_str,
         "head": head,
+        "revision": head,
+        "backend": backend,
         "latest": latest,
         "attempts": scoped_sorted,
     }
@@ -507,6 +782,9 @@ def evaluate_target(
 def render_fetch_prompt(record: dict[str, Any], rubric_text: str) -> str:
     ev = record["evidence"]
     repo = ev["repo"]
+    review_path = ev.get("review_path") or repo
+    backend = ev.get("backend", "git")
+    inspect_hints = ev.get("inspect_hints") or []
     nonce = record["nonce"]
     subject = record["subject"]
     predicate = record["predicate"]
@@ -518,6 +796,8 @@ def render_fetch_prompt(record: dict[str, Any], rubric_text: str) -> str:
         "subject": subject,
         "predicate": predicate,
         "repo": repo,
+        "target": repo,
+        "review_path": review_path,
         "expires_at": record["expires_at"],
         "rubric_version": record["rubric_version"],
     }
@@ -530,8 +810,8 @@ def render_fetch_prompt(record: dict[str, Any], rubric_text: str) -> str:
         "",
         (
             "You are an independent, read-only reviewer. Do not edit any files "
-            "in the repository. Inspect the live working tree against the rubric "
-            "below and record an honest pass or fail verdict."
+            "in the target repository or workspace. Inspect the live target "
+            "against the rubric below and record an honest pass or fail verdict."
         ),
         "",
         "## Target",
@@ -539,10 +819,20 @@ def render_fetch_prompt(record: dict[str, Any], rubric_text: str) -> str:
         f"- **Nonce**: `{nonce}`",
         f"- **Predicate**: `{predicate}`",
         f"- **Subject**: `{subject}`",
-        f"- **Repository**: `{repo}`",
+        f"- **Target**: `{repo}`",
+    ]
+    if backend and backend != "git":
+        lines.append(f"- **Backend**: `{backend}`")
+    if review_path and review_path != repo:
+        lines.append(f"- **Read-only snapshot**: `{review_path}`")
+    lines += [
         f"- **Rubric**: `{ev['rubric_path']}` (`{record['rubric_version']}`)",
         f"- **Expires at**: `{record['expires_at']}`",
     ]
+    if inspect_hints:
+        lines += ["", "## Inspection Hints", ""]
+        for hint in inspect_hints:
+            lines.append(f"- {hint}")
     if variables:
         lines += ["", "## Context", ""]
         for key, val in sorted(variables.items()):
@@ -577,11 +867,23 @@ def render_fetch_prompt(record: dict[str, Any], rubric_text: str) -> str:
 
 
 def cmd_subject(args: argparse.Namespace) -> int:
-    subject, toplevel, head = compute_worktree_subject(Path(args.repo))
+    snap = resolve_snapshot(Path(args.target))
     if args.json:
-        emit_json({"subject": subject, "repo": str(toplevel), "head": head})
+        payload: dict[str, Any] = {
+            "subject": snap.subject,
+            "repo": str(snap.root),
+            "target": str(snap.root),
+            "head": snap.revision,
+            "revision": snap.revision,
+            "backend": snap.backend,
+        }
+        if snap.review_path is not None:
+            payload["review_path"] = str(snap.review_path)
+        if snap.inspect_hints:
+            payload["inspect_hints"] = list(snap.inspect_hints)
+        emit_json(payload)
     else:
-        print(subject)
+        print(snap.subject)
     return 0
 
 
@@ -592,30 +894,36 @@ def cmd_challenge(args: argparse.Namespace) -> int:
     _, rubric_version, rubric_path = read_rubric(Path(args.rubric))
     variables = parse_vars(args.var)
     ttl = effective_ttl(args.ttl)
-    subject, toplevel, head = compute_worktree_subject(Path(args.repo))
+    snap = resolve_snapshot(Path(args.target))
     created = datetime.now(UTC)
     expires = created + timedelta(seconds=ttl)
     nonce = f"att-{secrets.token_hex(12)}"
     challenger_session, _ = _caller_session()
+    evidence: dict[str, Any] = {
+        "repo": str(snap.root),
+        "head": snap.revision,
+        "backend": snap.backend,
+        "rubric_path": str(rubric_path),
+        "vars": variables,
+        "challenger_session": challenger_session,
+        "recorder_session": None,
+        "same_session": None,
+    }
+    if snap.review_path is not None:
+        evidence["review_path"] = str(snap.review_path)
+    if snap.inspect_hints:
+        evidence["inspect_hints"] = list(snap.inspect_hints)
     record: dict[str, Any] = {
         "version": 1,
         "nonce": nonce,
-        "subject": subject,
+        "subject": snap.subject,
         "predicate": predicate,
         "rubric_version": rubric_version,
         "issuer": args.issuer,
         "status": "pending",
         "summary": None,
         "blockers": [],
-        "evidence": {
-            "repo": str(toplevel),
-            "head": head,
-            "rubric_path": str(rubric_path),
-            "vars": variables,
-            "challenger_session": challenger_session,
-            "recorder_session": None,
-            "same_session": None,
-        },
+        "evidence": evidence,
         "created_at": _format_iso_utc(created),
         "expires_at": _format_iso_utc(expires),
         "recorded_at": None,
@@ -628,8 +936,12 @@ def cmd_challenge(args: argparse.Namespace) -> int:
     else:
         print(f"nonce      {nonce}")
         print(f"predicate  {predicate}")
-        print(f"subject    {subject}")
-        print(f"repo       {toplevel}")
+        print(f"subject    {snap.subject}")
+        print(f"target     {snap.root}")
+        if snap.backend != "git":
+            print(f"backend    {snap.backend}")
+        if snap.review_path is not None and snap.review_path != snap.root:
+            print(f"snapshot   {snap.review_path}")
         print(f"expires_at {record['expires_at']}")
         print(f"next       {fetch_cmd}")
     return 0
@@ -653,11 +965,11 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         raise AttestError(
             f"nonce {args.nonce} has no rubric_path (created by a domain-specific tool)"
         )
-    live_subject, _, _ = compute_worktree_subject(Path(repo_raw))
-    if live_subject != record["subject"]:
+    live = resolve_snapshot(Path(repo_raw), expected_backend=ev.get("backend", "git"))
+    if live.subject != record["subject"]:
         raise AttestError(
             f"working tree changed since challenge {args.nonce} "
-            f"(expected {record['subject']}, got {live_subject}); "
+            f"(expected {record['subject']}, got {live.subject}); "
             "request a new challenge"
         )
     rubric_text, current_version, _ = read_rubric(Path(rubric_raw))
@@ -702,13 +1014,16 @@ def cmd_record(args: argparse.Namespace) -> int:
                 f"subject mismatch for {args.nonce}: "
                 f"expected {record.get('subject')}, got {args.subject}"
             )
-        repo_raw = (record.get("evidence") or {}).get("repo")
+        ev = record.setdefault("evidence", {})
+        repo_raw = ev.get("repo")
         if repo_raw:
-            live_subject, _, _ = compute_worktree_subject(Path(repo_raw))
-            if live_subject != record["subject"]:
+            live = resolve_snapshot(
+                Path(repo_raw), expected_backend=ev.get("backend", "git")
+            )
+            if live.subject != record["subject"]:
                 raise AttestError(
                     f"working tree changed during review "
-                    f"(expected {record['subject']}, got {live_subject}); "
+                    f"(expected {record['subject']}, got {live.subject}); "
                     "request a new challenge"
                 )
         record["status"] = args.status
@@ -717,7 +1032,6 @@ def cmd_record(args: argparse.Namespace) -> int:
         if args.issuer is not None:
             record["issuer"] = args.issuer
         record["recorded_at"] = _now_utc()
-        ev = record.setdefault("evidence", {})
         recorder_session, recorder_is_per_agent = _caller_session()
         challenger_session = ev.get("challenger_session")
         ev["recorder_session"] = recorder_session
@@ -750,7 +1064,9 @@ def _print_status(ev: dict[str, Any]) -> None:
     if ev.get("predicate"):
         print(f"predicate  {ev['predicate']}")
     print(f"subject    {ev['subject']}")
-    print(f"repo       {ev['repo']}")
+    print(f"target     {ev['repo']}")
+    if ev.get("backend") and ev["backend"] != "git":
+        print(f"backend    {ev['backend']}")
     print(f"attempts   {len(ev['attempts'])}")
     if latest := ev["latest"]:
         print(f"latest     {latest['nonce']} ({latest['status']})")
@@ -786,7 +1102,7 @@ def _parse_after(raw: str | None) -> datetime | None:
 def cmd_status(args: argparse.Namespace) -> int:
     _validate_target_args(args)
     ev = evaluate_target(
-        repo=Path(args.repo),
+        repo=Path(args.target),
         predicate=args.predicate,
         nonce=args.nonce,
         rubric=Path(args.rubric) if args.rubric else None,
@@ -803,7 +1119,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_require(args: argparse.Namespace) -> int:
     _validate_target_args(args)
     ev = evaluate_target(
-        repo=Path(args.repo),
+        repo=Path(args.target),
         predicate=args.predicate,
         nonce=args.nonce,
         rubric=Path(args.rubric) if args.rubric else None,
@@ -842,30 +1158,32 @@ def cmd_require(args: argparse.Namespace) -> int:
 
 EPILOG = """\
 Examples:
-  # Snapshot the working tree and issue a short-lived nonce for a skill rubric
+  # Snapshot the target and issue a short-lived nonce for a skill rubric
   attest challenge --predicate correctness-review \\
       --rubric skills/agent-review/rubrics/correctness-review.md \\
-      --repo /tmp/scratch-copy --var base_ref=origin/main
+      --target /tmp/scratch-copy --var base_ref=origin/main
 
   # Cold reviewer fetches the untrimmed brief and records its verdict
   attest fetch --nonce att-0123456789abcdef01234567
   attest record --nonce att-0123456789abcdef01234567 \\
       --subject worktree-sha256:<hex> --status pass --summary "Verified correctness"
 
-  # Inspect or enforce against the live working tree (by nonce or predicate)
-  attest require --nonce att-0123456789abcdef01234567 --repo /tmp/scratch-copy
+  # Inspect or enforce against the live target (--target and --repo are aliases)
+  attest require --nonce att-0123456789abcdef01234567 --target /tmp/scratch-copy
   attest status --predicate correctness-review --repo /tmp/scratch-copy
 
 Receipts live in $ATTEST_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/attest.
-Fingerprinting is strictly read-only (hashing HEAD, staged index entries, and
-live disk contents without writing to .git/index or .git/objects). Cooperative
-subagent mode is a drift and bias guardrail rather than an adversarial security
-boundary; per-agent session IDs are compared when available to surface
-self-signed receipts.
+Workspace backend plugins load alphabetically from $ATTEST_PLUGINS_DIR, else
+${XDG_CONFIG_HOME:-~/.config}/attest/plugins/*.py (built-in Git runs last).
+Fingerprinting is strictly read-only. Cooperative subagent mode is a drift and
+bias guardrail rather than an adversarial security boundary; per-agent session
+IDs are compared when available to surface self-signed receipts.
 
 Environment:
-  ATTEST_STATE_DIR  Directory holding ledger.jsonl.
-  ATTEST_TTL        Default challenge lifetime in seconds (default: 900).
+  ATTEST_STATE_DIR    Directory holding ledger.jsonl.
+  ATTEST_PLUGINS_DIR  Directory holding *.py workspace backend plugins.
+  ATTEST_TTL          Default challenge lifetime in seconds (default: 900).
+  ATTEST_DEBUG        Set to 1 for full plugin load tracebacks.
 """
 
 
@@ -889,10 +1207,15 @@ class Parser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     parser = Parser(
         prog=PROG,
-        description="Bind cold-review attestation receipts to exact Git "
-        "working-tree digests.",
+        description="Bind cold-review attestation receipts to exact read-only "
+        "workspace digests.",
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--plugin-template",
+        action="store_true",
+        help="print a starter workspace backend plugin and exit",
     )
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
@@ -901,16 +1224,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     subj = command(
         "subject",
-        "Print the live read-only working-tree digest (worktree-sha256:<hex>)",
+        "Print the live read-only target digest (e.g. worktree-sha256:<hex>)",
     )
     subj.add_argument(
-        "--repo", default=".", metavar="DIR", help="repository to snapshot (default: .)"
+        "--target",
+        "--repo",
+        dest="target",
+        default=".",
+        metavar="PATH",
+        help="target repository or workspace to snapshot (default: .)",
     )
     subj.add_argument("--json", action="store_true", help="print JSON")
 
     ch = command(
         "challenge",
-        "Snapshot the working tree and issue a short-lived review nonce",
+        "Snapshot the target and issue a short-lived review nonce",
     )
     ch.add_argument(
         "--predicate",
@@ -925,7 +1253,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="skill-owned Markdown rubric file to serve on fetch",
     )
     ch.add_argument(
-        "--repo", default=".", metavar="DIR", help="repository to snapshot (default: .)"
+        "--target",
+        "--repo",
+        dest="target",
+        default=".",
+        metavar="PATH",
+        help="target repository or workspace to snapshot (default: .)",
     )
     ch.add_argument(
         "--var",
@@ -957,7 +1290,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--subject",
         required=True,
         metavar="HASH",
-        help="tree digest printed by fetch (worktree-sha256:<hex>)",
+        help="target digest printed by fetch (e.g. worktree-sha256:<hex>)",
     )
     rec.add_argument(
         "--status", required=True, choices=("pass", "fail"), help="review verdict"
@@ -975,9 +1308,12 @@ def build_parser() -> argparse.ArgumentParser:
     for name, help_text in (
         (
             "status",
-            "Show attestation state for a predicate or nonce against the live tree",
+            "Show attestation state for a predicate or nonce against the live target",
         ),
-        ("require", "Exit 0 if a non-expired pass matches the live tree, else exit 1"),
+        (
+            "require",
+            "Exit 0 if a non-expired pass matches the live target, else exit 1",
+        ),
     ):
         p = command(name, help_text)
         p.add_argument("--predicate", metavar="NAME", help="predicate identifier")
@@ -999,10 +1335,12 @@ def build_parser() -> argparse.ArgumentParser:
             help="require challenge created at or after this ISO-8601 UTC timestamp",
         )
         p.add_argument(
+            "--target",
             "--repo",
+            dest="target",
             default=".",
-            metavar="DIR",
-            help="repository to inspect (default: .)",
+            metavar="PATH",
+            help="target repository or workspace to inspect (default: .)",
         )
         p.add_argument("--json", action="store_true", help="print JSON")
 
@@ -1022,6 +1360,9 @@ HANDLERS = {
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if args.plugin_template:
+        sys.stdout.write(PLUGIN_TEMPLATE)
+        return 0
     if args.command is None:
         parser.print_help()
         return 0

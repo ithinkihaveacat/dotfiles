@@ -4,6 +4,7 @@ set -l commands subject challenge fetch record status require
 
 complete -c attest -f
 complete -c attest -s h -l help -d 'Show help and exit'
+complete -c attest -n "not __fish_seen_subcommand_from $commands" -l plugin-template -d 'Print a starter workspace backend plugin'
 
 complete -c attest -n "not __fish_seen_subcommand_from $commands" -a subject -d 'Print live working-tree digest'
 complete -c attest -n "not __fish_seen_subcommand_from $commands" -a challenge -d 'Snapshot tree and issue a review nonce'
@@ -12,7 +13,8 @@ complete -c attest -n "not __fish_seen_subcommand_from $commands" -a record -d '
 complete -c attest -n "not __fish_seen_subcommand_from $commands" -a status -d 'Show attestation state for live tree'
 complete -c attest -n "not __fish_seen_subcommand_from $commands" -a require -d 'Exit 0 if a non-expired pass matches'
 
-complete -c attest -n "__fish_seen_subcommand_from subject challenge status require" -l repo -xa "(__fish_complete_directories)" -d 'Repository path'
+complete -c attest -n "__fish_seen_subcommand_from subject challenge status require" -l target -xa "(__fish_complete_directories)" -d 'Target repository or workspace path'
+complete -c attest -n "__fish_seen_subcommand_from subject challenge status require" -l repo -xa "(__fish_complete_directories)" -d 'Repository path (alias for --target)'
 complete -c attest -n "__fish_seen_subcommand_from challenge status require" -l predicate -x -d 'Predicate identifier'
 complete -c attest -n "__fish_seen_subcommand_from challenge status require" -l rubric -r -F -d 'Skill-owned rubric file'
 complete -c attest -n "__fish_seen_subcommand_from challenge status require" -l var -x -d 'Template/context variable (KEY=VAL)'
