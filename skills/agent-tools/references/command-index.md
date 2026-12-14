@@ -15,6 +15,8 @@
 - [caxton](#caxton) - Transform, refactor or audit selected repository paths
 - [emerson](#emerson) - Generate essay-length analysis from text
 - [pascal](#pascal) - Ask a question and get a short response
+- [attest](#attest) - Bind cold-review attestation receipts to Git working-tree
+  digests
 - [satisfies](#satisfies) - Evaluate boolean conditions against text
 - [pacioli](#pacioli) - Extract a structured purchase record from a receipt
   email
@@ -857,6 +859,66 @@ curl -s -X POST \
       cacheControl: { mode: "OFF" }
     }')" | jq -r '.candidates[0].content.parts[0].text' | fmt -w 80
 ```
+
+______________________________________________________________________
+
+## attest
+
+Bind cold-review attestation receipts to exact Git working-tree digests using a
+temporary index and a shared JSONL ledger under
+`${XDG_STATE_HOME:-~/.local/state}/attest`.
+
+### Help
+
+<!-- generated: ../scripts/attest --help -->
+
+```text
+usage: attest [-h] COMMAND ...
+
+Bind cold-review attestation receipts to exact Git working-tree digests.
+
+positional arguments:
+  COMMAND
+    subject    Print the live read-only working-tree digest (worktree-
+               sha256:<hex>)
+    challenge  Snapshot the working tree and issue a short-lived review nonce
+    fetch      Print the untrimmed review brief for a challenge nonce
+    record     Record a pass or fail verdict for a challenge nonce
+    status     Show attestation state for a predicate or nonce against the
+               live tree
+    require    Exit 0 if a non-expired pass matches the live tree, else exit 1
+
+options:
+  -h, --help   show this help message and exit
+
+Examples:
+  # Snapshot the working tree and issue a short-lived nonce for a skill rubric
+  attest challenge --predicate complexity-audit:pass3 \
+      --rubric skills/agent-review/references/rubrics/complexity-pass3.md \
+      --repo /tmp/scratch-copy --var base_ref=origin/main
+
+  # Cold reviewer fetches the untrimmed brief and records its verdict
+  attest fetch --nonce att-0123456789abcdef01234567
+  attest record --nonce att-0123456789abcdef01234567 \
+      --subject worktree-sha256:<hex> --status pass --summary "Verified correctness"
+
+  # Inspect or enforce against the live working tree (by nonce or predicate)
+  attest require --nonce att-0123456789abcdef01234567 --repo /tmp/scratch-copy
+  attest status --predicate complexity-audit:pass3 --repo /tmp/scratch-copy
+
+Receipts live in $ATTEST_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/attest.
+Fingerprinting is strictly read-only (hashing HEAD, staged index entries, and
+live disk contents without writing to .git/index or .git/objects). Cooperative
+subagent mode is a drift and bias guardrail rather than an adversarial security
+boundary; per-agent session IDs are compared when available to surface
+self-signed receipts.
+
+Environment:
+  ATTEST_STATE_DIR  Directory holding ledger.jsonl.
+  ATTEST_TTL        Default challenge lifetime in seconds (default: 900).
+```
+
+<!-- /generated -->
 
 ______________________________________________________________________
 

@@ -5,17 +5,21 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+REPO_ROOT="$(cd "$DIR/../../.." >/dev/null 2>&1 && pwd)"
 BIN="$DIR/../scripts/andon"
+RUBRIC="$DIR/../references/rubrics/andon-fix.md"
+export PATH="$REPO_ROOT/bin:$PATH"
 
-if ! command -v python3 >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
-  echo "1..0 # SKIP python3 or jq not installed"
+if ! command -v python3 >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
+  echo "1..0 # SKIP python3, jq, or git not installed"
   exit 0
 fi
 
 TMP=$(mktemp -d)
 trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 export ANDON_STATE_DIR="$TMP/state"
-unset ANDON_LEVEL
+export XDG_STATE_HOME="$TMP/xdg"
+unset ANDON_LEVEL ATTEST_STATE_DIR ATTEST_TTL
 
 test_num=0
 ok() {
@@ -30,7 +34,7 @@ not_ok() {
 }
 detail=""
 
-echo "1..26"
+echo "1..35"
 
 # 1: a pull from flags prints its ID on stdout and guidance on stderr
 id1=$("$BIN" pull --color yellow --kind stale_instruction \
@@ -86,17 +90,17 @@ else
   not_ok "show resolves a 4-character suffix and refuses 2" "$detail"
 fi
 
-# 6: the fix prompt ends with the command that clears it, and offers the session
+# 6: the fix prompt guides attestation, ends with resolve, and offers the session
 prompt=$("$BIN" prompt "$id2")
 detail="$prompt"
-if [[ "$prompt" == *"andon resolve $id2 --all-matching"* && "$prompt" == *"claude -p --resume session-1 --fork-session"* && "$prompt" == *"Recurrences"* ]]; then
-  ok "prompt carries resolve and session follow-up commands"
+if [[ "$prompt" == *"attest challenge --predicate andon-fix:$id2"* && "$prompt" == *"attest fetch --nonce"* && "$prompt" == *"andon resolve $id2 --all-matching"* && "$prompt" == *"claude -p --resume session-1 --fork-session"* && "$prompt" == *"Recurrences"* ]]; then
+  ok "prompt carries attest, resolve, and session follow-up commands"
 else
-  not_ok "prompt carries resolve and session follow-up commands" "$detail"
+  not_ok "prompt carries attest, resolve, and session follow-up commands" "$detail"
 fi
 
-# 7: resolve --all-matching closes the whole group
-"$BIN" resolve "$id1" --all-matching --note "Renamed the flag" 2>"$TMP/err"
+# 7: resolve --all-matching --force closes the whole group
+"$BIN" resolve "$id1" --all-matching --force --note "Renamed the flag" 2>"$TMP/err"
 detail="$("$BIN" list --json --status all)"
 if [[ "$(jq -r '[.[] | select(.status == "resolved")] | length' <<<"$detail")" == 2 && "$(jq -r '.[0].resolution_note' <<<"$detail")" == "Renamed the flag" ]]; then
   ok "resolve --all-matching closes every alert in the group"
@@ -174,7 +178,7 @@ else
 fi
 
 # 14: clear-resolved keeps only open alerts
-"$BIN" resolve "$id3" 2>/dev/null
+"$BIN" resolve "$id3" --force 2>/dev/null
 "$BIN" clear-resolved 2>/dev/null
 detail="$("$BIN" stats --json)"
 if [[ "$(jq -r '.total == .open' <<<"$detail")" == true && "$(jq -r '.by_status.resolved // 0' <<<"$detail")" == 0 ]]; then
@@ -397,4 +401,162 @@ elif [[ $status == 1 && "$(cat "$TMP/out")" == *"[FAIL]  store $TMP/locked is no
   ok "doctor fails a store that is not writable"
 else
   not_ok "doctor fails a store that is not writable" "$detail"
+fi
+
+# --- Attestation integration tests (andon + attest) --------------------------
+
+REPO="$TMP/repo"
+mkdir -p "$REPO"
+git -C "$REPO" init -q
+git -C "$REPO" config user.email "test@example.com"
+git -C "$REPO" config user.name "Test User"
+printf 'v1\n' >"$REPO/tracked.txt"
+git -C "$REPO" add tracked.txt
+git -C "$REPO" commit -q -m "initial"
+printf 'v2-fix\n' >"$REPO/tracked.txt"
+
+att_id=$("$BIN" pull --color yellow --kind stale_instruction \
+  --summary "tracked.txt documents removed flag" \
+  --details "flag --old fails with exit 1" \
+  --source "$REPO/tracked.txt" 2>/dev/null)
+
+# 27: resolve blocks without a passing attestation
+status=0
+"$BIN" resolve "$att_id" --repo "$REPO" >/dev/null 2>"$TMP/err" || status=$?
+detail="status=$status err=$(cat "$TMP/err")"
+if [[ $status == 1 && "$(cat "$TMP/err")" == *"no attestation"* ]]; then
+  ok "resolve blocks without a passing attestation"
+else
+  not_ok "resolve blocks without a passing attestation" "$detail"
+fi
+
+# 28: attest challenge + fetch renders andon-fix rubric; fail keeps resolve blocked
+ch1=$(attest challenge --predicate "andon-fix:$att_id" --rubric "$RUBRIC" \
+  --repo "$REPO" --var "alert_id=$att_id" --json)
+nonce1=$(jq -r .nonce <<<"$ch1")
+subj1=$(jq -r .subject <<<"$ch1")
+ft1=$(attest fetch --nonce "$nonce1")
+attest record --nonce "$nonce1" --subject "$subj1" --status fail \
+  --summary "missing regression test" --blocker "add regression test" 2>/dev/null
+fail_rc=0
+"$BIN" resolve "$att_id" --repo "$REPO" --nonce "$nonce1" >/dev/null 2>"$TMP/err" || fail_rc=$?
+detail="fail_rc=$fail_rc err=$(cat "$TMP/err")"
+if [[ "$ft1" == *"andon show $att_id"* && $fail_rc == 1 && "$(cat "$TMP/err")" == *"add regression test"* ]]; then
+  ok "attest fetch renders andon-fix rubric and fail blocks resolve"
+else
+  not_ok "attest fetch renders andon-fix rubric and fail blocks resolve" "$detail"
+fi
+
+# 29: pass receipt unblocks resolve --repo --nonce without --force
+ch2=$(attest challenge --predicate "andon-fix:$att_id" --rubric "$RUBRIC" \
+  --repo "$REPO" --var "alert_id=$att_id" --json)
+nonce2=$(jq -r .nonce <<<"$ch2")
+subj2=$(jq -r .subject <<<"$ch2")
+attest record --nonce "$nonce2" --subject "$subj2" --status pass \
+  --summary "verified root-cause fix" 2>/dev/null
+pass_rc=0
+"$BIN" resolve "$att_id" --repo "$REPO" --nonce "$nonce2" --note "attested fix" >/dev/null 2>"$TMP/err" || pass_rc=$?
+if [[ $pass_rc == 0 && "$("$BIN" show "$att_id" --json | jq -r .status)" == "resolved" ]]; then
+  ok "pass receipt unblocks andon resolve with --nonce"
+else
+  not_ok "pass receipt unblocks andon resolve with --nonce" "rc=$pass_rc err=$(cat "$TMP/err")"
+fi
+
+# 30: reopening an alert invalidates its previous passing receipt; a fresh challenge after reopen succeeds
+"$BIN" reopen "$att_id" 2>/dev/null
+reopen_old_rc=0
+"$BIN" resolve "$att_id" --repo "$REPO" --nonce "$nonce2" >/dev/null 2>"$TMP/err1" || reopen_old_rc=$?
+ch_post=$("attest" challenge --predicate "andon-fix:$att_id" --rubric "$RUBRIC" \
+  --repo "$REPO" --var "alert_id=$att_id" --json)
+nonce_post=$(jq -r .nonce <<<"$ch_post")
+subj_post=$(jq -r .subject <<<"$ch_post")
+attest record --nonce "$nonce_post" --subject "$subj_post" --status pass --summary "re-reviewed after reopen" 2>/dev/null
+reopen_new_rc=0
+"$BIN" resolve "$att_id" --repo "$REPO" --nonce "$nonce_post" --note "re-attested" >/dev/null 2>"$TMP/err2" || reopen_new_rc=$?
+if [[ $reopen_old_rc == 1 && "$(cat "$TMP/err1")" == *"before required cutoff"* && $reopen_new_rc == 0 ]]; then
+  ok "reopening an alert invalidates prior receipts and requires a fresh review"
+else
+  not_ok "reopening an alert invalidates prior receipts and requires a fresh review" "old=$reopen_old_rc($(cat "$TMP/err1")) new=$reopen_new_rc($(cat "$TMP/err2"))"
+fi
+
+# 31: post-pass unstaged edit marks attestation stale and blocks resolve
+att_id2=$("$BIN" pull --color yellow --kind stale_instruction \
+  --summary "second alert for stale and context tests" \
+  --details "details" --source "$REPO/tracked.txt" 2>/dev/null)
+ch_stale=$(attest challenge --predicate "andon-fix:$att_id2" --rubric "$RUBRIC" \
+  --repo "$REPO" --var "alert_id=$att_id2" --json)
+n_stale=$(jq -r .nonce <<<"$ch_stale")
+s_stale=$(jq -r .subject <<<"$ch_stale")
+attest record --nonce "$n_stale" --subject "$s_stale" --status pass --summary "ok" 2>/dev/null
+printf 'v3-after-pass\n' >"$REPO/tracked.txt"
+stale_rc=0
+"$BIN" resolve "$att_id2" --repo "$REPO" --nonce "$n_stale" >/dev/null 2>"$TMP/err" || stale_rc=$?
+if [[ $stale_rc == 1 && "$(cat "$TMP/err")" == *"stale"* ]]; then
+  ok "post-pass unstaged edit blocks andon resolve as stale"
+else
+  not_ok "post-pass unstaged edit blocks andon resolve as stale" "rc=$stale_rc err=$(cat "$TMP/err")"
+fi
+
+# 32: receipt whose --var alert_id points to a different alert is rejected
+ch_wrong_alert=$(attest challenge --predicate "andon-fix:$att_id2" --rubric "$RUBRIC" \
+  --repo "$REPO" --var "alert_id=$att_id" --json)
+n_wa=$(jq -r .nonce <<<"$ch_wrong_alert")
+s_wa=$(jq -r .subject <<<"$ch_wrong_alert")
+attest record --nonce "$n_wa" --subject "$s_wa" --status pass --summary "reviewed wrong alert" 2>/dev/null
+wa_rc=0
+"$BIN" resolve "$att_id2" --repo "$REPO" --nonce "$n_wa" >/dev/null 2>"$TMP/err" || wa_rc=$?
+if [[ $wa_rc == 1 && "$(cat "$TMP/err")" == *"context mismatch"* ]]; then
+  ok "andon resolve rejects a receipt whose alert_id var names a different alert"
+else
+  not_ok "andon resolve rejects a receipt whose alert_id var names a different alert" "rc=$wa_rc err=$(cat "$TMP/err")"
+fi
+
+# 33: receipt created with a different rubric is rejected by andon resolve
+OTHER_RUBRIC="$TMP/other-rubric.md"
+printf '# Wrong rubric\n' >"$OTHER_RUBRIC"
+ch_other=$(attest challenge --predicate "andon-fix:$att_id2" --rubric "$OTHER_RUBRIC" \
+  --repo "$REPO" --var "alert_id=$att_id2" --json)
+n_other=$(jq -r .nonce <<<"$ch_other")
+s_other=$(jq -r .subject <<<"$ch_other")
+attest record --nonce "$n_other" --subject "$s_other" --status pass --summary "wrong rubric" 2>/dev/null
+wrong_rubric_rc=0
+"$BIN" resolve "$att_id2" --repo "$REPO" --nonce "$n_other" >/dev/null 2>"$TMP/err" || wrong_rubric_rc=$?
+if [[ $wrong_rubric_rc == 1 && "$(cat "$TMP/err")" == *"used rubric"* ]]; then
+  ok "andon resolve rejects a receipt attested against a different rubric"
+else
+  not_ok "andon resolve rejects a receipt attested against a different rubric" "rc=$wrong_rubric_rc err=$(cat "$TMP/err")"
+fi
+
+# 34: missing attest on PATH fails cleanly unless --force is passed
+noatt_rc=0
+PATH="$TMP/nouv-bin:/bin:/usr/bin" "$BIN" resolve "$att_id2" --repo "$REPO" >/dev/null 2>"$TMP/err" || noatt_rc=$?
+force_rc=0
+PATH="$TMP/nouv-bin:/bin:/usr/bin" "$BIN" resolve "$att_id2" --repo "$REPO" --force --note "override" >/dev/null 2>"$TMP/err2" || force_rc=$?
+if [[ $noatt_rc == 1 && "$(cat "$TMP/err")" == *"attest not found on PATH"* &&
+$force_rc == 0 && "$("$BIN" show "$att_id2" --json | jq -r .status)" == "resolved" ]]; then
+  ok "missing attest fails cleanly with hint and --force overrides"
+else
+  not_ok "missing attest fails cleanly with hint and --force overrides" "noatt=$noatt_rc($(cat "$TMP/err")) force=$force_rc"
+fi
+
+# 35: resolve --all-matching enforces the latest reopened_at across the whole matching group
+grp_a=$("$BIN" pull --color yellow --kind stale_instruction \
+  --summary "group alert A" --details "d" --source "$REPO/tracked.txt" 2>/dev/null)
+grp_b=$("$BIN" pull --color yellow --kind stale_instruction \
+  --summary "group alert B" --details "d" --source "$REPO/tracked.txt" 2>/dev/null)
+ch_ga=$(attest challenge --predicate "andon-fix:$grp_a" --rubric "$RUBRIC" \
+  --repo "$REPO" --var "alert_id=$grp_a" --json)
+n_ga=$(jq -r .nonce <<<"$ch_ga")
+s_ga=$(jq -r .subject <<<"$ch_ga")
+attest record --nonce "$n_ga" --subject "$s_ga" --status pass --summary "ok" 2>/dev/null
+"$BIN" resolve "$grp_b" --force 2>/dev/null
+"$BIN" reopen "$grp_b" 2>/dev/null
+grp_rc=0
+"$BIN" resolve "$grp_a" --all-matching --repo "$REPO" --nonce "$n_ga" >/dev/null 2>"$TMP/egrp" || grp_rc=$?
+if [[ $grp_rc == 1 && "$(cat "$TMP/egrp")" == *"before required cutoff"* &&
+"$("$BIN" show "$grp_a" --json | jq -r .status)" == "open" &&
+"$("$BIN" show "$grp_b" --json | jq -r .status)" == "open" ]]; then
+  ok "resolve --all-matching enforces reopen cutoff across the entire matching group"
+else
+  not_ok "resolve --all-matching enforces reopen cutoff across the entire matching group" "rc=$grp_rc err=$(cat "$TMP/egrp")"
 fi

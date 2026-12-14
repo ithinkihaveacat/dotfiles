@@ -1,0 +1,548 @@
+#!/usr/bin/env bash
+
+# Tests: skills/agent-tools/tests/test-attest
+
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+BIN="$DIR/../scripts/attest"
+
+if ! command -v python3 >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
+  echo "1..0 # SKIP python3, jq, or git not installed"
+  exit 0
+fi
+
+TMP=$(mktemp -d)
+trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
+export XDG_STATE_HOME="$TMP/xdg"
+unset ATTEST_STATE_DIR ATTEST_TTL
+
+test_num=0
+ok() {
+  test_num=$((test_num + 1))
+  echo "ok $test_num - $1"
+}
+not_ok() {
+  test_num=$((test_num + 1))
+  echo "not ok $test_num - $1"
+  [[ -n "${2:-}" ]] && printf '%s\n' "$2" | sed 's/^/# /'
+  return 0
+}
+
+echo "1..29"
+
+REPO="$TMP/repo"
+mkdir -p "$REPO"
+git -C "$REPO" init -q
+git -C "$REPO" config user.email "test@example.com"
+git -C "$REPO" config user.name "Test User"
+printf 'ignored.tmp\n' >"$REPO/.gitignore"
+printf 'v1\n' >"$REPO/tracked.txt"
+printf 'staged-v1\n' >"$REPO/staged.txt"
+git -C "$REPO" add .gitignore tracked.txt staged.txt
+git -C "$REPO" commit -q -m "initial"
+
+printf 'staged-v2\n' >"$REPO/staged.txt"
+git -C "$REPO" add staged.txt
+printf 'v2-unstaged\n' >"$REPO/tracked.txt"
+printf 'new-untracked\n' >"$REPO/untracked.txt"
+printf 'ignore-me\n' >"$REPO/ignored.tmp"
+
+RUBRIC="$TMP/rubric.md"
+cat >"$RUBRIC" <<'EOF'
+# Custom Pass 3 Rubric
+Check diff in {{repo}} against {{base_ref}} for regressions in {{scope}}.
+EOF
+
+PRED="complexity-audit:pass3"
+
+# 1: subject computes worktree-sha256 without mutating .git/index or writing .git/objects
+obj_before=$(find "$REPO/.git/objects" -type f | wc -l | tr -d ' ')
+idx_before=$(sha256sum "$REPO/.git/index" | awk '{print $1}')
+cached_before=$(git -C "$REPO" diff --cached --name-only)
+subj=$("$BIN" subject --repo "$REPO")
+obj_after=$(find "$REPO/.git/objects" -type f | wc -l | tr -d ' ')
+idx_after=$(sha256sum "$REPO/.git/index" | awk '{print $1}')
+cached_after=$(git -C "$REPO" diff --cached --name-only)
+if [[ "$subj" =~ ^worktree-sha256:[0-9a-f]{64}$ && "$obj_before" == "$obj_after" &&
+  "$idx_before" == "$idx_after" && "$cached_before" == "$cached_after" ]]; then
+  ok "subject hashes working tree read-only without touching .git/index or .git/objects"
+else
+  not_ok "subject hashes working tree read-only without touching .git/index or .git/objects" "$subj / objs=$obj_before->$obj_after"
+fi
+
+# 2: subject works when .git/objects is read-only
+if [[ $(id -u) == 0 ]]; then
+  ok "subject works on read-only .git/objects # SKIP root bypasses chmod"
+else
+  chmod -R a-w "$REPO/.git/objects"
+  ro_rc=0
+  ro_subj=$("$BIN" subject --repo "$REPO" 2>"$TMP/err") || ro_rc=$?
+  chmod -R u+w "$REPO/.git/objects"
+  if [[ $ro_rc == 0 && "$ro_subj" == "$subj" ]]; then
+    ok "subject succeeds when .git/objects is read-only"
+  else
+    not_ok "subject succeeds when .git/objects is read-only" "rc=$ro_rc subj=$ro_subj err=$(cat "$TMP/err")"
+  fi
+fi
+
+# 3: status reports missing and require exits 1 before any challenge
+st0=$("$BIN" status --predicate "$PRED" --repo "$REPO" --json)
+req0=0
+"$BIN" require --predicate "$PRED" --repo "$REPO" >/dev/null 2>"$TMP/err" || req0=$?
+if [[ "$(jq -r .status <<<"$st0")" == "missing" && $req0 == 1 && "$(cat "$TMP/err")" == *"no attestation"* ]]; then
+  ok "status reports missing and require exits 1 before challenge"
+else
+  not_ok "status reports missing and require exits 1 before challenge" "$st0 / $req0 / $(cat "$TMP/err")"
+fi
+
+# 4: challenge writes XDG_STATE_HOME/attest/ledger.jsonl and fetch substitutes --var
+ch1=$("$BIN" challenge --predicate "$PRED" --rubric "$RUBRIC" --repo "$REPO" \
+  --var base_ref=origin/main --var scope=core --json)
+nonce1=$(jq -r .nonce <<<"$ch1")
+subj1=$(jq -r .subject <<<"$ch1")
+ft1=$("$BIN" fetch --nonce "$nonce1")
+if [[ -f "$XDG_STATE_HOME/attest/ledger.jsonl" &&
+  "$subj1" == "$subj" &&
+  "$(jq -r .rubric_version <<<"$ch1")" =~ ^sha256:[0-9a-f]{64}$ &&
+  "$ft1" == *"Check diff in $REPO against origin/main for regressions in core."* &&
+  "$ft1" == *"attest record --nonce $nonce1 --subject $subj1 --status pass"* ]]; then
+  ok "challenge persists to XDG ledger and fetch renders rubric with --var substitutions"
+else
+  not_ok "challenge persists to XDG ledger and fetch renders rubric with --var substitutions" "$ch1 / $ft1"
+fi
+
+# 5: fetch rejects rubric tampering after challenge
+cp "$RUBRIC" "$TMP/rubric.bak"
+printf 'tampered\n' >>"$RUBRIC"
+tamp_rc=0
+"$BIN" fetch --nonce "$nonce1" >/dev/null 2>"$TMP/err" || tamp_rc=$?
+mv "$TMP/rubric.bak" "$RUBRIC"
+if [[ $tamp_rc == 1 && "$(cat "$TMP/err")" == *"rubric"*"changed"* ]]; then
+  ok "fetch detects rubric modification after challenge"
+else
+  not_ok "fetch detects rubric modification after challenge" "rc=$tamp_rc err=$(cat "$TMP/err")"
+fi
+
+# 6: fail recording stores blockers and require stays blocked
+"$BIN" record --nonce "$nonce1" --subject "$subj1" --status fail \
+  --summary "found race" --blocker "missing lock on close" 2>/dev/null
+req_fail=0
+"$BIN" require --predicate "$PRED" --repo "$REPO" >/dev/null 2>"$TMP/err" || req_fail=$?
+if [[ $req_fail == 1 && "$(cat "$TMP/err")" == *"missing lock on close"* ]]; then
+  ok "fail recording blocks require with blocker details"
+else
+  not_ok "fail recording blocks require with blocker details" "rc=$req_fail err=$(cat "$TMP/err")"
+fi
+
+# 7: pass recording unblocks require (by predicate and by --nonce) and preserves attempt history
+ch2=$("$BIN" challenge --predicate "$PRED" --rubric "$RUBRIC" --repo "$REPO" --json)
+nonce2=$(jq -r .nonce <<<"$ch2")
+subj2=$(jq -r .subject <<<"$ch2")
+"$BIN" record --nonce "$nonce2" --subject "$subj2" --status pass \
+  --summary "all edge cases verified" 2>/dev/null
+req_pass=0
+req_out=$("$BIN" require --predicate "$PRED" --rubric "$RUBRIC" --repo "$REPO" --json 2>"$TMP/err") || req_pass=$?
+req_nonce_rc=0
+"$BIN" require --nonce "$nonce2" --repo "$REPO" >/dev/null 2>"$TMP/err2" || req_nonce_rc=$?
+if [[ $req_pass == 0 && $req_nonce_rc == 0 &&
+  "$(jq -r .status <<<"$req_out")" == "pass" &&
+  "$(jq -r '.attempts | length' <<<"$req_out")" == 2 ]]; then
+  ok "pass recording satisfies require by predicate and --nonce with attempt history"
+else
+  not_ok "pass recording satisfies require by predicate and --nonce with attempt history" "rc=$req_pass/$req_nonce_rc out=$req_out"
+fi
+
+# 8: an old pass does NOT satisfy a newer pending review on the same tree
+ch_pend=$("$BIN" challenge --predicate "$PRED" --rubric "$RUBRIC" --repo "$REPO" --json)
+nonce_pend=$(jq -r .nonce <<<"$ch_pend")
+pend_pred_rc=0
+"$BIN" require --predicate "$PRED" --repo "$REPO" >/dev/null 2>"$TMP/err1" || pend_pred_rc=$?
+pend_nonce_rc=0
+"$BIN" require --nonce "$nonce_pend" --repo "$REPO" >/dev/null 2>"$TMP/err2" || pend_nonce_rc=$?
+if [[ $pend_pred_rc == 1 && "$(cat "$TMP/err1")" == *"pending"* &&
+$pend_nonce_rc == 1 && "$(cat "$TMP/err2")" == *"pending"* ]]; then
+  ok "old pass does not satisfy a newer pending review"
+else
+  not_ok "old pass does not satisfy a newer pending review" "pred=$pend_pred_rc($(cat "$TMP/err1")) nonce=$pend_nonce_rc($(cat "$TMP/err2"))"
+fi
+# Complete the pending challenge so subsequent tests start from pass
+"$BIN" record --nonce "$nonce_pend" --subject "$subj2" --status pass --summary "ok" 2>/dev/null
+
+# 9: attestations do not leak across repositories with identical files or across rubric edits
+REPO2="$TMP/repo2"
+cp -a "$REPO" "$REPO2"
+cross_rc=0
+"$BIN" require --predicate "$PRED" --repo "$REPO2" >/dev/null 2>"$TMP/err1" || cross_rc=$?
+cross_nonce_rc=0
+"$BIN" require --nonce "$nonce_pend" --repo "$REPO2" >/dev/null 2>"$TMP/err2" || cross_nonce_rc=$?
+RUBRIC2="$TMP/rubric2.md"
+printf '# Stricter Rubric\n' >"$RUBRIC2"
+rubric_rc=0
+"$BIN" require --predicate "$PRED" --rubric "$RUBRIC2" --repo "$REPO" >/dev/null 2>"$TMP/err3" || rubric_rc=$?
+if [[ $cross_rc == 1 && $cross_nonce_rc == 1 && "$(cat "$TMP/err2")" == *"belongs to repository"* &&
+$rubric_rc == 1 ]]; then
+  ok "attestations do not leak across repositories or changed rubrics"
+else
+  not_ok "attestations do not leak across repositories or changed rubrics" "cross=$cross_rc/$cross_nonce_rc rubric=$rubric_rc"
+fi
+
+# 10: --assume-unchanged modification still changes the fingerprint
+git -C "$REPO" update-index --assume-unchanged tracked.txt
+printf 'v2-assume-unchanged\n' >"$REPO/tracked.txt"
+au_rc=0
+"$BIN" require --predicate "$PRED" --repo "$REPO" >/dev/null 2>"$TMP/err" || au_rc=$?
+git -C "$REPO" update-index --no-assume-unchanged tracked.txt
+if [[ $au_rc == 1 && "$(cat "$TMP/err")" == *"stale"* ]]; then
+  ok "assume-unchanged file modification invalidates attestation"
+else
+  not_ok "assume-unchanged file modification invalidates attestation" "rc=$au_rc err=$(cat "$TMP/err")"
+fi
+
+# 11: staging a different version while keeping working-copy bytes identical invalidates attestation
+ch_stg=$("$BIN" challenge --predicate "$PRED" --rubric "$RUBRIC" --repo "$REPO" --json)
+n_stg=$(jq -r .nonce <<<"$ch_stg")
+s_stg=$(jq -r .subject <<<"$ch_stg")
+"$BIN" record --nonce "$n_stg" --subject "$s_stg" --status pass --summary "ok" 2>/dev/null
+orig_bytes=$(cat "$REPO/tracked.txt")
+printf 'staged-only-version\n' >"$REPO/tracked.txt"
+git -C "$REPO" add tracked.txt
+printf '%s\n' "$orig_bytes" >"$REPO/tracked.txt"
+stg_rc=0
+"$BIN" require --predicate "$PRED" --repo "$REPO" >/dev/null 2>"$TMP/err" || stg_rc=$?
+if [[ $stg_rc == 1 && "$(cat "$TMP/err")" == *"stale"* ]]; then
+  ok "partially staged index changes invalidate attestation even when disk bytes match"
+else
+  not_ok "partially staged index changes invalidate attestation even when disk bytes match" "rc=$stg_rc err=$(cat "$TMP/err")"
+fi
+
+# 12: gitignored edits keep pass valid; unstaged edit invalidates pass (stale)
+ch_ign=$("$BIN" challenge --predicate "$PRED" --rubric "$RUBRIC" --repo "$REPO" --json)
+n_ign=$(jq -r .nonce <<<"$ch_ign")
+s_ign=$(jq -r .subject <<<"$ch_ign")
+"$BIN" record --nonce "$n_ign" --subject "$s_ign" --status pass --summary "ok" 2>/dev/null
+printf 'ignored-v2\n' >"$REPO/ignored.tmp"
+ign_rc=0
+"$BIN" require --predicate "$PRED" --repo "$REPO" >/dev/null 2>&1 || ign_rc=$?
+printf 'v3-after-pass\n' >"$REPO/tracked.txt"
+stale_rc=0
+"$BIN" require --predicate "$PRED" --repo "$REPO" >/dev/null 2>"$TMP/err" || stale_rc=$?
+if [[ $ign_rc == 0 && $stale_rc == 1 && "$(cat "$TMP/err")" == *"stale"* ]]; then
+  ok "gitignored file preserves pass while unstaged edit marks receipt stale"
+else
+  not_ok "gitignored file preserves pass while unstaged edit marks receipt stale" "ign=$ign_rc stale=$stale_rc err=$(cat "$TMP/err")"
+fi
+
+# 13: new untracked file invalidates pass
+ch3=$("$BIN" challenge --predicate "$PRED" --rubric "$RUBRIC" --repo "$REPO" --json)
+nonce3=$(jq -r .nonce <<<"$ch3")
+subj3=$(jq -r .subject <<<"$ch3")
+"$BIN" record --nonce "$nonce3" --subject "$subj3" --status pass --summary "ok" 2>/dev/null
+printf 'extra\n' >"$REPO/untracked2.txt"
+untr_rc=0
+"$BIN" require --predicate "$PRED" --repo "$REPO" >/dev/null 2>"$TMP/err" || untr_rc=$?
+if [[ $untr_rc == 1 && "$(cat "$TMP/err")" == *"stale"* ]]; then
+  ok "new untracked file invalidates pass"
+else
+  not_ok "new untracked file invalidates pass" "rc=$untr_rc err=$(cat "$TMP/err")"
+fi
+
+# 14: HEAD change (new commit with same files via commit/amend) invalidates pass
+ch_hd=$("$BIN" challenge --predicate "$PRED" --rubric "$RUBRIC" --repo "$REPO" --json)
+n_hd=$(jq -r .nonce <<<"$ch_hd")
+s_hd=$(jq -r .subject <<<"$ch_hd")
+"$BIN" record --nonce "$n_hd" --subject "$s_hd" --status pass --summary "ok" 2>/dev/null
+git -C "$REPO" commit --allow-empty -q -m "empty head move"
+hd_rc=0
+"$BIN" require --predicate "$PRED" --repo "$REPO" >/dev/null 2>"$TMP/err" || hd_rc=$?
+if [[ $hd_rc == 1 && "$(cat "$TMP/err")" == *"stale"* ]]; then
+  ok "HEAD change invalidates pass even with identical working tree"
+else
+  not_ok "HEAD change invalidates pass even with identical working tree" "rc=$hd_rc err=$(cat "$TMP/err")"
+fi
+
+# 15: reserved --var names are rejected and single-pass substitution prevents secondary expansion
+res_var_rc=0
+"$BIN" challenge --predicate "$PRED" --rubric "$RUBRIC" --repo "$REPO" --var repo=/tmp/elsewhere >/dev/null 2>"$TMP/err" || res_var_rc=$?
+ch_inj=$("$BIN" challenge --predicate "$PRED" --rubric "$RUBRIC" --repo "$REPO" \
+  --var 'base_ref={{scope}}' --var scope=SECRET_VAL --json)
+ft_inj=$("$BIN" fetch --nonce "$(jq -r .nonce <<<"$ch_inj")")
+if [[ $res_var_rc == 1 && "$(cat "$TMP/err")" == *"reserved"* &&
+"$ft_inj" == *"against {{scope}} for regressions in SECRET_VAL."* ]]; then
+  ok "reserved --var names rejected and substitution is strictly single-pass"
+else
+  not_ok "reserved --var names rejected and substitution is strictly single-pass" "rc=$res_var_rc err=$(cat "$TMP/err") ft=$ft_inj"
+fi
+
+# 16: concurrent out-of-order verdicts order by completion time (later fail overrides earlier pass)
+ch_a=$("$BIN" challenge --predicate "concurrent-test" --rubric "$RUBRIC" --repo "$REPO" --json)
+ch_b=$("$BIN" challenge --predicate "concurrent-test" --rubric "$RUBRIC" --repo "$REPO" --json)
+na=$(jq -r .nonce <<<"$ch_a")
+nb=$(jq -r .nonce <<<"$ch_b")
+sa=$(jq -r .subject <<<"$ch_a")
+"$BIN" record --nonce "$nb" --subject "$sa" --status pass --summary "B passed first" 2>/dev/null
+"$BIN" record --nonce "$na" --subject "$sa" --status fail --summary "A failed second" --blocker "real bug" 2>/dev/null
+conc_rc=0
+"$BIN" require --predicate "concurrent-test" --repo "$REPO" >/dev/null 2>"$TMP/err" || conc_rc=$?
+if [[ $conc_rc == 1 && "$(cat "$TMP/err")" == *"real bug"* ]]; then
+  ok "later-recorded fail overrides earlier-recorded pass on concurrent challenges"
+else
+  not_ok "later-recorded fail overrides earlier-recorded pass on concurrent challenges" "rc=$conc_rc err=$(cat "$TMP/err")"
+fi
+
+# 17: expired nonce and expired pass are rejected
+ch_exp=$("$BIN" challenge --predicate "exp-test" --rubric "$RUBRIC" --repo "$REPO" --json)
+nonce_exp=$(jq -r .nonce <<<"$ch_exp")
+subj_exp=$(jq -r .subject <<<"$ch_exp")
+python3 -c '
+import json, sys
+path, nonce = sys.argv[1], sys.argv[2]
+rows = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+for r in rows:
+    if r.get("nonce") == nonce:
+        r["expires_at"] = "2000-01-01T00:00:00Z"
+with open(path, "w", encoding="utf-8") as f:
+    for r in rows:
+        f.write(json.dumps(r, sort_keys=True) + "\n")
+' "$XDG_STATE_HOME/attest/ledger.jsonl" "$nonce_exp"
+f_rc=0
+"$BIN" fetch --nonce "$nonce_exp" >/dev/null 2>"$TMP/ferr" || f_rc=$?
+r_rc=0
+"$BIN" record --nonce "$nonce_exp" --subject "$subj_exp" --status pass --summary "late" >/dev/null 2>"$TMP/rerr" || r_rc=$?
+python3 -c '
+import json, sys
+path, nonce = sys.argv[1], sys.argv[2]
+rows = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+for r in rows:
+    if r.get("nonce") == nonce:
+        r["status"] = "pass"
+        r["summary"] = "old"
+with open(path, "w", encoding="utf-8") as f:
+    for r in rows:
+        f.write(json.dumps(r, sort_keys=True) + "\n")
+' "$XDG_STATE_HOME/attest/ledger.jsonl" "$nonce_exp"
+q_rc=0
+"$BIN" require --predicate "exp-test" --repo "$REPO" >/dev/null 2>"$TMP/qerr" || q_rc=$?
+if [[ $f_rc == 1 && "$(cat "$TMP/ferr")" == *"expired"* &&
+$r_rc == 1 && "$(cat "$TMP/rerr")" == *"expired"* &&
+$q_rc == 1 && "$(cat "$TMP/qerr")" == *"expired"* ]]; then
+  ok "expired nonce and receipt are rejected by fetch, record, and require"
+else
+  not_ok "expired nonce and receipt are rejected by fetch, record, and require" "f=$f_rc r=$r_rc q=$q_rc"
+fi
+
+# 18: record rejects subject mismatch, mid-review tree edits, and replay
+ch_chk=$("$BIN" challenge --predicate "$PRED" --rubric "$RUBRIC" --repo "$REPO" --json)
+nonce_chk=$(jq -r .nonce <<<"$ch_chk")
+subj_chk=$(jq -r .subject <<<"$ch_chk")
+bad_rc=0
+"$BIN" record --nonce "$nonce_chk" --subject "worktree-sha256:0000000000000000000000000000000000000000000000000000000000000000" \
+  --status pass --summary "wrong" >/dev/null 2>"$TMP/e1" || bad_rc=$?
+printf 'mid-edit\n' >"$REPO/tracked.txt"
+mid_rc=0
+"$BIN" record --nonce "$nonce_chk" --subject "$subj_chk" \
+  --status pass --summary "drifted" >/dev/null 2>"$TMP/e2" || mid_rc=$?
+dup_rc=0
+"$BIN" record --nonce "$nonce2" --subject "$subj2" \
+  --status pass --summary "replay" >/dev/null 2>"$TMP/e3" || dup_rc=$?
+if [[ $bad_rc == 1 && "$(cat "$TMP/e1")" == *"subject mismatch"* &&
+$mid_rc == 1 && "$(cat "$TMP/e2")" == *"working tree changed"* &&
+$dup_rc == 1 && "$(cat "$TMP/e3")" == *"already recorded"* ]]; then
+  ok "record rejects subject mismatch, mid-review edits, and replay"
+else
+  not_ok "record rejects subject mismatch, mid-review edits, and replay" "bad=$bad_rc mid=$mid_rc dup=$dup_rc"
+fi
+
+# 19: runs via stdlib python3 without uv on PATH
+mkdir -p "$TMP/nouv-bin"
+ln -s "$(command -v python3)" "$TMP/nouv-bin/python3"
+ln -s "$(command -v git)" "$TMP/nouv-bin/git"
+nouv_subj=$(PATH="$TMP/nouv-bin:/bin:/usr/bin" UV_CACHE_DIR="/dev/null/impossible" "$BIN" subject --repo "$REPO")
+if [[ "$nouv_subj" =~ ^worktree-sha256:[0-9a-f]{64}$ ]]; then
+  ok "runs via stdlib python3 without uv"
+else
+  not_ok "runs via stdlib python3 without uv" "$nouv_subj"
+fi
+
+# 20: same_session flags self-signing for per-agent IDs and clears distinct sessions
+ch_self=$(ATTEST_SESSION_ID=sess-A "$BIN" challenge --predicate "self-test" --rubric "$RUBRIC" --repo "$REPO" --json)
+n_self=$(jq -r .nonce <<<"$ch_self")
+s_self=$(jq -r .subject <<<"$ch_self")
+rec_self=$(ATTEST_SESSION_ID=sess-A "$BIN" record --nonce "$n_self" --subject "$s_self" --status pass --summary "self" --json)
+st_self_txt=$("$BIN" status --predicate "self-test" --repo "$REPO")
+ch_cold=$(ATTEST_SESSION_ID=sess-A "$BIN" challenge --predicate "cold-test" --rubric "$RUBRIC" --repo "$REPO" --json)
+n_cold=$(jq -r .nonce <<<"$ch_cold")
+s_cold=$(jq -r .subject <<<"$ch_cold")
+rec_cold=$(ATTEST_SESSION_ID=sess-B "$BIN" record --nonce "$n_cold" --subject "$s_cold" --status pass --summary "cold" --json)
+if [[ "$(jq -r .evidence.same_session <<<"$rec_self")" == "true" &&
+"$st_self_txt" == *"self_signed yes"* &&
+"$(jq -r .evidence.same_session <<<"$rec_cold")" == "false" ]]; then
+  ok "same_session flags self-signed receipts and clears distinct sessions"
+else
+  not_ok "same_session flags self-signed receipts and clears distinct sessions" "$rec_self / $rec_cold / $st_self_txt"
+fi
+
+# 21: shared session-wide env vars (like CLAUDE_CODE_SESSION_ID) do not false-positive
+ch_shared=$(env -u ATTEST_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID -u CODEX_THREAD_ID -u CLAUDE_AGENT_ID CLAUDE_CODE_SESSION_ID=shared-1 "$BIN" challenge --predicate "shared-test" --rubric "$RUBRIC" --repo "$REPO" --json)
+n_shared=$(jq -r .nonce <<<"$ch_shared")
+s_shared=$(jq -r .subject <<<"$ch_shared")
+rec_shared=$(env -u ATTEST_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID -u CODEX_THREAD_ID -u CLAUDE_AGENT_ID CLAUDE_CODE_SESSION_ID=shared-1 "$BIN" record --nonce "$n_shared" --subject "$s_shared" --status pass --summary "subagent" --json)
+st_shared_txt=$("$BIN" status --predicate "shared-test" --repo "$REPO")
+if [[ "$(jq -r .evidence.same_session <<<"$rec_shared")" == "null" &&
+"$(jq -r .evidence.challenger_session <<<"$rec_shared")" == "CLAUDE_CODE_SESSION_ID:shared-1" &&
+"$st_shared_txt" != *"self_signed yes"* ]]; then
+  ok "shared session-wide env vars record context without self_signed false positives"
+else
+  not_ok "shared session-wide env vars record context without self_signed false positives" "$rec_shared / $st_shared_txt"
+fi
+
+# 22: corrupted ledger fails closed without erasing or rewriting the file
+mkdir -p "$TMP/corrupt-state"
+printf '{"valid":true}\n{broken-json\n' >"$TMP/corrupt-state/ledger.jsonl"
+before_corrupt=$(sha256sum "$TMP/corrupt-state/ledger.jsonl" | awk '{print $1}')
+corrupt_read_rc=0
+ATTEST_STATE_DIR="$TMP/corrupt-state" "$BIN" status --predicate "$PRED" --repo "$REPO" >/dev/null 2>"$TMP/e_read" || corrupt_read_rc=$?
+corrupt_write_rc=0
+ATTEST_STATE_DIR="$TMP/corrupt-state" "$BIN" challenge --predicate "$PRED" --rubric "$RUBRIC" --repo "$REPO" >/dev/null 2>"$TMP/e_write" || corrupt_write_rc=$?
+after_corrupt=$(sha256sum "$TMP/corrupt-state/ledger.jsonl" | awk '{print $1}')
+if [[ $corrupt_read_rc == 1 && "$(cat "$TMP/e_read")" == *"corrupted ledger"* &&
+$corrupt_write_rc == 1 && "$(cat "$TMP/e_write")" == *"corrupted ledger"* &&
+"$before_corrupt" == "$after_corrupt" ]]; then
+  ok "corrupted ledger fails closed without rewriting or dropping entries"
+else
+  not_ok "corrupted ledger fails closed without rewriting or dropping entries" "read=$corrupt_read_rc write=$corrupt_write_rc hash=$before_corrupt/$after_corrupt"
+fi
+
+# 23: require --var checks expected context variables on --nonce and --predicate
+ch_var=$("$BIN" challenge --predicate "var-test" --rubric "$RUBRIC" --repo "$REPO" --var alert_id=ALERT-A --json)
+n_var=$(jq -r .nonce <<<"$ch_var")
+s_var=$(jq -r .subject <<<"$ch_var")
+"$BIN" record --nonce "$n_var" --subject "$s_var" --status pass --summary "ok" 2>/dev/null
+var_ok_rc=0
+"$BIN" require --nonce "$n_var" --var alert_id=ALERT-A --repo "$REPO" >/dev/null 2>&1 || var_ok_rc=$?
+var_bad_nonce_rc=0
+"$BIN" require --nonce "$n_var" --var alert_id=ALERT-B --repo "$REPO" >/dev/null 2>"$TMP/ev1" || var_bad_nonce_rc=$?
+var_bad_pred_rc=0
+"$BIN" require --predicate "var-test" --var alert_id=ALERT-B --repo "$REPO" >/dev/null 2>"$TMP/ev2" || var_bad_pred_rc=$?
+if [[ $var_ok_rc == 0 && $var_bad_nonce_rc == 1 && "$(cat "$TMP/ev1")" == *"context mismatch"* &&
+$var_bad_pred_rc == 1 && "$(cat "$TMP/ev2")" == *"no attestation"* ]]; then
+  ok "require --var enforces context variables on both --nonce and --predicate"
+else
+  not_ok "require --var enforces context variables on both --nonce and --predicate" "ok=$var_ok_rc bad_n=$var_bad_nonce_rc bad_p=$var_bad_pred_rc"
+fi
+
+# 24: require --after rejects challenges created before cutoff and accepts newer ones
+cutoff="2099-01-01T00:00:00Z"
+after_bad_rc=0
+"$BIN" require --nonce "$n_var" --after "$cutoff" --repo "$REPO" >/dev/null 2>"$TMP/ea1" || after_bad_rc=$?
+after_ok_rc=0
+"$BIN" require --nonce "$n_var" --after "2000-01-01T00:00:00Z" --repo "$REPO" >/dev/null 2>&1 || after_ok_rc=$?
+if [[ $after_bad_rc == 1 && "$(cat "$TMP/ea1")" == *"before required cutoff"* && $after_ok_rc == 0 ]]; then
+  ok "require --after rejects pre-cutoff challenges and accepts post-cutoff challenges"
+else
+  not_ok "require --after rejects pre-cutoff challenges and accepts post-cutoff challenges" "bad=$after_bad_rc($(cat "$TMP/ea1")) ok=$after_ok_rc"
+fi
+
+# 25: git submodules and nested git repositories are explicitly rejected
+SUB_SRC="$TMP/sub-src"
+mkdir -p "$SUB_SRC"
+git -C "$SUB_SRC" init -q
+git -C "$SUB_SRC" config user.email "test@example.com"
+git -C "$SUB_SRC" config user.name "Test User"
+printf 'sub-v1\n' >"$SUB_SRC/f"
+git -C "$SUB_SRC" add f
+git -C "$SUB_SRC" commit -q -m "sub init"
+PARENT_SUB="$TMP/parent-sub"
+mkdir -p "$PARENT_SUB"
+git -C "$PARENT_SUB" init -q
+git -C "$PARENT_SUB" config user.email "test@example.com"
+git -C "$PARENT_SUB" config user.name "Test User"
+git -C "$PARENT_SUB" -c protocol.file.allow=always submodule -q add "$SUB_SRC" sub
+git -C "$PARENT_SUB" commit -q -m "add submodule"
+sub_rc=0
+"$BIN" subject --repo "$PARENT_SUB" >/dev/null 2>"$TMP/esub" || sub_rc=$?
+if [[ $sub_rc == 1 && "$(cat "$TMP/esub")" == *"submodules"* && "$(cat "$TMP/esub")" == *"not supported"* ]]; then
+  ok "submodules are explicitly rejected with a clear diagnostic"
+else
+  not_ok "submodules are explicitly rejected with a clear diagnostic" "rc=$sub_rc err=$(cat "$TMP/esub")"
+fi
+
+# 26: Unicode line separators (U+2028 / U+2029) in vars and summaries do not corrupt the ledger
+u_val=$(python3 -c 'print("before\u2028middle\u2029after")')
+ch_uni=$("$BIN" challenge --predicate "unicode-test" --rubric "$RUBRIC" --repo "$REPO" --var "note=$u_val" --json)
+n_uni=$(jq -r .nonce <<<"$ch_uni")
+s_uni=$(jq -r .subject <<<"$ch_uni")
+"$BIN" record --nonce "$n_uni" --subject "$s_uni" --status pass --summary "$u_val" 2>/dev/null
+uni_rc=0
+uni_out=$("$BIN" require --nonce "$n_uni" --repo "$REPO" --json 2>"$TMP/euni") || uni_rc=$?
+if [[ $uni_rc == 0 && "$(jq -r .status <<<"$uni_out")" == "pass" ]]; then
+  ok "Unicode line separators (U+2028/U+2029) round-trip cleanly in ledger"
+else
+  not_ok "Unicode line separators (U+2028/U+2029) round-trip cleanly in ledger" "rc=$uni_rc err=$(cat "$TMP/euni")"
+fi
+
+# 27: unstaged file->dir and dir->file refactors fingerprint cleanly and detect child edits
+REF_REPO="$TMP/ref-repo"
+mkdir -p "$REF_REPO/dir"
+git -C "$REF_REPO" init -q
+git -C "$REF_REPO" config user.email "test@example.com"
+git -C "$REF_REPO" config user.name "Test User"
+printf 'old-file\n' >"$REF_REPO/config"
+printf 'old-nested\n' >"$REF_REPO/dir/sub"
+git -C "$REF_REPO" add config dir/sub
+git -C "$REF_REPO" commit -q -m "init"
+# Replace tracked file 'config' with directory 'config/defaults' AND tracked 'dir/sub' with regular file 'dir'
+rm "$REF_REPO/config"
+mkdir -p "$REF_REPO/config"
+printf 'a=1\n' >"$REF_REPO/config/defaults"
+rm -rf "$REF_REPO/dir"
+printf 'now-a-file\n' >"$REF_REPO/dir"
+ref_s1=$("$BIN" subject --repo "$REF_REPO" 2>"$TMP/eref1")
+printf 'a=2\n' >"$REF_REPO/config/defaults"
+ref_s2=$("$BIN" subject --repo "$REF_REPO" 2>"$TMP/eref2")
+# Nested git repo inside an untracked directory is still rejected
+mkdir -p "$REF_REPO/nested"
+git -C "$REF_REPO/nested" init -q
+nested_rc=0
+"$BIN" subject --repo "$REF_REPO" >/dev/null 2>"$TMP/enest" || nested_rc=$?
+if [[ "$ref_s1" =~ ^worktree-sha256:[0-9a-f]{64}$ && "$ref_s2" =~ ^worktree-sha256:[0-9a-f]{64}$ &&
+  "$ref_s1" != "$ref_s2" && $nested_rc == 1 && "$(cat "$TMP/enest")" == *"not supported"* ]]; then
+  ok "unstaged file/dir refactors hash cleanly while nested git repos are rejected"
+else
+  not_ok "unstaged file/dir refactors hash cleanly while nested git repos are rejected" "s1=$ref_s1 s2=$ref_s2 nested=$nested_rc($(cat "$TMP/enest"))"
+fi
+
+# 28: inherited GIT_DIR / GIT_WORK_TREE env vars cannot override --repo
+ch_env=$("$BIN" challenge --predicate "env-test" --rubric "$RUBRIC" --repo "$REPO" --json)
+n_env=$(jq -r .nonce <<<"$ch_env")
+s_env=$(jq -r .subject <<<"$ch_env")
+"$BIN" record --nonce "$n_env" --subject "$s_env" --status pass --summary "ok" 2>/dev/null
+env_rc=0
+GIT_DIR="$REPO/.git" GIT_WORK_TREE="$REPO" "$BIN" require --nonce "$n_env" --repo "$REPO2" >/dev/null 2>"$TMP/eenv" || env_rc=$?
+if [[ $env_rc == 1 && "$(cat "$TMP/eenv")" == *"belongs to repository"* ]]; then
+  ok "inherited GIT_DIR/GIT_WORK_TREE env vars do not override --repo"
+else
+  not_ok "inherited GIT_DIR/GIT_WORK_TREE env vars do not override --repo" "rc=$env_rc err=$(cat "$TMP/eenv")"
+fi
+
+# 29: replaced symlink ancestor does not traverse outside the repository
+SYM_OUT="$TMP/outside"
+SYM_REPO="$TMP/sym-repo"
+mkdir -p "$SYM_OUT" "$SYM_REPO/dir"
+printf 'ext-v1\n' >"$SYM_OUT/file"
+git -C "$SYM_REPO" init -q
+git -C "$SYM_REPO" config user.email "test@example.com"
+git -C "$SYM_REPO" config user.name "Test User"
+printf 'orig\n' >"$SYM_REPO/dir/file"
+git -C "$SYM_REPO" add dir/file
+git -C "$SYM_REPO" commit -q -m "init"
+rm -rf "$SYM_REPO/dir"
+ln -s "$SYM_OUT" "$SYM_REPO/dir"
+sym_s1=$("$BIN" subject --repo "$SYM_REPO")
+printf 'ext-v2\n' >"$SYM_OUT/file"
+sym_s2=$("$BIN" subject --repo "$SYM_REPO")
+if [[ "$sym_s1" == "$sym_s2" ]]; then
+  ok "replaced symlink ancestor does not follow symlinks outside the repository"
+else
+  not_ok "replaced symlink ancestor does not follow symlinks outside the repository" "s1=$sym_s1 s2=$sym_s2"
+fi

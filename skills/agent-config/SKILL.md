@@ -124,8 +124,11 @@ Jetski, user-wide).
 - **`andon`:** Every harness shares one store at
   `${XDG_STATE_HOME:-~/.local/state}/andon`. Triage with `andon list`,
   `andon prompt <id>`, and `andon resolve <id> --all-matching --note "..."`.
-  `andon doctor` checks the store itself, not open alerts. Each session locks
-  its trigger level (`$ANDON_LEVEL` > `config.json` > `3`).
+  `andon resolve` requires a passing `attest` receipt against
+  `references/rubrics/andon-fix.md` matching the live working tree (`--repo` /
+  `--nonce`), with `--force` for explicit human override. `andon doctor` checks
+  the store itself, not open alerts. Each session locks its trigger level
+  (`$ANDON_LEVEL` > `config.json` > `3`).
 
 ## Reference Material
 

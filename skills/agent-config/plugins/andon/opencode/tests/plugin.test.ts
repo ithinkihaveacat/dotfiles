@@ -224,6 +224,7 @@ test("board operations use the CLI and do not become model-facing tools", async 
     "resolve",
     receipt.id,
     "--all-matching",
+    "--force",
     "--note",
     "resolve from the OpenCode Andon board"
   ]);

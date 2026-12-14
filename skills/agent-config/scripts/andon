@@ -15,12 +15,16 @@ import re
 import secrets
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, NoReturn, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, NoReturn, NotRequired, TypedDict
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 PROG = "andon"
 DEFAULT_LEVEL = 3
@@ -94,6 +98,7 @@ class Alert(TypedDict):
     created_at: str
     updated_at: str
     resolved_at: str | None
+    reopened_at: NotRequired[str | None]
     status: str
     color: str
     kind: str
@@ -150,6 +155,67 @@ def skill_root() -> Path:
         if (parent / "SKILL.md").is_file():
             return parent
     raise AndonError("cannot find SKILL.md above this script; set ANDON_SKILL_DIR")
+
+
+def attest_rubric_path() -> Path:
+    path = skill_root() / "references" / "rubrics" / "andon-fix.md"
+    if not path.is_file():
+        raise AndonError(f"rubric not found at {path}; set ANDON_SKILL_DIR")
+    return path
+
+
+def _latest_reopened_at(group: list[Alert]) -> str | None:
+    best: tuple[datetime, str] | None = None
+    for item in group:
+        raw = item.get("reopened_at")
+        if not isinstance(raw, str):
+            continue
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if best is None or parsed > best[0]:
+            best = (parsed, raw)
+    return best[1] if best is not None else None
+
+
+def require_passing_attestation(
+    alert: Alert, group: list[Alert], repo: Path, nonce: str | None = None
+) -> None:
+    attest_bin = shutil.which("attest")
+    if attest_bin is None:
+        raise AndonError(
+            "attest not found on PATH; install agent-tools or pass --force to override"
+        )
+    alert_id = alert["id"]
+    rubric = attest_rubric_path()
+    predicate = f"andon-fix:{alert_id}"
+    cmd = [
+        attest_bin,
+        "require",
+        "--rubric",
+        str(rubric),
+        "--var",
+        f"alert_id={alert_id}",
+        "--repo",
+        str(repo),
+    ]
+    if reopened_at := _latest_reopened_at(group):
+        cmd += ["--after", reopened_at]
+    if nonce:
+        cmd += ["--nonce", nonce, "--predicate", predicate]
+    else:
+        cmd += ["--predicate", predicate]
+    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (
+            proc.stderr.strip() or proc.stdout.strip() or "attestation check failed"
+        )
+        raise AndonError(
+            f"{detail}; run 'attest challenge --predicate {predicate} "
+            f"--rubric {rubric} --repo {repo} --var alert_id={alert_id}' "
+            "or pass --force to override"
+        )
 
 
 def write_hint(path: Path, err: OSError) -> AndonError:
@@ -571,6 +637,8 @@ def render_prompt(alert: Alert) -> str:
     seen = open_counts(load_alerts()).get(alert["fingerprint"], 0)
     if seen > 1:
         lines.append(f"- **Recurrences**: {seen} open alerts share this fingerprint")
+    rubric = attest_rubric_path()
+    predicate = f"andon-fix:{alert['id']}"
     lines += [
         "",
         (
@@ -579,9 +647,41 @@ def render_prompt(alert: Alert) -> str:
             "defect, dismiss it instead with `andon dismiss`."
         ),
         "",
-        "After updating the affected files, clear the Andon by running:",
+        (
+            "Before resolving, have a fresh, read-only subagent review your "
+            "working-tree changes against this alert using `attest` (if `attest` "
+            f"is unavailable on `PATH`, review directly against `{rubric}` and "
+            "ask the user before using `--force`):"
+        ),
         "",
-        f'`andon resolve {alert["id"]} --all-matching --note "<brief summary of fix>"`',
+        (
+            "1. Request an attestation challenge from the repository holding your "
+            "fix (pass `--repo <path>` if not in the repo root): "
+            f"`attest challenge --predicate {predicate} --rubric {rubric} "
+            f"--var alert_id={alert['id']}`"
+        ),
+        (
+            "2. Launch a fresh, read-only subagent with **only** the nonce and "
+            "this instruction: `Run 'attest fetch --nonce <nonce>' and follow its "
+            "instructions.` Do not paraphrase or trim the rubric."
+        ),
+        (
+            "3. On `fail` (or an expired, stale, or crashed review), fix blockers "
+            "and repeat (up to 3 attempts total). If unresolved after bounded "
+            "retries, stop and escalate to the user with "
+            "`attest status --nonce <nonce>` rather than looping or forcing "
+            "resolution."
+        ),
+        (
+            "4. Once the reviewer records `pass` for the final working tree "
+            "(do not edit files afterward), clear the Andon by running (pass "
+            "the same `--repo <path>` if not in the repo root):"
+        ),
+        "",
+        (
+            f"`andon resolve {alert['id']} --all-matching --nonce <nonce> "
+            '--note "<brief summary of fix>"`'
+        ),
     ]
     if follow_up := follow_up_command(alert):
         lines += [
@@ -816,7 +916,12 @@ def cmd_prompt(args: argparse.Namespace) -> int:
 
 
 def transition_alert(
-    command: str, ref: str, *, all_matching: bool = False, note: str | None = None
+    command: str,
+    ref: str,
+    *,
+    all_matching: bool = False,
+    note: str | None = None,
+    validator: Callable[[Alert, list[Alert]], None] | None = None,
 ) -> list[str]:
     target = {
         "resolve": Status.RESOLVED,
@@ -834,19 +939,41 @@ def transition_alert(
                 and a["fingerprint"] == alert["fingerprint"]
                 and (a["status"] == Status.OPEN) == (target != Status.OPEN)
             ]
+        if validator is not None:
+            validator(alert, group)
         stamp = now()
+        reopen_stamp = (
+            datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+            if target == Status.OPEN
+            else None
+        )
         for one in group:
             one["status"] = target
             one["updated_at"] = stamp
             one["resolved_at"] = None if target == Status.OPEN else stamp
+            if reopen_stamp is not None:
+                one["reopened_at"] = reopen_stamp
             if note is not None:
                 one["resolution_note"] = note
     return [one["id"] for one in group]
 
 
 def cmd_transition(args: argparse.Namespace) -> int:
+    validator = (
+        (
+            lambda alert, group: require_passing_attestation(
+                alert, group, Path(args.repo), args.nonce
+            )
+        )
+        if args.command == "resolve" and not args.force
+        else None
+    )
     ids = transition_alert(
-        args.command, args.id, all_matching=args.all_matching, note=args.note
+        args.command,
+        args.id,
+        all_matching=args.all_matching,
+        note=args.note,
+        validator=validator,
     )
     verb = {"resolve": "resolved", "dismiss": "dismissed", "reopen": "reopened"}[
         args.command
@@ -1218,6 +1345,23 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="also every alert sharing its fingerprint",
         )
+        if name == "resolve":
+            p.add_argument(
+                "--repo",
+                default=".",
+                metavar="DIR",
+                help="repository whose working tree must have a passing attestation (default: .)",
+            )
+            p.add_argument(
+                "--nonce",
+                metavar="TOKEN",
+                help="exact attest challenge nonce to require",
+            )
+            p.add_argument(
+                "--force",
+                action="store_true",
+                help="resolve without a passing attestation (human override)",
+            )
 
     stats = command(
         "stats", "Count alerts by status, color, kind, source and fingerprint"
