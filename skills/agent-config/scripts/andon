@@ -21,7 +21,10 @@ import tempfile
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, NoReturn, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, NoReturn, NotRequired, TypedDict
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 PROG = "andon"
 DEFAULT_LEVEL = 3
@@ -161,8 +164,23 @@ def attest_rubric_path() -> Path:
     return path
 
 
+def _latest_reopened_at(group: list[Alert]) -> str | None:
+    best: tuple[datetime, str] | None = None
+    for item in group:
+        raw = item.get("reopened_at")
+        if not isinstance(raw, str):
+            continue
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if best is None or parsed > best[0]:
+            best = (parsed, raw)
+    return best[1] if best is not None else None
+
+
 def require_passing_attestation(
-    alert: Alert, repo: Path, nonce: str | None = None
+    alert: Alert, group: list[Alert], repo: Path, nonce: str | None = None
 ) -> None:
     attest_bin = shutil.which("attest")
     if attest_bin is None:
@@ -182,7 +200,7 @@ def require_passing_attestation(
         "--repo",
         str(repo),
     ]
-    if reopened_at := alert.get("reopened_at"):
+    if reopened_at := _latest_reopened_at(group):
         cmd += ["--after", reopened_at]
     if nonce:
         cmd += ["--nonce", nonce, "--predicate", predicate]
@@ -897,7 +915,12 @@ def cmd_prompt(args: argparse.Namespace) -> int:
 
 
 def transition_alert(
-    command: str, ref: str, *, all_matching: bool = False, note: str | None = None
+    command: str,
+    ref: str,
+    *,
+    all_matching: bool = False,
+    note: str | None = None,
+    validator: Callable[[Alert, list[Alert]], None] | None = None,
 ) -> list[str]:
     target = {
         "resolve": Status.RESOLVED,
@@ -915,6 +938,8 @@ def transition_alert(
                 and a["fingerprint"] == alert["fingerprint"]
                 and (a["status"] == Status.OPEN) == (target != Status.OPEN)
             ]
+        if validator is not None:
+            validator(alert, group)
         stamp = now()
         reopen_stamp = (
             datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
@@ -933,11 +958,21 @@ def transition_alert(
 
 
 def cmd_transition(args: argparse.Namespace) -> int:
-    if args.command == "resolve" and not args.force:
-        alert = find_alert(load_alerts(), args.id)
-        require_passing_attestation(alert, Path(args.repo), args.nonce)
+    validator = (
+        (
+            lambda alert, group: require_passing_attestation(
+                alert, group, Path(args.repo), args.nonce
+            )
+        )
+        if args.command == "resolve" and not args.force
+        else None
+    )
     ids = transition_alert(
-        args.command, args.id, all_matching=args.all_matching, note=args.note
+        args.command,
+        args.id,
+        all_matching=args.all_matching,
+        note=args.note,
+        validator=validator,
     )
     verb = {"resolve": "resolved", "dismiss": "dismissed", "reopen": "reopened"}[
         args.command
