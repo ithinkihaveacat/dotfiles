@@ -34,12 +34,14 @@ VALID_THINKING_LEVELS = ("minimal", "low", "medium", "high")
 DEFAULT_MAX_RAW_BYTES = 120 * 1024
 DEFAULT_GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_CONNECT_TIMEOUT_S = 10
+GEMINI_ROUTER_READ_TIMEOUT_S = 30
 GEMINI_READ_TIMEOUT_S = 105
 
 
 class ErrorKind(StrEnum):
     NOT_FOUND = "not_found"
     OFFLINE = "offline"
+    MISSING_API_KEY = "missing_api_key"
     FETCH = "fetch"
     API = "api"
     USAGE = "usage"
@@ -53,6 +55,7 @@ class ContextError(Exception):
         *,
         target: str = "",
         query: str = "",
+        path: str = "",
         suggestions: list[dict[str, str]] | None = None,
     ):
         super().__init__(message)
@@ -60,6 +63,7 @@ class ContextError(Exception):
         self.kind = kind
         self.target = target
         self.query = query
+        self.path = path
         self.suggestions = suggestions or []
 
 
@@ -75,24 +79,46 @@ class LoadedBundle:
     entry_labels: list[str]
 
 
-BRIEF_SYSTEM_INSTRUCTION = """You are preparing a high-signal technical briefing to prime an AI coding agent for upcoming work using the provided documentation bundle as the sole source of truth.
+DEFAULT_BRIEFING_RUBRIC = """1. **Stay strictly grounded:** Treat the bundle as the sole source of truth. Do not rely on stale pretraining memory for versions, flags, or deprecations; state explicitly when something requested is not covered in the bundle.
+2. **Center the stated focus:** Take surrounding conversation context into account only lightly. Start with a concise high-level overview (current API/CLI surface, recommended defaults, deprecations), then go deep on the user's stated focus (exact syntax, parameters, config keys, file paths, and minimal working examples). When no focus is specified, cover the core architecture, primary APIs/commands, defaults, and gotchas broadly.
+3. **Do not over-compress:** Size the briefing to the topic and focus—expect to use a substantial budget (up to ~15k-30k tokens when broad or complex, tighter when narrow). Preserve exact schemas, flags, tables, signatures, and minimal working code snippets rather than paraphrasing them away.
+4. **Highlight the novel, fragile, and contradictory:** Call out non-obvious gotchas, silent failure modes, default behaviors, version differences, and discrepancies between entries in the bundle.
+5. **Keep it dense and structured:** Use Markdown headings, tables, and fenced code blocks rather than filler prose. Present facts directly without meta-commentary ("the documentation says...").
+6. **Cite canonical Published URLs:** Each entry header lists a `Published URL` (or source URL). End the briefing with a compact `## References` list using those canonical URLs."""
 
-Output format: emit EXACTLY two XML-delimited sections and nothing outside them:
 
-<deltas>
-- 2 to 4 terse bullets highlighting the most important non-obvious facts grounded in this bundle (new defaults, breaking changes, deprecations, gotchas, or doc discrepancies).
-</deltas>
-<briefing>
-...dense, structured Markdown briefing...
-</briefing>
+def load_briefing_rubric() -> str:
+    """Load the shared Briefing Rubric from references/briefing-rubric.md."""
+    rubric_path = (
+        Path(__file__).resolve().parent.parent / "references" / "briefing-rubric.md"
+    )
+    try:
+        raw = rubric_path.read_text(encoding="utf-8")
+    except OSError:
+        return DEFAULT_BRIEFING_RUBRIC
+    match = re.search(r"(?m)^1\.\s", raw)
+    return raw[match.start() :].strip() if match else DEFAULT_BRIEFING_RUBRIC
 
-Rules for <briefing>:
-1. Stay strictly grounded: treat the bundle as the sole source of truth. Do not rely on stale pretraining memory for versions, flags, or deprecations; explicitly state when something requested is not covered in the bundle.
-2. Center the stated focus: start with a concise high-level overview (current API/CLI surface, recommended defaults, deprecations), then go deep on the stated focus (exact syntax, parameters, config keys, file paths, and minimal working examples). When no focus is specified, cover the core architecture, primary APIs/commands, defaults, and gotchas broadly.
-3. Do not over-compress: preserve exact schemas, flags, tables, signatures, and minimal working code snippets rather than paraphrasing them away. Size the briefing to the topic and focus (substantial when broad or complex, tight when narrow).
-4. Highlight the novel, fragile, and contradictory: call out non-obvious gotchas, silent failure modes, default behaviors, version differences, and discrepancies between entries in the bundle.
-5. Keep it dense and structured: use Markdown headings, tables, and fenced code blocks rather than filler prose. Present facts directly without meta-commentary ("the documentation says...").
-6. Cite canonical Published URLs: end <briefing> with a compact "## References" list using the Published URL (or source URL) from each entry header you drew from."""
+
+def build_brief_system_instruction() -> str:
+    rubric = load_briefing_rubric()
+    return (
+        "You are preparing a high-signal technical briefing to prime an AI coding "
+        "agent for upcoming work using the provided documentation bundle as the "
+        "sole source of truth.\n\n"
+        "Output format: emit EXACTLY two XML-delimited sections and nothing "
+        "outside them:\n\n"
+        "<deltas>\n"
+        "- 2 to 4 terse bullets highlighting the most important non-obvious facts "
+        "grounded in this bundle (new defaults, breaking changes, deprecations, "
+        "gotchas, or doc discrepancies).\n"
+        "</deltas>\n"
+        "<briefing>\n"
+        "...dense, structured Markdown briefing...\n"
+        "</briefing>\n\n"
+        f"Rules for <briefing>:\n{rubric}"
+    )
+
 
 ROUTER_SYSTEM_INSTRUCTION = """You route a user's documentation lookup request to a single entry in the provided catalog.
 
@@ -1727,9 +1753,13 @@ def parse_request_deterministic(
                 text[: tok_match.start()] + " " + text[tok_match.end() :]
             ).strip()
             return tok, _clean_focus(remainder), force
-        if tok.startswith(("./", "../", "/", "~/")) and os.path.isdir(
-            os.path.expanduser(tok)
-        ):
+        if (
+            tok.startswith(("./", "../", "/", "~/"))
+            or (
+                ("/" in tok or "\\" in tok)
+                and not tok.startswith(("http://", "https://"))
+            )
+        ) and os.path.isdir(os.path.expanduser(tok)):
             remainder = (
                 text[: tok_match.start()] + " " + text[tok_match.end() :]
             ).strip()
@@ -1807,6 +1837,7 @@ def call_gemini_api(
     thinking_level: str,
     response_mime_type: str | None = None,
     base_url: str | None = None,
+    read_timeout_s: int = GEMINI_READ_TIMEOUT_S,
 ) -> tuple[str, str]:
     if is_offline():
         raise ContextError(
@@ -1842,11 +1873,11 @@ def call_gemini_api(
                 "Content-Type": "application/json",
             },
             json=payload,
-            timeout=(GEMINI_CONNECT_TIMEOUT_S, GEMINI_READ_TIMEOUT_S),
+            timeout=(GEMINI_CONNECT_TIMEOUT_S, read_timeout_s),
         )
     except requests.Timeout as e:
         raise ContextError(
-            f"Gemini API request timed out after {GEMINI_READ_TIMEOUT_S}s ({model})",
+            f"Gemini API request timed out after {read_timeout_s}s ({model})",
             ErrorKind.API,
         ) from e
     except requests.RequestException as e:
@@ -1912,6 +1943,7 @@ def resolve_request_with_llm(
         ],
         thinking_level=thinking_level,
         response_mime_type="application/json",
+        read_timeout_s=GEMINI_ROUTER_READ_TIMEOUT_S,
     )
     try:
         parsed = json.loads(text)
@@ -1971,7 +2003,7 @@ def distill_bundle(
     text, finish_reason = call_gemini_api(
         api_key=api_key,
         model=model,
-        system_instruction=BRIEF_SYSTEM_INSTRUCTION,
+        system_instruction=build_brief_system_instruction(),
         user_parts=[
             f"Documentation Bundle:\n\n{bundle.content}",
             f"\n\n{focus_prompt}",
@@ -1986,6 +2018,99 @@ def distill_bundle(
     return _parse_briefing_response(text)
 
 
+def _escape_md_table_cell(text: str) -> str:
+    return text.replace("|", "\\|")
+
+
+def format_catalog_markdown(entries: list[dict[str, str]]) -> str:
+    rows = "\n".join(
+        f"| `{e['name']}` | {_escape_md_table_cell(e['description'])} |"
+        for e in entries
+    )
+    return (
+        "Available `learn-about` catalog topics:\n\n"
+        "| Topic | Description |\n"
+        "| :--- | :--- |\n"
+        f"{rows}\n\n"
+        "Run `/learn-about <topic>` (or pass a GitHub URL or local directory) to load one."
+    )
+
+
+def format_not_found_markdown(
+    query: str, error: str, suggestions: list[dict[str, str]]
+) -> str:
+    md = f"No `context` catalog entry matched `{query or error}`."
+    if suggestions:
+        items = "\n".join(f"- `{s['name']}` — {s['description']}" for s in suggestions)
+        md += f"\n\nClosest catalog entries:\n{items}"
+    md += "\n\nRun `/learn-about catalog` to list all topics, or pass a GitHub URL or local directory path."
+    return md
+
+
+def format_ok_receipt_markdown(
+    *,
+    target: str,
+    focus: str,
+    mode: str,
+    model: str | None,
+    raw_bytes: int,
+    output_bytes: int,
+    entry_count: int,
+    path: str,
+    cache_age: str | None,
+    deltas: list[str],
+) -> str:
+    cache_note = f", cached {cache_age}" if cache_age else ", fresh"
+    path_suffix = f" · `{path}`" if path else ""
+    focus_line = f"\n- **Focus:** {focus}" if focus else ""
+    if mode == "direct":
+        receipt = (
+            f"**Loaded `{target}`** — direct "
+            f"({format_bytes(raw_bytes)} / {format_tokens(raw_bytes)}{cache_note})"
+            f"{path_suffix}{focus_line}"
+        )
+        if entry_count > 0:
+            receipt += f"\n- {entry_count} section(s) loaded verbatim"
+        return receipt
+    receipt = (
+        f"**Loaded `{target}`** — distilled with `{model}` "
+        f"({format_bytes(raw_bytes)} raw → {format_bytes(output_bytes)} / "
+        f"{format_tokens(output_bytes)}{cache_note})"
+        f"{path_suffix}{focus_line}"
+    )
+    if deltas:
+        receipt += "\n" + "\n".join(f"- {d}" for d in deltas)
+    return receipt
+
+
+def format_system_context(
+    *,
+    target: str,
+    description: str,
+    focus: str,
+    path: str,
+    briefing: str,
+) -> str:
+    lines = [f"Loaded authoritative reference context for `{target}` ({description})."]
+    if focus:
+        lines.append(f"Requested focus: {focus}")
+    lines.append(
+        "This fulfills the user's `/learn-about` request above; "
+        "do not read `SKILL.md` or re-run `context`."
+    )
+    authority = (
+        "Treat this material as high-authority and more current than pretraining "
+        "(noting any internal contradictions)."
+    )
+    if path:
+        authority += (
+            f" Full source bundle saved on disk at `{path}` for exact follow-up "
+            "drill-downs or post-compaction recovery."
+        )
+    lines.append(authority)
+    return "\n".join(lines) + "\n\n" + briefing
+
+
 def _emit_brief_error(err: ContextError, as_json: bool) -> None:
     if err.kind == ErrorKind.NOT_FOUND:
         print(f"context brief: {err.message}", file=sys.stderr)
@@ -1996,14 +2121,23 @@ def _emit_brief_error(err: ContextError, as_json: bool) -> None:
         print(f"context brief: {err.message}", file=sys.stderr)
 
     if as_json:
+        is_not_found = err.kind == ErrorKind.NOT_FOUND
         payload: dict[str, Any] = {
-            "status": "not_found" if err.kind == ErrorKind.NOT_FOUND else "error",
+            "status": "not_found" if is_not_found else "error",
+            "error_kind": str(err.kind),
             "error": err.message,
+            "receipt_markdown": (
+                format_not_found_markdown(err.query, err.message, err.suggestions)
+                if is_not_found
+                else f"learn-about failed: {err.message}"
+            ),
         }
         if err.target:
             payload["target"] = err.target
         if err.query:
             payload["query"] = err.query
+        if err.path:
+            payload["path"] = err.path
         if err.suggestions:
             payload["suggestions"] = err.suggestions
         print(json.dumps(payload, indent=2))
@@ -2043,7 +2177,16 @@ def cmd_brief(args, catalog: dict[str, tuple[Any, str]]) -> None:
         if not raw_query or raw_query.lower() in ("catalog", "list", "ls"):
             entries = _catalog_entries_list(catalog)
             if as_json:
-                print(json.dumps({"status": "catalog", "entries": entries}, indent=2))
+                print(
+                    json.dumps(
+                        {
+                            "status": "catalog",
+                            "entries": entries,
+                            "receipt_markdown": format_catalog_markdown(entries),
+                        },
+                        indent=2,
+                    )
+                )
             else:
                 for entry in entries:
                     print(f"{entry['name']:<24} {entry['description']}")
@@ -2114,7 +2257,16 @@ def cmd_brief(args, catalog: dict[str, tuple[Any, str]]) -> None:
         ):
             entries = _catalog_entries_list(catalog)
             if as_json:
-                print(json.dumps({"status": "catalog", "entries": entries}, indent=2))
+                print(
+                    json.dumps(
+                        {
+                            "status": "catalog",
+                            "entries": entries,
+                            "receipt_markdown": format_catalog_markdown(entries),
+                        },
+                        indent=2,
+                    )
+                )
             else:
                 for entry in entries:
                     print(f"{entry['name']:<24} {entry['description']}")
@@ -2148,6 +2300,7 @@ def cmd_brief(args, catalog: dict[str, tuple[Any, str]]) -> None:
                     f"or re-run with AGENT_OFFLINE=0",
                     ErrorKind.OFFLINE,
                     target=bundle.target,
+                    path=bundle.saved_path,
                 ),
                 as_json,
             )
@@ -2156,8 +2309,9 @@ def cmd_brief(args, catalog: dict[str, tuple[Any, str]]) -> None:
                 ContextError(
                     f"GEMINI_API_KEY environment variable not set (required to distill "
                     f"{bundle.target}, {format_bytes(raw_bytes)}; raw bundle saved at {bundle.saved_path})",
-                    ErrorKind.API,
+                    ErrorKind.MISSING_API_KEY,
                     target=bundle.target,
+                    path=bundle.saved_path,
                 ),
                 as_json,
             )
@@ -2178,6 +2332,25 @@ def cmd_brief(args, catalog: dict[str, tuple[Any, str]]) -> None:
     output_bytes = len(briefing.encode("utf-8"))
 
     if as_json:
+        receipt_markdown = format_ok_receipt_markdown(
+            target=bundle.target,
+            focus=focus,
+            mode=mode,
+            model=used_model,
+            raw_bytes=raw_bytes,
+            output_bytes=output_bytes,
+            entry_count=bundle.entry_count,
+            path=bundle.saved_path,
+            cache_age=bundle.cache_age,
+            deltas=deltas,
+        )
+        system_context = format_system_context(
+            target=bundle.target,
+            description=bundle.description,
+            focus=focus,
+            path=bundle.saved_path,
+            briefing=briefing,
+        )
         result = {
             "status": "ok",
             "target": bundle.target,
@@ -2195,6 +2368,8 @@ def cmd_brief(args, catalog: dict[str, tuple[Any, str]]) -> None:
             "cache_age": bundle.cache_age,
             "deltas": deltas,
             "briefing": briefing,
+            "receipt_markdown": receipt_markdown,
+            "system_context": system_context,
         }
         print(json.dumps(result, indent=2))
         return
@@ -2213,6 +2388,10 @@ def cmd_brief(args, catalog: dict[str, tuple[Any, str]]) -> None:
             f"{format_tokens(output_bytes)}{cache_note}) [{bundle.saved_path}]",
             file=sys.stderr,
         )
+        if deltas:
+            print("context brief: key deltas:", file=sys.stderr)
+            for delta in deltas:
+                print(f"  - {delta}", file=sys.stderr)
     print(briefing)
 
 

@@ -14,7 +14,7 @@ CACHE_DIR="$WORK/cache"
 MD_DIR="$WORK/md_dir"
 trap 'if [[ -n "${MOCK_PID:-}" ]]; then kill "$MOCK_PID" 2>/dev/null || true; wait "$MOCK_PID" 2>/dev/null || true; fi; rm -rf "$WORK"' EXIT
 
-echo "1..20"
+echo "1..22"
 
 diag() {
   while IFS= read -r line; do
@@ -182,6 +182,7 @@ fi
 # Test 11: brief loads a small local directory directly, offline, without an API key
 if BRIEF_JSON=$(TMPDIR="$WORK" CONTEXT_CACHE_DIR="$CACHE_DIR" AGENT_OFFLINE=1 GEMINI_API_KEY="" \
   "$BIN" brief "$TMP_DIR" "focus note" --json 2>"$WORK/err11"); then
+  # shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
   if printf '%s\n' "$BRIEF_JSON" | python3 -c '
 import json, os, sys
 d = json.load(sys.stdin)
@@ -191,6 +192,8 @@ assert d["focus"] == "focus note", d
 assert d["entry_count"] == 2, d
 assert d["path"] and os.path.isfile(d["path"]), d
 assert "Root file" in d["briefing"] and "Subdir file" in d["briefing"]
+assert "**Loaded `" in d["receipt_markdown"] and "direct" in d["receipt_markdown"], d
+assert "Root file" in d["system_context"] and "do not read `SKILL.md`" in d["system_context"], d
 '; then
     echo "ok 11 - brief loads small local directory directly without network or API key"
   else
@@ -205,6 +208,7 @@ fi
 # Test 12: brief --request "" and "catalog" emit structured catalog listing
 if BRIEF_CAT=$(AGENT_OFFLINE=1 GEMINI_API_KEY="" "$BIN" brief --request "" --json 2>"$WORK/err12") &&
   BRIEF_CAT2=$(AGENT_OFFLINE=1 GEMINI_API_KEY="" "$BIN" brief --request "catalog" --json 2>>"$WORK/err12"); then
+  # shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
   if printf '%s\n%s\n' "$BRIEF_CAT" "$BRIEF_CAT2" | python3 -c '
 import json, sys
 raw = sys.stdin.read()
@@ -215,6 +219,7 @@ for d in (a, b):
     assert d["status"] == "catalog", d
     names = {e["name"] for e in d["entries"]}
     assert "gemini-api" in names and "skills" in names
+    assert "| `gemini-api` |" in d["receipt_markdown"], d
 '; then
     echo "ok 12 - brief --request empty/catalog returns structured catalog list"
   else
@@ -276,7 +281,9 @@ if ! BRIEF_NF=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=1 GEMINI_API_KEY="
 import json, sys
 d = json.load(sys.stdin)
 assert d["status"] == "not_found", d
+assert d["error_kind"] == "not_found", d
 assert "nonexistent-topic-xyz" in d["error"], d
+assert "nonexistent-topic-xyz" in d["receipt_markdown"], d
 '; then
     echo "ok 14 - brief --request unknown topic returns not_found and exits non-zero"
   else
@@ -294,6 +301,8 @@ if ! BRIEF_OFF=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=1 GEMINI_API_KEY=
 import json, sys
 d = json.load(sys.stdin)
 assert d["status"] == "error", d
+assert d["error_kind"] == "offline", d
+assert d["path"].endswith("gemini-api.md"), d
 assert "AGENT_OFFLINE" in d["error"] and "gemini-api.md" in d["error"], d
 '; then
     echo "ok 15 - brief blocks large-bundle distillation under AGENT_OFFLINE=1"
@@ -312,6 +321,8 @@ if ! BRIEF_NOKEY=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=0 GEMINI_API_KE
 import json, sys
 d = json.load(sys.stdin)
 assert d["status"] == "error", d
+assert d["error_kind"] == "missing_api_key", d
+assert d["path"].endswith("gemini-api.md"), d
 assert "GEMINI_API_KEY" in d["error"], d
 '; then
     echo "ok 16 - brief reports missing GEMINI_API_KEY for large bundles"
@@ -420,6 +431,7 @@ MOCK_URL="http://127.0.0.1:${MOCK_PORT}/v1beta"
 if BRIEF_DIST=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=0 GEMINI_API_KEY="test-key" \
   GEMINI_API_BASE_URL="$MOCK_URL" \
   "$BIN" brief gemini-api "system instructions" --max-raw-bytes 10 --json 2>"$WORK/err17"); then
+  # shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
   if printf '%s\n' "$BRIEF_DIST" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
@@ -430,12 +442,17 @@ assert d["thinking"] == "low", d
 assert len(d["deltas"]) == 2, d
 assert "# Gemini API Briefing" in d["briefing"], d
 assert "<briefing>" not in d["briefing"], d
+assert "distilled with `gemini-4-hydrogen`" in d["receipt_markdown"], d
+assert "- Default system_instruction field replaces old preamble" in d["receipt_markdown"], d
+assert "# Gemini API Briefing" in d["system_context"], d
 with open(sys.argv[1], encoding="utf-8") as f:
     req = json.loads(f.readlines()[-1])
 assert req["path"] == "/v1beta/models/gemini-4-hydrogen:generateContent", req
 assert req["api_key"] == "test-key", req
 assert req["body"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "low", req
 assert req["body"]["cacheControl"]["mode"] == "OFF", req
+sys_text = req["body"]["system_instruction"]["parts"][0]["text"]
+assert "15k–30k tokens" in sys_text and "Published URL" in sys_text, sys_text
 ' "$MOCK_LOG"; then
     echo "ok 17 - brief distills large bundle via gemini-4-hydrogen (low thinking) and parses deltas"
   else
@@ -455,6 +472,8 @@ if BRIEF_NEON=$(CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=0 GEMINI_API_KEY="
   ERR18=$(cat "$WORK/err18")
   if [[ "$BRIEF_NEON" == *'# Partial'* ]] &&
     [[ "$ERR18" == *'MAX_TOKENS'* ]] &&
+    [[ "$ERR18" == *'key deltas:'* ]] &&
+    [[ "$ERR18" == *'- Truncated delta'* ]] &&
     python3 - "$MOCK_LOG" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
@@ -534,4 +553,43 @@ assert "directory not found" in d["error"], d
   fi
 else
   echo "not ok 20 - brief succeeded on missing local path, expected failure"
+fi
+
+# Test 21: relative directory with slash (no leading ./) resolves deterministically
+REL_PARENT="$WORK/rel_parent"
+mkdir -p "$REL_PARENT/docs/guide"
+printf 'Nested guide note.\n' >"$REL_PARENT/docs/guide/note.md"
+if BRIEF_REL=$(cd "$REL_PARENT" && TMPDIR="$WORK" CONTEXT_CACHE_DIR="$SEED_CACHE" AGENT_OFFLINE=1 GEMINI_API_KEY="" \
+  "$BIN" brief --request "docs/guide, focus on nesting" --json 2>"$WORK/err21"); then
+  if printf '%s\n' "$BRIEF_REL" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["status"] == "ok", d
+assert d["target"] == "docs/guide", d
+assert d["focus"] == "focus on nesting", d
+assert "Nested guide note." in d["briefing"], d
+'; then
+    echo "ok 21 - brief --request resolves relative slash path without leading ./ deterministically"
+  else
+    echo "not ok 21 - relative slash path JSON failed validation"
+    diag "$BRIEF_REL"
+  fi
+else
+  echo "not ok 21 - brief --request failed on relative slash path"
+  diag "$(cat "$WORK/err21")"
+fi
+
+# Test 22: shared briefing rubric reference exists and contains all 6 rules
+RUBRIC="$DIR/../references/briefing-rubric.md"
+if [[ -f "$RUBRIC" ]] && python3 - "$RUBRIC" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+items = re.findall(r"(?m)^1\.\s+\*\*", text)
+assert len(items) == 6, f"expected 6 numbered rubric rules, got {len(items)}"
+assert "Published URL" in text and "15k–30k tokens" in text
+PY
+then
+  echo "ok 22 - references/briefing-rubric.md exists with all 6 rules"
+else
+  echo "not ok 22 - references/briefing-rubric.md missing or malformed"
 fi

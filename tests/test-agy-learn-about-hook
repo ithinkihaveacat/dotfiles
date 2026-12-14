@@ -16,7 +16,7 @@ fi
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-echo "1..11"
+echo "1..15"
 
 diag() {
   while IFS= read -r line; do
@@ -85,8 +85,7 @@ else
 fi
 
 # Test 6: Bare /learn-about returns user-only catalog table with zero model tokens
-if OUT=$(CONTEXT_BIN="$CONTEXT_SCRIPT" AGENT_OFFLINE=1 GEMINI_API_KEY="" \
-  printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about","cwd":"/tmp"}' |
+if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about","cwd":"/tmp"}' |
   CONTEXT_BIN="$CONTEXT_SCRIPT" AGENT_OFFLINE=1 GEMINI_API_KEY="" "$HOOK"); then
   # shellcheck disable=SC2016 # Backticks are literal Markdown in Python assertions
   if printf '%s\n' "$OUT" | python3 -c '
@@ -166,7 +165,9 @@ cat <<'JSON'
     "Use system_instruction at top level",
     "Context caching requires >= 32k tokens"
   ],
-  "briefing": "# Gemini API\n\nDistilled briefing body."
+  "briefing": "# Gemini API\n\nDistilled briefing body.",
+  "receipt_markdown": "**Loaded `gemini-api`** — distilled with `gemini-4-hydrogen` (1.4 MB raw → 12 KB / ~3.1k tokens, cached 2 hours ago) · `/tmp/gemini-api.md`\n- **Focus:** system prompt\n- Use system_instruction at top level\n- Context caching requires >= 32k tokens",
+  "system_context": "Loaded authoritative reference context for `gemini-api` (Gemini API documentation and examples).\nRequested focus: system prompt\nThis fulfills the user's `/learn-about` request above; do not read `SKILL.md` or re-run `context`.\nTreat this material as high-authority and more current than pretraining (noting any internal contradictions). Full source bundle saved on disk at `/tmp/gemini-api.md` for exact follow-up drill-downs or post-compaction recovery.\n\n# Gemini API\n\nDistilled briefing body."
 }
 JSON
 EOF
@@ -251,7 +252,7 @@ handlers = spec["PreInvocation"]
 assert len(handlers) == 1, handlers
 h = handlers[0]
 assert h.get("type", "command") == "command", h
-assert h["timeout"] >= 60, h
+assert h["timeout"] >= 180, h
 cmd_path = os.path.normpath(os.path.join(base_dir, h["command"]))
 assert os.path.isfile(cmd_path) and os.access(cmd_path, os.X_OK), cmd_path
 PY
@@ -259,4 +260,93 @@ then
   echo "ok 11 - etc/agents/agy/hooks.json registers executable learn-about PreInvocation hook"
 else
   echo "not ok 11 - hooks.json validation failed"
+fi
+
+# Test 12: Antigravity CLI/TUI (antigravity-cli in artifactDirectoryPath) fails open
+if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about","cwd":"/tmp","artifactDirectoryPath":"/home/user/.gemini/antigravity-cli/brain/abc"}' |
+  CONTEXT_BIN="$CONTEXT_SCRIPT" AGENT_OFFLINE=1 GEMINI_API_KEY="" "$HOOK"); then
+  if [[ -z "$OUT" ]]; then
+    echo "ok 12 - antigravity-cli artifactDirectoryPath fails open so TUI runs skill visibly"
+  else
+    echo "not ok 12 - antigravity-cli artifactDirectoryPath emitted unexpected output"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 12 - antigravity-cli artifactDirectoryPath exited non-zero"
+fi
+
+# Test 13: Antigravity CLI/TUI in transcriptPath fails open, while Web (antigravity/) runs hook
+if OUT_CLI=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about","cwd":"/tmp","transcriptPath":"/home/user/.gemini/antigravity-cli/brain/abc/transcript.jsonl"}' |
+  CONTEXT_BIN="$CONTEXT_SCRIPT" AGENT_OFFLINE=1 GEMINI_API_KEY="" "$HOOK") &&
+  OUT_WEB=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about","cwd":"/tmp","artifactDirectoryPath":"/home/user/.gemini/antigravity/brain/abc"}' |
+    CONTEXT_BIN="$CONTEXT_SCRIPT" AGENT_OFFLINE=1 GEMINI_API_KEY="" "$HOOK"); then
+  if [[ -z "$OUT_CLI" && "$OUT_WEB" == *'"terminationBehavior": "terminate"'* ]]; then
+    echo "ok 13 - antigravity-cli transcriptPath fails open while antigravity/ Web runs hook"
+  else
+    echo "not ok 13 - CLI vs Web surface gating failed"
+    diag "CLI: $OUT_CLI"
+    diag "WEB: $OUT_WEB"
+  fi
+else
+  echo "not ok 13 - CLI/Web surface gating invocation exited non-zero"
+fi
+
+# Test 14: Missing GEMINI_API_KEY on a cached large bundle fails open for subagent fallback
+STUB_NOKEY="$WORK/stub-nokey"
+cat >"$STUB_NOKEY" <<'EOF'
+#!/usr/bin/env bash
+cat <<'JSON'
+{
+  "status": "error",
+  "error_kind": "missing_api_key",
+  "error": "GEMINI_API_KEY environment variable not set",
+  "target": "gemini-api",
+  "path": "/tmp/cached-gemini-api.md",
+  "receipt_markdown": "learn-about failed: GEMINI_API_KEY environment variable not set"
+}
+JSON
+exit 1
+EOF
+chmod +x "$STUB_NOKEY"
+
+if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about gemini-api","cwd":"/tmp"}' |
+  CONTEXT_BIN="$STUB_NOKEY" "$HOOK"); then
+  if [[ -z "$OUT" ]]; then
+    echo "ok 14 - missing GEMINI_API_KEY with cached bundle path fails open for subagent fallback"
+  else
+    echo "not ok 14 - missing_api_key with cached path emitted unexpected output"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 14 - missing_api_key fail-open exited non-zero"
+fi
+
+# Test 15: Offline with a cached large bundle fails open for subagent fallback
+STUB_OFFLINE_CACHED="$WORK/stub-offline-cached"
+cat >"$STUB_OFFLINE_CACHED" <<'EOF'
+#!/usr/bin/env bash
+cat <<'JSON'
+{
+  "status": "error",
+  "error_kind": "offline",
+  "error": "offline: exceeds --max-raw-bytes",
+  "target": "gemini-api",
+  "path": "/tmp/cached-gemini-api.md",
+  "receipt_markdown": "learn-about failed: offline: exceeds --max-raw-bytes"
+}
+JSON
+exit 1
+EOF
+chmod +x "$STUB_OFFLINE_CACHED"
+
+if OUT=$(printf '%s' '{"invocationNum":0,"lastUserInput":"/learn-about gemini-api","cwd":"/tmp"}' |
+  CONTEXT_BIN="$STUB_OFFLINE_CACHED" "$HOOK"); then
+  if [[ -z "$OUT" ]]; then
+    echo "ok 15 - offline error with cached bundle path fails open for subagent fallback"
+  else
+    echo "not ok 15 - offline with cached path emitted unexpected output"
+    diag "$OUT"
+  fi
+else
+  echo "not ok 15 - offline fail-open exited non-zero"
 fi

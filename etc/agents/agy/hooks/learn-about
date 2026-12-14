@@ -2,11 +2,18 @@
 # Tests: tests/test-agy-learn-about-hook
 # Installed via ~/.gemini/config/hooks (symlinked by install.sh).
 #
-# PreInvocation hook for Antigravity/Jetski that intercepts explicit
-# `/learn-about ...` turns before the main model is called, delegates to
-# `context brief --request ... --json`, injects the resulting briefing into the
-# trajectory as a persistent systemMessage (with a compact Load Receipt rendered
-# inline via metadata.user_markdown), and terminates the turn cleanly.
+# PreInvocation hook for Antigravity/Jetski that intercepts standalone
+# `/learn-about ...` priming turns before the main model is called, delegates
+# to `context brief --request ... --json`, injects the resulting briefing into
+# the trajectory as a persistent systemMessage (with a compact Load Receipt
+# rendered inline via metadata.user_markdown), and terminates the turn cleanly.
+#
+# Fails open (exits 0 with no output so the regular `learn-about` skill runs):
+# - In Antigravity CLI/TUI (`antigravity-cli/`), where `metadata.user_markdown`
+#   does not render and terminating would look silently blank.
+# - When a cached/saved large bundle cannot be distilled via Gemini because
+#   `GEMINI_API_KEY` is unset or `AGENT_OFFLINE=1` is active, letting the
+#   skill's read-only subagent fallback handle distillation locally.
 
 set -euo pipefail
 
@@ -29,6 +36,8 @@ if ! parsed=$(printf '%s' "$payload" | jq -r '
       or (.conversationId // "") == ""
       or .rootConversationId == .conversationId
     )
+  | select(((.artifactDirectoryPath // "") | test("(^|/)antigravity-cli(/|$)")) | not)
+  | select(((.transcriptPath // "") | test("(^|/)antigravity-cli(/|$)")) | not)
   | (.lastUserInput // "") as $raw
   | select($raw | test("^\\s*/learn-about(\\s|$)"))
   | ($raw | sub("^\\s*/learn-about\\s*"; "") | sub("\\s+$"; "")) as $req
@@ -73,39 +82,25 @@ rc=0
 "$context_bin" brief --request "$request" --json >"$out_file" 2>"$err_file" || rc=$?
 
 if [[ -s "$out_file" ]] && jq -e '.status | type == "string"' "$out_file" >/dev/null 2>&1; then
+  # Fail open when a saved/cached large bundle cannot use Gemini distillation so
+  # the regular skill workflow can delegate it to a read-only subagent.
+  if jq -e '
+    .status == "error"
+    and (.error_kind == "missing_api_key" or .error_kind == "offline")
+    and ((.path // "") != "")
+  ' "$out_file" >/dev/null 2>&1; then
+    exit 0
+  fi
+
   jq '
-    def fmt_bytes:
-      if . < 1024 then "\(.) B"
-      elif . < 1048576 then
-        ((. / 1024) as $kb
-         | if $kb >= 10 then "\($kb | round) KB"
-           else "\((($kb * 10) | round) / 10) KB" end)
-      else "\(((. / 1048576 * 10) | round) / 10) MB"
-      end;
-
-    def fmt_tokens:
-      ((. / 4) | round) as $t
-      | if $t < 1000 then "~\(if $t < 1 then 1 else $t end) tokens"
-        elif $t < 10000 then "~\((($t / 100) | round) / 10)k tokens"
-        else "~\(($t / 1000) | round)k tokens"
-        end;
-
-    def esc_pipe: gsub("\\|"; "\\|");
-
-    if .status == "catalog" then
+    if .status == "catalog" or .status == "not_found" then
       {
         injectSteps: [
           {
             systemMessage: {
               systemMessage: "",
               metadata: {
-                user_markdown: (
-                  "Available `learn-about` catalog topics:\n\n"
-                  + "| Topic | Description |\n"
-                  + "| :--- | :--- |\n"
-                  + ([.entries[] | "| `\(.name)` | \(.description | esc_pipe) |"] | join("\n"))
-                  + "\n\nRun `/learn-about <topic>` (or pass a GitHub URL or local directory) to load one."
-                )
+                user_markdown: (.receipt_markdown // "")
               }
             }
           }
@@ -113,69 +108,25 @@ if [[ -s "$out_file" ]] && jq -e '.status | type == "string"' "$out_file" >/dev/
         terminationBehavior: "terminate"
       }
     elif .status == "ok" then
-      (if .cache_age then ", cached \(.cache_age)" else ", fresh" end) as $cache_note
-      | (if (.focus // "") != "" then "\n- **Focus:** \(.focus)" else "" end) as $focus_line
-      | (if .mode == "direct" then
-          "**Loaded `\(.target)`** — direct (\(.raw_bytes | fmt_bytes) / \(.raw_bytes | fmt_tokens)\($cache_note))"
-          + (if (.path // "") != "" then " · `\(.path)`" else "" end)
-          + $focus_line
-          + (if (.entry_count // 0) > 0 then "\n- \(.entry_count) section(s) loaded verbatim" else "" end)
-         else
-          "**Loaded `\(.target)`** — distilled with `\(.model)` (\(.raw_bytes | fmt_bytes) raw → \(.output_bytes | fmt_bytes) / \(.output_bytes | fmt_tokens)\($cache_note))"
-          + (if (.path // "") != "" then " · `\(.path)`" else "" end)
-          + $focus_line
-          + (if (.deltas | length) > 0 then "\n" + ([.deltas[] | "- \(.)"] | join("\n")) else "" end)
-         end) as $receipt
-      | (
-          "Loaded authoritative reference context for `\(.target)` (\(.description)).\n"
-          + (if (.focus // "") != "" then "Requested focus: \(.focus)\n" else "" end)
-          + "This fulfills the user\u0027s `/learn-about` request above; do not read `SKILL.md` or re-run `context`.\n"
-          + "Treat this material as high-authority and more current than pretraining (noting any internal contradictions)."
-          + (if (.path // "") != "" then " Full source bundle saved on disk at `\(.path)` for exact follow-up drill-downs or post-compaction recovery." else "" end)
-          + "\n\n"
-          + .briefing
-        ) as $sys_msg
-      | {
-          injectSteps: [
-            {
-              systemMessage: {
-                systemMessage: $sys_msg,
-                metadata: {
-                  user_markdown: $receipt
-                }
+      {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: (.system_context // .briefing // ""),
+              metadata: {
+                user_markdown: (.receipt_markdown // "")
               }
             }
-          ],
-          terminationBehavior: "terminate"
-        }
-    elif .status == "not_found" then
-      (
-        "No `context` catalog entry matched `\(.query // .error)`."
-        + (if (.suggestions | length) > 0 then
-            "\n\nClosest catalog entries:\n"
-            + ([.suggestions[] | "- `\(.name)` — \(.description)"] | join("\n"))
-           else "" end)
-        + "\n\nRun `/learn-about catalog` to list all topics, or pass a GitHub URL or local directory path."
-      ) as $md
-      | {
-          injectSteps: [
-            {
-              systemMessage: {
-                systemMessage: "",
-                metadata: {
-                  user_markdown: $md
-                }
-              }
-            }
-          ],
-          terminationBehavior: "terminate"
-        }
+          }
+        ],
+        terminationBehavior: "terminate"
+      }
     else
       {
         injectSteps: [
           {
             errorMessage: {
-              userMessage: "learn-about failed: \(.error // "unknown error")"
+              userMessage: (.receipt_markdown // "learn-about failed: \(.error // "unknown error")")
             }
           }
         ],

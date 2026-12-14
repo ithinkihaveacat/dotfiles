@@ -75,6 +75,14 @@ it also serves the ChatGPT desktop app. `install.sh` links the OpenCode Andon
 adapter from `skills/agent-config/plugins/andon/opencode` into
 `~/.config/opencode/plugins/andon`; that plugin's README covers manual installs.
 
+For `/learn-about` priming, `skills/learn-about/scripts/context brief --json`
+owns bundle loading, distillation, receipt Markdown, and model-context framing.
+`agy/hooks/learn-about` is a thin Antigravity `PreInvocation` adapter for
+standalone `/learn-about` priming turns in Web/IDE surfaces; it fails open in
+`antigravity-cli/` (where `metadata.user_markdown` does not render) and when a
+cached large bundle needs the skill's read-only subagent fallback (unset
+`GEMINI_API_KEY` or `AGENT_OFFLINE=1`).
+
 ## Adding an agent
 
 1. **Instructions:** in `feature_agents` in `install.sh`, link `AGENTS.md` to
