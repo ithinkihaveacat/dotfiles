@@ -29,7 +29,7 @@ not_ok() {
   return 0
 }
 
-echo "1..22"
+echo "1..25"
 
 REPO="$TMP/repo"
 mkdir -p "$REPO"
@@ -104,7 +104,7 @@ subj1=$(jq -r .subject <<<"$ch1")
 ft1=$("$BIN" fetch --nonce "$nonce1")
 if [[ -f "$XDG_STATE_HOME/attest/ledger.jsonl" &&
   "$subj1" == "$subj" &&
-  "$(jq -r .rubric_version <<<"$ch1")" =~ ^sha256:[0-9a-f]{16}$ &&
+  "$(jq -r .rubric_version <<<"$ch1")" =~ ^sha256:[0-9a-f]{64}$ &&
   "$ft1" == *"Check diff in $REPO against origin/main for regressions in core."* &&
   "$ft1" == *"attest record --nonce $nonce1 --subject $subj1 --status pass"* ]]; then
   ok "challenge persists to XDG ledger and fetch renders rubric with --var substitutions"
@@ -411,4 +411,58 @@ $corrupt_write_rc == 1 && "$(cat "$TMP/e_write")" == *"corrupted ledger"* &&
   ok "corrupted ledger fails closed without rewriting or dropping entries"
 else
   not_ok "corrupted ledger fails closed without rewriting or dropping entries" "read=$corrupt_read_rc write=$corrupt_write_rc hash=$before_corrupt/$after_corrupt"
+fi
+
+# 23: require --var checks expected context variables on --nonce and --predicate
+ch_var=$("$BIN" challenge --predicate "var-test" --rubric "$RUBRIC" --repo "$REPO" --var alert_id=ALERT-A --json)
+n_var=$(jq -r .nonce <<<"$ch_var")
+s_var=$(jq -r .subject <<<"$ch_var")
+"$BIN" record --nonce "$n_var" --subject "$s_var" --status pass --summary "ok" 2>/dev/null
+var_ok_rc=0
+"$BIN" require --nonce "$n_var" --var alert_id=ALERT-A --repo "$REPO" >/dev/null 2>&1 || var_ok_rc=$?
+var_bad_nonce_rc=0
+"$BIN" require --nonce "$n_var" --var alert_id=ALERT-B --repo "$REPO" >/dev/null 2>"$TMP/ev1" || var_bad_nonce_rc=$?
+var_bad_pred_rc=0
+"$BIN" require --predicate "var-test" --var alert_id=ALERT-B --repo "$REPO" >/dev/null 2>"$TMP/ev2" || var_bad_pred_rc=$?
+if [[ $var_ok_rc == 0 && $var_bad_nonce_rc == 1 && "$(cat "$TMP/ev1")" == *"context mismatch"* &&
+$var_bad_pred_rc == 1 && "$(cat "$TMP/ev2")" == *"no attestation"* ]]; then
+  ok "require --var enforces context variables on both --nonce and --predicate"
+else
+  not_ok "require --var enforces context variables on both --nonce and --predicate" "ok=$var_ok_rc bad_n=$var_bad_nonce_rc bad_p=$var_bad_pred_rc"
+fi
+
+# 24: require --after rejects challenges created before cutoff and accepts newer ones
+cutoff="2099-01-01T00:00:00Z"
+after_bad_rc=0
+"$BIN" require --nonce "$n_var" --after "$cutoff" --repo "$REPO" >/dev/null 2>"$TMP/ea1" || after_bad_rc=$?
+after_ok_rc=0
+"$BIN" require --nonce "$n_var" --after "2000-01-01T00:00:00Z" --repo "$REPO" >/dev/null 2>&1 || after_ok_rc=$?
+if [[ $after_bad_rc == 1 && "$(cat "$TMP/ea1")" == *"before required cutoff"* && $after_ok_rc == 0 ]]; then
+  ok "require --after rejects pre-cutoff challenges and accepts post-cutoff challenges"
+else
+  not_ok "require --after rejects pre-cutoff challenges and accepts post-cutoff challenges" "bad=$after_bad_rc($(cat "$TMP/ea1")) ok=$after_ok_rc"
+fi
+
+# 25: git submodules and nested git repositories are explicitly rejected
+SUB_SRC="$TMP/sub-src"
+mkdir -p "$SUB_SRC"
+git -C "$SUB_SRC" init -q
+git -C "$SUB_SRC" config user.email "test@example.com"
+git -C "$SUB_SRC" config user.name "Test User"
+printf 'sub-v1\n' >"$SUB_SRC/f"
+git -C "$SUB_SRC" add f
+git -C "$SUB_SRC" commit -q -m "sub init"
+PARENT_SUB="$TMP/parent-sub"
+mkdir -p "$PARENT_SUB"
+git -C "$PARENT_SUB" init -q
+git -C "$PARENT_SUB" config user.email "test@example.com"
+git -C "$PARENT_SUB" config user.name "Test User"
+git -C "$PARENT_SUB" -c protocol.file.allow=always submodule -q add "$SUB_SRC" sub
+git -C "$PARENT_SUB" commit -q -m "add submodule"
+sub_rc=0
+"$BIN" subject --repo "$PARENT_SUB" >/dev/null 2>"$TMP/esub" || sub_rc=$?
+if [[ $sub_rc == 1 && "$(cat "$TMP/esub")" == *"submodules"* && "$(cat "$TMP/esub")" == *"not supported"* ]]; then
+  ok "submodules are explicitly rejected with a clear diagnostic"
+else
+  not_ok "submodules are explicitly rejected with a clear diagnostic" "rc=$sub_rc err=$(cat "$TMP/esub")"
 fi

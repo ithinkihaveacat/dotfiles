@@ -221,13 +221,9 @@ def compute_worktree_subject(repo: Path) -> tuple[str, Path, str | None]:
             target = os.readlink(full)
             h.update(b"L\0" + rel + b"\0" + target + b"\0")
         elif stat.S_ISDIR(mode):
-            sub_head = _run_git_bytes(
-                full, ["rev-parse", "--verify", "HEAD"]
-            ).stdout.strip()
-            sub_status = _run_git_bytes(
-                full, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
-            ).stdout
-            h.update(b"S\0" + rel + b"\0" + sub_head + b"\0" + sub_status + b"\0")
+            raise AttestError(
+                f"{os.fsdecode(rel)}: git submodules and nested repositories are not supported"
+            )
         elif stat.S_ISREG(mode):
             exec_bit = b"1" if (mode & 0o111) else b"0"
             try:
@@ -320,7 +316,7 @@ def read_rubric(path: Path) -> tuple[str, str, Path]:
         raise AttestError(
             f"cannot read rubric {resolved}: {err.strerror or err}"
         ) from err
-    digest = hashlib.sha256(data).hexdigest()[:16]
+    digest = hashlib.sha256(data).hexdigest()
     return data.decode("utf-8"), f"sha256:{digest}", resolved
 
 
@@ -348,18 +344,36 @@ def _evaluate_record_state(
     return "expired" if _is_expired(record, at=now_dt) else "pending"
 
 
+def _vars_match(record: dict[str, Any], expected: dict[str, str]) -> bool:
+    actual = (record.get("evidence") or {}).get("vars") or {}
+    return all(actual.get(k) == v for k, v in expected.items())
+
+
+def _created_after(record: dict[str, Any], after_dt: datetime) -> bool:
+    raw = record.get("created_at")
+    if not isinstance(raw, str):
+        return False
+    try:
+        return _parse_iso_utc(raw) >= after_dt
+    except ValueError:
+        return False
+
+
 def evaluate_target(
     *,
     repo: Path,
     predicate: str | None = None,
     nonce: str | None = None,
     rubric: Path | None = None,
+    expected_vars: dict[str, str] | None = None,
+    after: datetime | None = None,
 ) -> dict[str, Any]:
     live_subject, toplevel, head = compute_worktree_subject(repo)
     repo_str = str(toplevel)
     rubric_version: str | None = None
     if rubric is not None:
         _, rubric_version, _ = read_rubric(rubric)
+    req_vars = expected_vars or {}
     records = load_records()
     now_dt = datetime.now(UTC)
 
@@ -394,6 +408,19 @@ def evaluate_target(
                 f"nonce {nonce} used rubric {record.get('rubric_version')}, "
                 f"not {rubric_version}"
             )
+        if req_vars and not _vars_match(record, req_vars):
+            actual = (record.get("evidence") or {}).get("vars") or {}
+            mismatches = ", ".join(
+                f"{k} (expected {v!r}, got {actual.get(k)!r})"
+                for k, v in sorted(req_vars.items())
+                if actual.get(k) != v
+            )
+            raise AttestError(f"nonce {nonce} context mismatch: {mismatches}")
+        if after is not None and not _created_after(record, after):
+            raise AttestError(
+                f"nonce {nonce} was created at {record.get('created_at')}, "
+                f"before required cutoff {_format_iso_utc(after)}"
+            )
         state = _evaluate_record_state(record, live_subject, now_dt)
         return {
             "status": state,
@@ -413,6 +440,8 @@ def evaluate_target(
         if r.get("predicate") == predicate
         and (r.get("evidence") or {}).get("repo") == repo_str
         and (rubric_version is None or r.get("rubric_version") == rubric_version)
+        and (not req_vars or _vars_match(r, req_vars))
+        and (after is None or _created_after(r, after))
     ]
     scoped_sorted = [r for _, r in sorted(scoped_indexed, key=_record_order_key)]
     matching_sorted = [r for r in scoped_sorted if r.get("subject") == live_subject]
@@ -704,6 +733,20 @@ def _validate_target_args(args: argparse.Namespace) -> None:
         raise AttestError("give --predicate NAME or --nonce TOKEN")
 
 
+def _parse_after(raw: str | None) -> datetime | None:
+    if raw is None:
+        return None
+    try:
+        dt = _parse_iso_utc(raw)
+    except ValueError as err:
+        raise AttestError(
+            f"--after must be an ISO-8601 UTC timestamp, got {raw!r}"
+        ) from err
+    if dt.tzinfo is None:
+        raise AttestError(f"--after must include a timezone offset or 'Z', got {raw!r}")
+    return dt
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     _validate_target_args(args)
     ev = evaluate_target(
@@ -711,6 +754,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         predicate=args.predicate,
         nonce=args.nonce,
         rubric=Path(args.rubric) if args.rubric else None,
+        expected_vars=parse_vars(args.var),
+        after=_parse_after(args.after),
     )
     if args.json:
         emit_json(ev)
@@ -726,6 +771,8 @@ def cmd_require(args: argparse.Namespace) -> int:
         predicate=args.predicate,
         nonce=args.nonce,
         rubric=Path(args.rubric) if args.rubric else None,
+        expected_vars=parse_vars(args.var),
+        after=_parse_after(args.after),
     )
     state = ev["status"]
     if state == "pass":
@@ -903,6 +950,17 @@ def build_parser() -> argparse.ArgumentParser:
             "--rubric",
             metavar="FILE",
             help="require receipt to match this rubric file's digest",
+        )
+        p.add_argument(
+            "--var",
+            action="append",
+            metavar="KEY=VAL",
+            help="require receipt to match this context variable (repeatable)",
+        )
+        p.add_argument(
+            "--after",
+            metavar="ISO_UTC",
+            help="require challenge created at or after this ISO-8601 UTC timestamp",
         )
         p.add_argument(
             "--repo",
