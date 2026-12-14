@@ -15,7 +15,8 @@ fi
 TMP=$(mktemp -d)
 trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 export XDG_STATE_HOME="$TMP/xdg"
-unset ATTEST_STATE_DIR ATTEST_TTL
+export ATTEST_PLUGINS_DIR="$TMP/empty-plugins"
+unset ATTEST_STATE_DIR ATTEST_TTL ATTEST_DEBUG
 
 test_num=0
 ok() {
@@ -29,7 +30,7 @@ not_ok() {
   return 0
 }
 
-echo "1..29"
+echo "1..37"
 
 REPO="$TMP/repo"
 mkdir -p "$REPO"
@@ -180,7 +181,7 @@ RUBRIC2="$TMP/rubric2.md"
 printf '# Stricter Rubric\n' >"$RUBRIC2"
 rubric_rc=0
 "$BIN" require --predicate "$PRED" --rubric "$RUBRIC2" --repo "$REPO" >/dev/null 2>"$TMP/err3" || rubric_rc=$?
-if [[ $cross_rc == 1 && $cross_nonce_rc == 1 && "$(cat "$TMP/err2")" == *"belongs to repository"* &&
+if [[ $cross_rc == 1 && $cross_nonce_rc == 1 && "$(cat "$TMP/err2")" == *"belongs to target"* &&
 $rubric_rc == 1 ]]; then
   ok "attestations do not leak across repositories or changed rubrics"
 else
@@ -519,7 +520,7 @@ s_env=$(jq -r .subject <<<"$ch_env")
 "$BIN" record --nonce "$n_env" --subject "$s_env" --status pass --summary "ok" 2>/dev/null
 env_rc=0
 GIT_DIR="$REPO/.git" GIT_WORK_TREE="$REPO" "$BIN" require --nonce "$n_env" --repo "$REPO2" >/dev/null 2>"$TMP/eenv" || env_rc=$?
-if [[ $env_rc == 1 && "$(cat "$TMP/eenv")" == *"belongs to repository"* ]]; then
+if [[ $env_rc == 1 && "$(cat "$TMP/eenv")" == *"belongs to target"* ]]; then
   ok "inherited GIT_DIR/GIT_WORK_TREE env vars do not override --repo"
 else
   not_ok "inherited GIT_DIR/GIT_WORK_TREE env vars do not override --repo" "rc=$env_rc err=$(cat "$TMP/eenv")"
@@ -545,4 +546,244 @@ if [[ "$sym_s1" == "$sym_s2" ]]; then
   ok "replaced symlink ancestor does not follow symlinks outside the repository"
 else
   not_ok "replaced symlink ancestor does not follow symlinks outside the repository" "s1=$sym_s1 s2=$sym_s2"
+fi
+
+# 30: --target is an interchangeable alias for --repo across all commands
+live_subj=$("$BIN" subject --repo "$REPO")
+t_subj=$("$BIN" subject --target "$REPO")
+t_ch=$("$BIN" challenge --predicate "target-alias" --rubric "$RUBRIC" --target "$REPO" --json)
+t_nonce=$(jq -r .nonce <<<"$t_ch")
+t_rec_subj=$(jq -r .subject <<<"$t_ch")
+"$BIN" record --nonce "$t_nonce" --subject "$t_rec_subj" --status pass --summary "alias ok" 2>/dev/null
+t_st=$("$BIN" status --nonce "$t_nonce" --target "$REPO" --json)
+t_req_rc=0
+"$BIN" require --nonce "$t_nonce" --repo "$REPO" >/dev/null 2>"$TMP/etalias" || t_req_rc=$?
+if [[ "$t_subj" == "$live_subj" && "$(jq -r .status <<<"$t_st")" == "pass" &&
+"$(jq -r .backend <<<"$t_st")" == "git" && $t_req_rc == 0 ]]; then
+  ok "--target works interchangeably with --repo"
+else
+  not_ok "--target works interchangeably with --repo" "subj=$t_subj st=$t_st rc=$t_req_rc($(cat "$TMP/etalias"))"
+fi
+
+# 31: --plugin-template prints a valid starter plugin that loads and snapshots cleanly
+TMPL_PLUG_DIR="$TMP/tmpl-plugins"
+TMPL_WS="$TMP/tmpl-ws"
+mkdir -p "$TMPL_PLUG_DIR" "$TMPL_WS/.custom-vcs"
+"$BIN" --plugin-template >"$TMPL_PLUG_DIR/10_template.py"
+tmpl=$(cat "$TMPL_PLUG_DIR/10_template.py")
+tmpl_j=$(ATTEST_PLUGINS_DIR="$TMPL_PLUG_DIR" "$BIN" subject --target "$TMPL_WS" --json 2>"$TMP/etmpl")
+if [[ "$(jq -r .backend <<<"$tmpl_j")" == "custom" &&
+"$(jq -r .subject <<<"$tmpl_j")" =~ ^custom-sha256:[0-9a-f]{64}$ &&
+"$tmpl" == *"def register(api):"* && "$tmpl" == *"side-effect-free"* ]]; then
+  ok "--plugin-template outputs a valid, loadable starter plugin"
+else
+  not_ok "--plugin-template outputs a valid, loadable starter plugin" "j=$tmpl_j err=$(cat "$TMP/etmpl")"
+fi
+
+# 32: workspace backend plugin lifecycle (precedence, review_path, inspect_hints, drift detection)
+PLUG_DIR="$TMP/plugins"
+mkdir -p "$PLUG_DIR"
+WS_DIR="$TMP/custom-ws"
+mkdir -p "$WS_DIR/.mockvcs"
+printf 'rev-1\n' >"$WS_DIR/.mockvcs/state"
+mkdir -p "$TMP/custom-snap"
+cat >"$PLUG_DIR/10_mock.py" <<'PY'
+import hashlib
+from pathlib import Path
+
+def register(api):
+    class MockBackend(api.WorkspaceBackend):
+        name = "mock"
+
+        def detect(self, target: Path) -> bool:
+            return (target.resolve() / ".mockvcs").is_dir()
+
+        def snapshot(self, target: Path):
+            root = target.resolve()
+            state = (root / ".mockvcs" / "state").read_text(encoding="utf-8").strip()
+            digest = hashlib.sha256(state.encode("utf-8")).hexdigest()
+            return api.Snapshot(
+                subject=f"mock-sha256:{digest}",
+                root=root,
+                revision=state,
+                backend=self.name,
+                review_path=root.parent / "custom-snap",
+                inspect_hints=("Status: mock status", "Diff: mock diff"),
+            )
+
+    api.register_backend(MockBackend)
+PY
+cat >"$PLUG_DIR/20_shadow.py" <<'PY'
+from pathlib import Path
+
+def register(api):
+    class ShadowBackend(api.WorkspaceBackend):
+        name = "shadow"
+
+        def detect(self, target: Path) -> bool:
+            return (target.resolve() / ".mockvcs").is_dir()
+
+        def snapshot(self, target: Path):
+            return api.Snapshot(subject="shadow-sha256:wrong", root=target.resolve(), backend=self.name)
+
+    api.register_backend(ShadowBackend)
+PY
+PLUG_RUBRIC="$TMP/plug-rubric.md"
+cat >"$PLUG_RUBRIC" <<'EOF'
+Inspect {{target}} via snapshot {{review_path}}.
+EOF
+p_ch=$(ATTEST_PLUGINS_DIR="$PLUG_DIR" "$BIN" challenge --predicate "plugin-review" \
+  --rubric "$PLUG_RUBRIC" --target "$WS_DIR" --json)
+p_nonce=$(jq -r .nonce <<<"$p_ch")
+p_subj=$(jq -r .subject <<<"$p_ch")
+p_backend=$(jq -r .evidence.backend <<<"$p_ch")
+p_ft=$(ATTEST_PLUGINS_DIR="$PLUG_DIR" "$BIN" fetch --nonce "$p_nonce")
+ATTEST_PLUGINS_DIR="$PLUG_DIR" "$BIN" record --nonce "$p_nonce" --subject "$p_subj" \
+  --status pass --summary "verified mock workspace" 2>/dev/null
+p_req_ok=0
+ATTEST_PLUGINS_DIR="$PLUG_DIR" "$BIN" require --nonce "$p_nonce" --target "$WS_DIR" >/dev/null 2>"$TMP/eplug1" || p_req_ok=$?
+printf 'rev-2\n' >"$WS_DIR/.mockvcs/state"
+p_req_stale=0
+ATTEST_PLUGINS_DIR="$PLUG_DIR" "$BIN" require --nonce "$p_nonce" --target "$WS_DIR" >/dev/null 2>"$TMP/eplug2" || p_req_stale=$?
+if [[ "$p_backend" == "mock" && "$p_subj" =~ ^mock-sha256:[0-9a-f]{64}$ &&
+  "$p_ft" == *"**Backend**: \`mock\`"* &&
+  "$p_ft" == *"**Read-only snapshot**: \`$TMP/custom-snap\`"* &&
+  "$p_ft" == *"- Status: mock status"* &&
+  "$p_ft" == *"Inspect $WS_DIR via snapshot $TMP/custom-snap."* &&
+  $p_req_ok == 0 && $p_req_stale == 1 && "$(cat "$TMP/eplug2")" == *"stale"* ]]; then
+  ok "workspace backend plugin runs end-to-end with alphabetical precedence and drift detection"
+else
+  not_ok "workspace backend plugin runs end-to-end with alphabetical precedence and drift detection" \
+    "backend=$p_backend ok=$p_req_ok stale=$p_req_stale($(cat "$TMP/eplug2")) ft=$p_ft"
+fi
+
+# 33: broken plugin warns to stderr (traceback only under ATTEST_DEBUG=1) without breaking git
+BAD_PLUG_DIR="$TMP/bad-plugins"
+mkdir -p "$BAD_PLUG_DIR"
+printf 'raise RuntimeError("boom")\n' >"$BAD_PLUG_DIR/05_broken.py"
+bp_subj=$(ATTEST_PLUGINS_DIR="$BAD_PLUG_DIR" "$BIN" subject --target "$REPO" 2>"$TMP/ebad1")
+bp_dbg=$(ATTEST_PLUGINS_DIR="$BAD_PLUG_DIR" ATTEST_DEBUG=1 "$BIN" subject --target "$REPO" 2>"$TMP/ebad2")
+if [[ "$bp_subj" == "$live_subj" && "$bp_dbg" == "$live_subj" &&
+  "$(cat "$TMP/ebad1")" == *"failed to load plugin"* &&
+  "$(cat "$TMP/ebad1")" != *"Traceback"* &&
+  "$(cat "$TMP/ebad2")" == *"Traceback"* ]]; then
+  ok "broken plugin warns cleanly and prints traceback only with ATTEST_DEBUG=1"
+else
+  not_ok "broken plugin warns cleanly and prints traceback only with ATTEST_DEBUG=1" \
+    "err1=$(cat "$TMP/ebad1") err2=$(cat "$TMP/ebad2")"
+fi
+
+# 34: missing plugin backend fails closed on both fetch and require --nonce
+printf 'rev-1\n' >"$WS_DIR/.mockvcs/state"
+miss_ch=$(ATTEST_PLUGINS_DIR="$PLUG_DIR" "$BIN" challenge --predicate "plugin-missing" \
+  --rubric "$PLUG_RUBRIC" --target "$WS_DIR" --json)
+miss_nonce=$(jq -r .nonce <<<"$miss_ch")
+miss_rc=0
+ATTEST_PLUGINS_DIR="$TMP/empty-plugins" "$BIN" fetch --nonce "$miss_nonce" >/dev/null 2>"$TMP/emiss" || miss_rc=$?
+miss_req_rc=0
+ATTEST_PLUGINS_DIR="$TMP/empty-plugins" "$BIN" require --nonce "$miss_nonce" --target "$WS_DIR" >/dev/null 2>"$TMP/emiss2" || miss_req_rc=$?
+if [[ $miss_rc == 1 && "$(cat "$TMP/emiss")" == *"not installed"* &&
+$miss_req_rc == 1 && "$(cat "$TMP/emiss2")" == *"not installed"* ]]; then
+  ok "missing plugin backend fails closed on fetch and require --nonce"
+else
+  not_ok "missing plugin backend fails closed on fetch and require --nonce" \
+    "fetch=$miss_rc($(cat "$TMP/emiss")) req=$miss_req_rc($(cat "$TMP/emiss2"))"
+fi
+
+# 35: @dataclass plugin with future annotations loads cleanly and Snapshot omits backend safely
+DC_PLUG_DIR="$TMP/dc-plugins"
+DC_WS="$TMP/dc-ws"
+mkdir -p "$DC_PLUG_DIR" "$DC_WS/.dcvcs"
+cat >"$DC_PLUG_DIR/10_dc.py" <<'PY'
+from __future__ import annotations
+import dataclasses
+from pathlib import Path
+
+@dataclasses.dataclass(slots=True, frozen=True)
+class State:
+    tag: str
+
+def register(api):
+    class DcBackend(api.WorkspaceBackend):
+        name = "dc"
+
+        def detect(self, target: Path) -> bool:
+            return (target.resolve() / ".dcvcs").is_dir()
+
+        def snapshot(self, target: Path):
+            st = State(tag="ok")
+            # Intentionally omit backend=... to verify attest stamps backend_name
+            return api.Snapshot(subject=f"dc:{st.tag}", root=target.resolve())
+
+    api.register_backend(DcBackend)
+PY
+dc_ch=$(ATTEST_PLUGINS_DIR="$DC_PLUG_DIR" "$BIN" challenge --predicate "dc-review" \
+  --rubric "$PLUG_RUBRIC" --target "$DC_WS" --json)
+dc_nonce=$(jq -r .nonce <<<"$dc_ch")
+dc_subj=$(jq -r .subject <<<"$dc_ch")
+dc_ft=$(ATTEST_PLUGINS_DIR="$DC_PLUG_DIR" "$BIN" fetch --nonce "$dc_nonce")
+ATTEST_PLUGINS_DIR="$DC_PLUG_DIR" "$BIN" record --nonce "$dc_nonce" --subject "$dc_subj" \
+  --status pass --summary "dc ok" 2>/dev/null
+dc_req_rc=0
+ATTEST_PLUGINS_DIR="$DC_PLUG_DIR" "$BIN" require --nonce "$dc_nonce" --target "$DC_WS" >/dev/null 2>"$TMP/edc" || dc_req_rc=$?
+if [[ "$(jq -r .evidence.backend <<<"$dc_ch")" == "dc" && "$dc_ft" == *"**Backend**: \`dc\`"* && $dc_req_rc == 0 ]]; then
+  ok "@dataclass plugin with future annotations loads and Snapshot auto-stamps backend name"
+else
+  not_ok "@dataclass plugin with future annotations loads and Snapshot auto-stamps backend name" \
+    "ch=$dc_ch rc=$dc_req_rc($(cat "$TMP/edc"))"
+fi
+
+# 36: mismatched snapshot backend raises clean AttestError
+MIS_PLUG_DIR="$TMP/mis-plugins"
+mkdir -p "$MIS_PLUG_DIR"
+cat >"$MIS_PLUG_DIR/10_mis.py" <<'PY'
+from pathlib import Path
+
+def register(api):
+    class MisBackend(api.WorkspaceBackend):
+        name = "mis"
+
+        def detect(self, target: Path) -> bool:
+            return (target.resolve() / ".dcvcs").is_dir()
+
+        def snapshot(self, target: Path):
+            return api.Snapshot(subject="mis:1", root=target.resolve(), backend="other")
+
+    api.register_backend(MisBackend)
+PY
+mis_rc=0
+ATTEST_PLUGINS_DIR="$MIS_PLUG_DIR" "$BIN" subject --target "$DC_WS" >/dev/null 2>"$TMP/emis" || mis_rc=$?
+if [[ $mis_rc == 1 && "$(cat "$TMP/emis")" == *"mismatched snapshot backend"* ]]; then
+  ok "mismatched snapshot backend is rejected cleanly"
+else
+  not_ok "mismatched snapshot backend is rejected cleanly" "rc=$mis_rc err=$(cat "$TMP/emis")"
+fi
+
+# 37: ATTEST_DEBUG honors standard boolean values and partial plugin registration rolls back
+PART_PLUG_DIR="$TMP/partial-plugins"
+mkdir -p "$PART_PLUG_DIR"
+cat >"$PART_PLUG_DIR/10_partial.py" <<'PY'
+from pathlib import Path
+
+def register(api):
+    class PartialBackend(api.WorkspaceBackend):
+        name = "partial"
+
+        def detect(self, target: Path) -> bool:
+            return True
+
+        def snapshot(self, target: Path):
+            return api.Snapshot(subject="partial:leak", root=target.resolve())
+
+    api.register_backend(PartialBackend)
+    raise RuntimeError("half-registered")
+PY
+part_false=$(ATTEST_PLUGINS_DIR="$PART_PLUG_DIR" ATTEST_DEBUG=0 "$BIN" subject --target "$REPO" 2>"$TMP/epart0")
+part_true=$(ATTEST_PLUGINS_DIR="$PART_PLUG_DIR" ATTEST_DEBUG=true "$BIN" subject --target "$REPO" 2>"$TMP/epart1")
+if [[ "$part_false" == "$live_subj" && "$part_true" == "$live_subj" &&
+  "$(cat "$TMP/epart0")" != *"Traceback"* && "$(cat "$TMP/epart1")" == *"Traceback"* ]]; then
+  ok "ATTEST_DEBUG parses standard booleans and failed plugin registration rolls back atomically"
+else
+  not_ok "ATTEST_DEBUG parses standard booleans and failed plugin registration rolls back atomically" \
+    "f=$part_false t=$part_true e0=$(cat "$TMP/epart0") e1=$(cat "$TMP/epart1")"
 fi

@@ -2252,12 +2252,14 @@ function feature_skills {
   x rm -rf "$XDG_CONFIG_HOME/skill-select"
   x rm -rf "$XDG_CACHE_HOME/skill-select"
 
-  # Plugins for 'skill' and 'permission'
+  # Plugins for 'skill', 'permission', and 'attest'
   # (overlay repos provide these under config/<tool>/plugins).
   xmkdir "$XDG_CONFIG_HOME/skill/plugins"
   link_overlay_files "config/skill/plugins" "$XDG_CONFIG_HOME/skill/plugins"
   xmkdir "$XDG_CONFIG_HOME/permission/plugins"
   link_overlay_files "config/permission/plugins" "$XDG_CONFIG_HOME/permission/plugins"
+  xmkdir "$XDG_CONFIG_HOME/attest/plugins"
+  link_overlay_files "config/attest/plugins" "$XDG_CONFIG_HOME/attest/plugins"
 
   heading "skill defaults"
 
