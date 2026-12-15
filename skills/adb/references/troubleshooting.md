@@ -112,6 +112,22 @@ a circular mask.
 adb exec-out "screencap -p" > raw_screenshot.png
 ```
 
+### Wear OS Emulator Pairing (`adb-wear-pair`)
+
+**Symptom**: Pairing fails immediately or drops after restarting `adb` or
+rebooting an emulator. **Cause**:
+
+- `adb-wear-pair` only supports **emulators** (not physical phones or watches).
+- The phone emulator must be a `userdebug` image with Google Play services
+  (`google_apis` or `google_apis_ps16k`), not `google_apis_playstore` (`user`
+  build) or AOSP `default` (missing `com.google.android.gms`). The watch
+  emulator stays unrooted (including signed API 36+ Wear OS images).
+- The `adb forward` / `adb reverse` TCP bridge on port `5601` is ephemeral and
+  disappears if `adb` restarts or either emulator reboots.
+
+**Solution**: Re-run `adb-wear-pair` after any `adb` restart or emulator reboot,
+and verify both sides report `Paired, Connected` with `adb-wear-pair --status`.
+
 ## Common Errors
 
 ### `command not found`
