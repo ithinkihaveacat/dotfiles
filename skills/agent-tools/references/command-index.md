@@ -905,7 +905,7 @@ Examples:
       --subject worktree-sha256:<hex> --status pass --summary "Verified correctness"
 
   # Inspect or enforce against the live target (--target and --repo are aliases)
-  attest require --nonce att-0123456789abcdef01234567 --target /tmp/scratch-copy
+  attest require --nonce att-0123456789abcdef01234567
   attest status --predicate correctness-review --repo /tmp/scratch-copy
 
 Receipts live in $ATTEST_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/attest.
