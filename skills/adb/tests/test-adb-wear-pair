@@ -103,6 +103,9 @@ case "${1:-}" in
             ;;
         esac
       fi
+    elif [[ -n "${MOCK_PHENOTYPE_DB:-}" && "$cmd" == *"phenotype.db"* ]]; then
+      rewritten="${cmd//\/data\/data\/com.google.android.gms\/databases\/phenotype.db/$MOCK_PHENOTYPE_DB}"
+      sh -c "$rewritten"
     elif [[ "$cmd" == *"ConnectionServiceManager"* ]]; then
       echo "Connection Configurations:"
       echo "  ConnectionConfiguration[ Name=network, PeerNodeId=585efd19 ]"
@@ -214,6 +217,84 @@ if out=$(MOCK_WATCH_NET_ID=4971061520529006309 "$BIN" --port 5605 2>&1); then
   fi
 else
   not_ok "full pairing sequence exits 0" "$out"
+fi
+
+if command -v sqlite3 >/dev/null 2>&1; then
+  SQL_MOCK_BIN="$TMPDIR_TEST/sql-bin"
+  OVERRIDE_LOG="$TMPDIR_TEST/override.log"
+  mkdir -p "$SQL_MOCK_BIN"
+  cat <<'EOF' >"$SQL_MOCK_BIN/am"
+#!/usr/bin/env bash
+if [[ "$*" == *"FLAG_OVERRIDE"* ]]; then
+  echo "FLAG_OVERRIDE" >>"$MOCK_OVERRIDE_LOG"
+fi
+exit 0
+EOF
+  cat <<'EOF' >"$SQL_MOCK_BIN/sleep"
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$SQL_MOCK_BIN/am" "$SQL_MOCK_BIN/sleep"
+  export MOCK_OVERRIDE_LOG="$OVERRIDE_LOG"
+
+  # Test 8: GMSCore schema >=1036 (flag_overrides only, FlagOverrides dropped) breaks early
+  DB_1036="$TMPDIR_TEST/phenotype_1036.db"
+  sqlite3 "$DB_1036" "
+    CREATE TABLE flag_overrides(override_id INTEGER PRIMARY KEY, config_package_name TEXT, account_id INTEGER NOT NULL, active INTEGER DEFAULT 1, name TEXT NOT NULL, value NOT NULL, type INTEGER NOT NULL);
+    CREATE TABLE flag_overrides_to_commit(override_id INTEGER NOT NULL, config_package_id INTEGER NOT NULL, account_id INTEGER NOT NULL);
+    INSERT INTO flag_overrides(config_package_name, account_id, active, name, value, type)
+      VALUES ('com.google.android.gms.wearable', 0, 1, 'may_run_without_wearable_app', 1, 2);
+  "
+  : >"$OVERRIDE_LOG"
+  if out=$(PATH="$SQL_MOCK_BIN:$PATH" MOCK_PHENOTYPE_DB="$DB_1036" "$BIN" 2>&1); then
+    broadcasts=$(wc -l <"$OVERRIDE_LOG")
+    if [[ "$broadcasts" -eq 1 ]]; then
+      ok "phenotype guard breaks after first verified commit on GMSCore schema >=1036"
+    else
+      not_ok "phenotype guard breaks after first verified commit on GMSCore schema >=1036" "expected 1 broadcast, got $broadcasts" "$out"
+    fi
+  else
+    not_ok "phenotype guard runs on GMSCore schema >=1036" "$out"
+  fi
+
+  # Test 9: GMSCore schema <=32 (FlagOverrides only, no flag_overrides/to_commit) breaks early
+  DB_32="$TMPDIR_TEST/phenotype_32.db"
+  sqlite3 "$DB_32" "
+    CREATE TABLE FlagOverrides(packageName TEXT, user TEXT, name TEXT, flagType INTEGER, committed INTEGER, boolVal INTEGER);
+    INSERT INTO FlagOverrides(packageName, user, name, flagType, committed, boolVal)
+      VALUES ('com.google.android.gms.wearable', '*', 'may_run_without_wearable_app', 0, 1, 1);
+  "
+  : >"$OVERRIDE_LOG"
+  if out=$(PATH="$SQL_MOCK_BIN:$PATH" MOCK_PHENOTYPE_DB="$DB_32" "$BIN" 2>&1); then
+    broadcasts=$(wc -l <"$OVERRIDE_LOG")
+    if [[ "$broadcasts" -eq 1 ]]; then
+      ok "phenotype guard breaks after first verified commit on GMSCore schema <=32"
+    else
+      not_ok "phenotype guard breaks after first verified commit on GMSCore schema <=32" "expected 1 broadcast, got $broadcasts" "$out"
+    fi
+  else
+    not_ok "phenotype guard runs on GMSCore schema <=32" "$out"
+  fi
+
+  # Test 10: GMSCore schema >=1036 does not treat active=1, value=0 as enabled
+  DB_FALSE="$TMPDIR_TEST/phenotype_false.db"
+  sqlite3 "$DB_FALSE" "
+    CREATE TABLE flag_overrides(override_id INTEGER PRIMARY KEY, config_package_name TEXT, account_id INTEGER NOT NULL, active INTEGER DEFAULT 1, name TEXT NOT NULL, value NOT NULL, type INTEGER NOT NULL);
+    CREATE TABLE flag_overrides_to_commit(override_id INTEGER NOT NULL, config_package_id INTEGER NOT NULL, account_id INTEGER NOT NULL);
+    INSERT INTO flag_overrides(config_package_name, account_id, active, name, value, type)
+      VALUES ('com.google.android.gms.wearable', 0, 1, 'may_run_without_wearable_app', 0, 2);
+  "
+  : >"$OVERRIDE_LOG"
+  if out=$(PATH="$SQL_MOCK_BIN:$PATH" MOCK_PHENOTYPE_DB="$DB_FALSE" "$BIN" 2>&1); then
+    broadcasts=$(wc -l <"$OVERRIDE_LOG")
+    if [[ "$broadcasts" -eq 6 ]]; then
+      ok "phenotype guard rejects active=1, value=0 override in flag_overrides"
+    else
+      not_ok "phenotype guard rejects active=1, value=0 override in flag_overrides" "expected 6 broadcasts, got $broadcasts" "$out"
+    fi
+  else
+    not_ok "phenotype guard handles value=0 override cleanly" "$out"
+  fi
 fi
 
 echo "1..$test_num"

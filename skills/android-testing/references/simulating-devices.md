@@ -253,7 +253,10 @@ adb -s "$PHONE" shell '
         --ez commit true >/dev/null
     fi
     cnt=$(sqlite3 /data/data/com.google.android.gms/databases/phenotype.db \
-      "SELECT (SELECT COUNT(*) FROM flag_overrides WHERE name='\''may_run_without_wearable_app'\'' AND active=1) + (SELECT COUNT(*) FROM FlagOverrides WHERE name='\''may_run_without_wearable_app'\'' AND boolVal=1);" 2>/dev/null || echo 0)
+      "SELECT COUNT(*) FROM flag_overrides WHERE name='\''may_run_without_wearable_app'\'' AND active=1 AND value=1;" 2>/dev/null ||
+      sqlite3 /data/data/com.google.android.gms/databases/phenotype.db \
+        "SELECT COUNT(*) FROM FlagOverrides WHERE name='\''may_run_without_wearable_app'\'' AND boolVal=1;" 2>/dev/null ||
+      echo 0)
     pending=$(sqlite3 /data/data/com.google.android.gms/databases/phenotype.db \
       "SELECT COUNT(*) FROM flag_overrides_to_commit;" 2>/dev/null || echo 0)
     case "$cnt" in [1-9]*) [ "$pending" = "0" ] && break ;; esac
