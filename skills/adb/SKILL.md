@@ -66,17 +66,12 @@ supports the common flags:
   `jobscheduler`).
 - **`adb-packages`** — Lists installed packages.
 - **`adb-wear-pair [--status]`** — Headlessly pairs a phone emulator with a Wear
-  OS emulator over TCP port `5601` (emulators only; physical devices are not
-  supported). Only the phone needs a `userdebug` image with Google Play services
-  (`google_apis` or `google_apis_ps16k`, not `google_apis_playstore` or AOSP
-  `default`); the watch emulator stays unrooted (including signed API 36+ Wear
-  OS images).
-  - **Works:** Sideloaded APKs, Google Play services APIs (Wear Data Layer,
-    Location, Maps, FCM), and automated UI/CI tests.
-  - **Limitations:** Play Store flows (Billing, Integrity, Play-triggered watch
-    installs), companion-app UX (OOBE, notification bridging settings,
-    backup/restore), real Bluetooth, and root-blocking apps are unsupported.
-    Re-run after an `adb` restart or emulator reboot to restore the TCP bridge.
+  OS emulator over TCP port `5601` (emulators only; no physical devices). Only
+  the phone needs a `userdebug` image with Google Play services (`google_apis` /
+  `google_apis_ps16k`); the watch stays unrooted (including signed API 36+
+  images). Supports sideloaded APKs and GMS/Data Layer; no Play Store flows,
+  companion-app UX, or real Bluetooth. Re-run after `adb` restarts or emulator
+  reboots.
 - **Wear OS Data Layer:**
   `adb exec-out dumpsys activity service WearableService`.
 
