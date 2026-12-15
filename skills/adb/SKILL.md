@@ -65,8 +65,13 @@ supports the common flags:
   `uninstall`, `clear-cache`, `pull`, `tiles`, `dumpsys`, `services`, `logcat`,
   `jobscheduler`).
 - **`adb-packages`** — Lists installed packages.
-- **`adb-wear-pair [--status]`** — Headlessly pairs a `userdebug` phone emulator
-  with a Wear OS emulator over TCP port `5601`.
+- **`adb-wear-pair [--status]`** — Headlessly pairs a phone emulator with a Wear
+  OS emulator over TCP port `5601` (emulators only; no physical devices). Only
+  the phone needs a `userdebug` image with Google Play services (`google_apis` /
+  `google_apis_ps16k`); the watch stays unrooted (including signed API 36+
+  images). Supports sideloaded APKs and GMS/Data Layer; no Play Store flows,
+  companion-app UX, or real Bluetooth. Re-run after `adb` restarts or emulator
+  reboots.
 - **Wear OS Data Layer:**
   `adb exec-out dumpsys activity service WearableService`.
 

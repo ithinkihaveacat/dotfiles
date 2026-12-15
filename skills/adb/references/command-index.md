@@ -633,17 +633,25 @@ watch emulator over TCP port `5601`, or query current pairing state
 ```text
 Usage: adb-wear-pair [OPTIONS]
 
-Headlessly pairs a running Android phone emulator with a Wear OS watch emulator
-over TCP, bridging the Wearable Data Layer API without requiring the companion
-app.
+Headlessly pairs an Android phone emulator with a Wear OS emulator over TCP,
+bridging the Wearable Data Layer API without a companion app.
 
-By default, the script auto-detects one connected phone and one connected watch.
-If multiple devices of the same form factor are connected, specify the serials
-explicitly.
+Emulators only (no physical devices). Only the phone needs a userdebug image
+with Google Play services ('google_apis' or 'google_apis_ps16k', not
+'google_apis_playstore' or AOSP 'default'); the watch stays unrooted
+(including signed API 36+ Wear OS images).
+
+Supports sideloaded APKs and Google Play services APIs (Data Layer, Location,
+FCM, etc.). Does not support Play Store flows (Billing, Integrity),
+companion-app UX, real Bluetooth, or root-blocking apps. Re-run if adb restarts
+or either emulator reboots.
+
+Auto-detects one connected phone and watch emulator; pass serials explicitly if
+multiple are attached.
 
 Options:
-  -p, --phone SERIAL  Target phone emulator serial (requires userdebug image).
-  -w, --watch SERIAL  Target Wear OS emulator serial.
+  -p, --phone SERIAL  Target phone emulator serial (userdebug + Play services).
+  -w, --watch SERIAL  Target Wear OS emulator serial (unrooted is fine).
   --port PORT         TCP port to bridge on the host (default: 5601).
   --status            Display current pairing status instead of pairing.
   -v, --verbose       Include verbose dumpsys output during status checks.
