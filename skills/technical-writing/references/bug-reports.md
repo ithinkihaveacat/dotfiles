@@ -4,21 +4,47 @@ This document outlines the standard operating procedure for documenting bugs.
 
 ## Intent and Audience
 
-A bug report captures actionable information that allows engineers to isolate
-the specific timeframe of a defect and identify the root cause.
+A bug report captures actionable information that allows engineers to understand
+a defect's impact, verify what is happening, and decide how to fix it.
 
 - **Goal:** Request a fix or investigation from library/tool maintainers with
-  complete, factual reproduction evidence.
-- **Audience:** Library and tool maintainers.
-- **Tone:** Objective, factual, and assertive. Omit speculation from the primary
-  description (reserve hypotheses for the optional Analysis section).
+  clear, factual evidence tailored to the audience and relationship.
+- **Audience:** Library, platform, and tool maintainers.
+- **Tone:** Objective, factual, and collegial. Omit speculation from factual
+  observations (reserve hypotheses for an optional Analysis section).
 
-## Recommended Structure
+## Choosing a Reporting Posture
 
-To ensure clarity and reproducibility, bug reports (e.g., `BUG.md`) should
-generally adhere to the following structure. While this is the ideal format,
-adapt it as necessary based on the available information (e.g., if only a code
-fragment is available rather than a full reproduction).
+The full forensic structure below is the **default** for most bugs, especially
+crashes, rendering glitches, intermittent device issues, and unfamiliar triage
+queues. When you have an ongoing working relationship with the owning team and
+clearly defined roles (for example, DevRel or PM reporting to library
+maintainers, or library engineers requesting updates to docs and sample code),
+or when an issue is a narrow low-priority edge case, matching your reporting
+posture to the relationship and severity makes the report easier to read and act
+on.
+
+<!-- markdownlint-disable MD013 -->
+
+| Posture                         | When to use                                                                                                                                     | What leads                                                                                         | What you intentionally omit                                                                         |
+| :------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------- |
+| **Forensic Report** *(Default)* | Unfamiliar queues; crashes, UI/rendering bugs, intermittent or device-specific failures that need a self-contained repro packet                 | Environment, logs, exact repro steps, attachments                                                  | Speculation outside `Analysis`                                                                      |
+| **Role-Scoped Report**          | Ongoing peer relationship across clear role boundaries (e.g., impact-first from DevRel/PM/UX to library eng, or API-invariant from eng to docs) | The signal unique to your role (impact, ecosystem evidence, technical constraint), desired outcome | Prescriptions inside the receiving team's craft (fix architectures, internal tests, rewritten copy) |
+| **Lightweight Note**            | Narrow, low-frequency, or defensive edge cases spotted during other work (typically low priority)                                               | 2–4 plain paragraphs with no formal headings                                                       | Multi-section template ceremony disproportionate to severity                                        |
+
+<!-- markdownlint-enable MD013 -->
+
+**Ask when ambiguous:** When drafting a bug for a close partner team or
+cross-functional collaborators and the intended depth is unclear, ask the user
+before writing whether they want a full forensic report, a role-scoped report,
+or a lightweight note.
+
+## Forensic Report Structure (Default)
+
+To ensure clarity and reproducibility on standard defects, bug reports (e.g.,
+`BUG.md`) should generally follow the structure below. Adapt sections as needed
+based on available evidence (for example, when only a code fragment is available
+rather than a full device capture).
 
 ### Description
 
@@ -149,6 +175,161 @@ are permitted.
   described above led to a failure.
 - Discuss potential fixes or architectural implications.
 
+## Role-Scoped and Lightweight Reports
+
+When filing to teammates you work with closely across clearly defined role
+boundaries—or raising a narrow low-priority edge case—including every piece of
+investigation you uncovered can work against the goal of the report.
+
+The core rule is symmetric across roles: **lead with the signal unique to your
+role, give just enough context in the receiving team's domain to orient them,
+and state the desired outcome—leaving the solution inside their domain up to
+them.**
+
+### Why Omitting Useful Detail Works
+
+- **Lead with the signal unique to your role:** Owning teams already know their
+  own internals and craft. You add the most value by bringing evidence or
+  constraints from *your* vantage point—such as field patterns across real apps,
+  an API invariant that breaks existing docs, or a user journey failure—that the
+  receiving team cannot easily see on their own.
+- **Avoid "backseat craft" defensiveness:** Handing close peers a 300-line
+  report packed with internal unit-test suites, private-helper nits, and
+  multi-option fix specs (or, in reverse, rewriting an entire tutorial inside a
+  docs bug) reads like an adversarial audit. Even when every fact is accurate,
+  it shifts the thread from agreeing on the problem to debating your patch.
+- **Leave solution ownership with the owning team:** Point briefly to the
+  relevant code, doc, or surface (just enough to orient) and describe the
+  desired outcome rather than dictating how to build or phrase it. Respecting
+  ownership builds goodwill for harder design conversations later.
+- **Match ceremony to severity—and keep omitted detail separately:** Full formal
+  headings on a rare low-priority edge case signal poor calibration and spend
+  relationship capital you want for high-impact issues. Omitting deep forensics,
+  test reproductions, or trade-off analyses from the ticket does not mean
+  discarding them: keep them in a companion working document or local notes so
+  they are ready if the owning team asks follow-up questions.
+
+### What Each Side Owns
+
+<!-- markdownlint-disable MD013 -->
+
+| Direction                                           | Lead with (your lane)                                      | Leave open (their lane)                                          |
+| :-------------------------------------------------- | :--------------------------------------------------------- | :--------------------------------------------------------------- |
+| **DevRel / Partner Eng / PM → Library or Platform** | Developer/user impact, ecosystem evidence, review friction | Internal architecture, exception hierarchy, internal test suites |
+| **Library / Platform Eng → Docs / DevRel**          | API invariants, breaking changes, subtle runtime hazards   | Tutorial structure, pedagogy, sample UX, prose style             |
+| **UX / Security / QA → Product Eng**                | User journeys, risk models, observable failure criteria    | Internal state machines, schema design, patch implementation     |
+
+<!-- markdownlint-enable MD013 -->
+
+### General Structure and Guardrails
+
+Keep a role-scoped report to roughly one page (~60–90 lines) using a clean,
+understated arc:
+
+`Summary` → `[Your Role's Signal]` → `Relevant Code / Surface` →
+`Desired Outcome`
+
+- **Let brevity carry the light touch:** Avoid over-hedged headings (*"Brief
+  Pointer to Where This Seems to Come From"*); use neutral, confident headings
+  like `Relevant Code`, `Affected Docs`, or `Ecosystem Evidence`.
+- **Avoid "gotcha" framing:** Do not call out *"contradicts its own docs"*,
+  nitpick private-helper annotations, or single out mistakes in the owning
+  team's own sample code.
+- **Trim prescriptions, not proof:** Omit internal test harnesses, exhaustive
+  audits, and implementation mandates—never omit the factual evidence showing
+  what breaks or who is affected.
+
+### Worked Example: DevRel or Partner Eng → Library Maintainers
+
+When filing an API ergonomics or contract bug from a DevRel or partner
+engineering perspective, the general arc maps concretely to five short sections:
+
+- **Summary:** Two or three sentences stating the problem developers or users
+  hit and why it matters now (for example, before an API freeze or release).
+- **Developer / User Impact:** Two or three concrete bullets describing what
+  breaks from the caller's or user's perspective, in plain English.
+- **Ecosystem Evidence:** Real-world examples, aggregate counts across audited
+  apps, or concrete friction seen in code reviews and support threads. Keep the
+  closing takeaway calm and understated.
+- **Relevant Code:** Two or three short bullets pointing to the specific public
+  or internal entry points involved—enough to orient an engineer in seconds,
+  without line-by-line forensic commentary.
+- **Desired Outcome:** Short outcome bullets describing how the contract should
+  behave for callers or users, leaving the implementation design open to the
+  owning team.
+
+**DON'T (Prescriptive audit and "gotcha" tone for a peer team):**
+
+> ### Root Cause and Suggested Fix
+>
+> `SyncClient.refreshAll()` contradicts its own docs and even breaks your team's
+> internal sample (`DemoSync.kt`). `SyncClientImpl.kt:118` wraps the RPC in
+> `withTimeout(10.seconds)`, leaking `TimeoutCancellationException`. Because
+> `CancellationException` extends `IllegalStateException` on the JVM, you must
+> not catch raw `RuntimeException`. Replace `withTimeout` with
+> `withTimeoutOrNull`, introduce a new public `SyncRefreshException` class, and
+> add the following 60-line unit test to `SyncClientImplTest.kt`: ...
+
+**DO (Role-scoped, collegial, and outcome-oriented):**
+
+> ### Developer Impact
+>
+> Developers following standard Kotlin coroutine guidance write
+> `catch (e: CancellationException) { throw e }` so they do not swallow real
+> cancellation. Because `SyncClient.refreshAll()` throws
+> `TimeoutCancellationException` (a subclass of `CancellationException`) when a
+> sync times out at 10 seconds, a slow backend looks identical to caller
+> cancellation—aborting surrounding app work or cancelling background worker
+> retries.
+>
+> ### Ecosystem Evidence
+>
+> Across 25 client apps reviewed, 8 rethrow `CancellationException` around
+> `refreshAll()`, including two internal apps that later had to add custom
+> `ensureActive()` wrappers and explanatory comments after review confusion.
+> Since even internal teams with source access run into this, handling it in the
+> library before Beta would save external developers from having to work around
+> it from docs alone.
+>
+> ### Relevant Code
+>
+> - `SyncClientImpl.push()` wraps the RPC call in `withTimeout(10.seconds)`,
+>   allowing `TimeoutCancellationException` to propagate out of `refreshAll()`.
+>
+> ### Desired Outcome
+>
+> Before the Beta freeze, a backend timeout should not look like caller
+> cancellation to standard `catch (e: CancellationException) { throw e }` code
+> (via whichever exception or fallback contract fits the library best).
+
+### Lightweight Note (Low-Priority Edge Cases)
+
+For narrow, infrequent, or defensive edge cases spotted while investigating
+something else:
+
+- Write **2–4 short plain-English paragraphs with no formal headings** (~15–30
+  lines).
+- Open directly with the observation (omit chatty greetings like *"Hey folks —"*
+  in issue trackers; reserve those for informal chat messages).
+- State the concrete consequence plainly—especially when the edge case still
+  produces an error either way (for example, failing in milliseconds so a
+  background handler can finish cleanly instead of blocking until an OS timeout
+  triggers an ANR).
+- List the relevant code spots in a few brief bullets and close with a relaxed,
+  open-ended sentence.
+- **Calibrate before filing:** If an edge case is purely theoretical and has not
+  been observed in the field (such as rare disk corruption on an atomic store),
+  consider whether a quick chat ping is better than filing a tracker ticket at
+  all.
+
+### When Not to Trim
+
+Do **not** switch to a role-scoped or lightweight posture when reporting runtime
+crashes, visual or layout regressions, intermittent timing/device failures, or
+issues in unfamiliar external trackers. Whenever engineers cannot verify or
+reproduce the defect without exact versions, logs, captures, and step-by-step
+instructions, use the full **Forensic Report** structure.
+
 ## Attachments
 
 Evidence validates findings. Ideally, a bug report should include the following,
@@ -190,16 +371,22 @@ as the bug report document.
 
 Before finalizing a bug report, verify that:
 
+- [ ] **Posture fits the audience and severity:** Default to a full forensic
+  report for crashes, visual bugs, intermittent failures, and unfamiliar queues;
+  use a role-scoped report or lightweight note when working with peer teams
+  across clear role boundaries or raising narrow low-priority edge cases.
+- [ ] **Omitted detail is preserved elsewhere:** For role-scoped or lightweight
+  reports, deep forensics, test sketches, and fix trade-offs live in companion
+  notes rather than being discarded or dumped into the ticket.
 - [ ] All claims in Description, Actual Behavior, and Error Log are strictly
-  factual and grounded in logs.
-- [ ] Environment specifications list exact versions, commit SHAs, or APK names
-  (no "latest").
+  factual and grounded in evidence.
+- [ ] For forensic reports, environment specifications list exact versions,
+  commit SHAs, or build artifact names (no "latest"), and reproduction steps
+  include any required device states or timing conditions.
 - [ ] Triggering code snippets are paired with persistent source links (e.g.,
   pinned commit SHAs or repository permalinks) when accessible to the tracker's
   audience.
 - [ ] Privacy Gate Passed: Public bug reports contain no internal repository
   URLs, confidential path structures, or unapproved private code snippets.
-- [ ] Reproduction steps are step-by-step and include any required device states
-  or timing conditions.
 - [ ] Hypotheses and root-cause speculations are strictly isolated to the
-  optional `## Analysis` section.
+  optional `## Analysis` section (or omitted in role-scoped reports).

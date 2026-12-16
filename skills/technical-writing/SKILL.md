@@ -58,7 +58,9 @@ relevant reference guide:
 - **[Friction Logs](references/friction-logs.md)** — Documenting first-time user
   journeys, setup hurdles, and CLI walkthroughs.
 - **[Bug Reports](references/bug-reports.md)** — Documenting defects, crashes,
-  reproduction steps, and unexpected behaviors factually.
+  reproduction steps, and unexpected behaviors factually, and choosing the right
+  reporting posture (forensic, role-scoped, or lightweight) for the audience and
+  relationship.
 - **[Known Issues](references/known-issues.md)** — Explaining "working as
   intended" constraints, upstream limitations, and workarounds for end users.
 - **[Commit Messages](references/commit-messages.md)** — Authoring the technical
