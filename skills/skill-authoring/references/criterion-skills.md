@@ -1,34 +1,16 @@
 # Criterion Skill Guidelines
 
-This guide covers authoring, refactoring, and reviewing criterion skills
-(`SKILL.md` files and their accompanying reference guides). A criterion skill
-defines a verifiable quality or engineering bar that an app or system should
-satisfy, explains how to check whether it holds across environments, and offers
-guidance on how to build toward it.
+This guide covers authoring, refactoring, and reviewing **criterion skills**,
+which define a verifiable quality or engineering bar an app or system should
+satisfy, explain how to check whether it holds across environments, and offer
+guidance on how to build toward it (for example, energy-efficient sensor usage,
+smooth frame pacing, permission resilience across OS versions, or UX guideline
+conformance).
 
-Criterion skills are one of three skill types in this taxonomy:
-
-- **Workflow skills** teach how to perform a class of task or operate a tool;
-  see [Workflow Skill Guidelines](workflow-skills.md).
-- **Criterion skills** (this guide) define a target bar an artifact should meet,
-  how to verify it, and how to design for it (for example, energy-efficient
-  sensor usage, smooth frame pacing, permission resilience across OS versions,
-  or UX guideline conformance).
-- **Knowledge skills** record current facts about particular systems, accounts,
-  people, and places; see [Knowledge Skill Guidelines](knowledge-skills.md).
-
-Criterion skills are reusable skills and follow the same shared rules as
-workflow skills: the frontier-model bar, standalone portability and decoupling,
-capability-first exemplars, anti-overfitting, outward-rounded empirical claims,
-and bundled script conventions. See
-[Workflow Skill Guidelines](workflow-skills.md) for those shared rules.
-
-This guide clarifies and expands on the canonical Agent Skills specification and
-authoring documentation at [agentskills.io](https://agentskills.io/); it is not
-intended to conflict with it, and you do not need to read `agentskills.io` to
-follow this guide. If an unintentional discrepancy arises, prefer
-`agentskills.io` unless a deliberate practical amendment is explicitly noted
-here.
+Criterion skills follow all shared reusable-skill rules (frontier-model bar,
+standalone portability and decoupling, capability-first exemplars,
+anti-overfitting, outward-rounded empirical claims, supporting-file layout, and
+bundled script conventions) in [Agent Skill Authoring Guidelines](../SKILL.md).
 
 ## Intent and Audience
 
@@ -47,12 +29,16 @@ Use a criterion skill when the target outcome cuts across the full development
 lifecycle and frontier models routinely miss either the verification method or
 non-obvious platform traps.
 
+<!-- markdownlint-disable MD013 -->
+
 | Write a criterion skill for                                                  | Put elsewhere                                                                               |
 | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | Observable app or system bars (power efficiency, frame pacing, sync safety)  | Pure tool or test-harness procedures (booting emulators, OOBE, pairing) → workflow skill    |
 | Cross-version OS behavior shifts where runtime failures happen silently      | Rules a compiler or linter already enforces deterministically (e.g. plain deprecation bans) |
 | Traits that co-occur on the same code surface (e.g. Watch UI, gestures, AOD) | Single-metric micro-skills that force loading five skills for one screen                    |
 | Verification gaps across emulator, debug, and retail devices                 | Facts about one specific repo, host, or account → knowledge skill                           |
+
+<!-- markdownlint-enable MD013 -->
 
 Do not duplicate test-harness setup (such as emulator booting or device pairing)
 inside a criterion skill. State the environment precondition using the
@@ -62,7 +48,7 @@ emulator..."*) and keep harness plumbing in a dedicated workflow skill.
 ## Structure: Goal, Verification, Implementation
 
 Organize every criterion skill in three sections of decreasing prescriptiveness,
-mirroring the `Goal → Criteria → Sketch` arc used in [TODO Items](todos.md):
+mirroring a `Goal → Criteria → Sketch` arc:
 
 1. **The Criterion (Goal):** State what a conforming app or system does in
    observable, falsifiable terms. Avoid vague aspirations (*"uses sensors
@@ -71,10 +57,11 @@ mirroring the `Goal → Criteria → Sketch` arc used in [TODO Items](todos.md):
    would settle it.
 1. **Verification (Most Prescriptive):** Give concrete, reliable ways to test,
    inspect, simulate, and measure whether the criterion holds.
-   - **Distinguish environment tiers:** Explicitly separate what works on
-     emulators, debug/development builds, and retail consumer devices. A test
-     command that works only on an emulator or rooted device should never be
-     presented as universal.
+   - **Distinguish environment tiers:** Explicitly separate what works across
+     environment tiers (for example, emulators or local sandboxes,
+     debug/development builds, and locked-down retail or production devices). A
+     test command that works only on an emulator or rooted device should never
+     be presented as universal.
    - **Document platform blind spots with a fallback:** When an environment
      cannot verify a property natively (for example, retail devices blocking
      OS-level sensor injection or direct hardware power-rail reads), state the
@@ -117,10 +104,9 @@ mirroring the `Goal → Criteria → Sketch` arc used in [TODO Items](todos.md):
 
 Before publishing or committing a criterion skill, verify that:
 
-- [ ] Every shared reusable-skill check in
-  [Workflow Skill Guidelines](workflow-skills.md#summary-checklist) passes
-  (frontier-model bar, standalone portability, anti-overfitting, approximate
-  empirical figures, and script rules).
+- [ ] Every check in the
+  [Shared Pre-Publish Checklist](../SKILL.md#shared-pre-publish-checklist)
+  passes.
 - [ ] The opening criterion states observable, falsifiable conditions rather
   than vague aspirations.
 - [ ] Verification distinguishes environment tiers (such as emulator, debug
