@@ -59,10 +59,9 @@ relevant reference guide:
   relationship.
 - **[Known Issues](references/known-issues.md)** — Explaining "working as
   intended" constraints, upstream limitations, and workarounds for end users.
-- **[Commit Messages](references/commit-messages.md)** — Authoring the technical
-  "why", context, and permanent history behind changes.
-- **[PR Descriptions](references/pr-descriptions.md)** — Summarizing intent,
-  justifying trade-offs, and guiding reviewers through diffs.
+- **[Change Descriptions](references/change-descriptions.md)** — Writing commit
+  messages (permanent technical "why") and PR descriptions (intent, trade-offs,
+  and reviewer verification).
 - **[Comments](references/comments.md)** — Writing collegial, understated, and
   empirically grounded code review and issue tracker comments.
 - **[Emails](references/email.md)** — Writing technical outreach, follow-up, and
