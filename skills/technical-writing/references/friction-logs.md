@@ -28,14 +28,13 @@ Provide the context of the evaluation:
 - **Introduction Paragraph:** A brief paragraph introducing why you are
   evaluating the tool and framing the document as a helpful contribution.
 
-_Example Introduction:_
+*Example Introduction:*
 
-> "This document is a friction log detailing my experiences with the
-> [Tool Name](link). I have previously built and maintained a suite of custom
-> scripts that provide very similar capabilities for automating these tasks—I'm
-> very glad to see these workflows standardized in an official tool! I imagine
-> it will become an important asset for developers. This document captures my
-> experiences with the tool. I hope the observations/suggestions are useful."
+> "This document is a friction log detailing my first-run experience with
+> [Tool Name](link). I have previously maintained custom scripts for similar
+> workflows, so it is helpful to see them standardized in an official tool. This
+> log captures setup and day-to-day friction points along with a few
+> suggestions."
 
 ### Executive Summary
 
@@ -56,11 +55,11 @@ For each step:
 
 1. **Context/Action:** Describe what you were trying to do.
 1. **Commands & Outputs:** Include the exact shell commands executed and their
-   literal output (truncated if overly long). This proves _what_ happened.
+   literal output (truncated if overly long). This proves *what* happened.
 1. **Observation:** Factually state what occurred or where the friction lies.
    Frame limitations as suggested improvements.
 
-_Example Observation Block:_
+*Example Observation Block:*
 
 > ```bash
 > tool start --cold
@@ -74,7 +73,7 @@ _Example Observation Block:_
 ### Feature Requests & General Observations
 
 Conclude the document with any systemic feature requests or observations that
-fall outside a specific chronological step. Explain _why_ these features matter
+fall outside a specific chronological step. Explain *why* these features matter
 to your specific workflows. Link to examples of prior art (e.g., your own
 dotfiles or scripts) to demonstrate the utility.
 

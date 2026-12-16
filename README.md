@@ -63,8 +63,9 @@ MCP servers and Andon alerts), and [`workspace-tools`](skills/workspace-tools/)
 (runtimes, `.envrc` blocks and git hooks). Personal-workflow skills live here
 too: [`agent-review`](skills/agent-review/), [`picgo`](skills/picgo/) (the last
 ten photos and videos, for sharing with agents), [`pinboard`](skills/pinboard/),
-[`taskgo`](skills/taskgo/), [`technical-writing`](skills/technical-writing/),
-and [`travel`](skills/travel/).
+[`skill-authoring`](skills/skill-authoring/), [`taskgo`](skills/taskgo/),
+[`technical-writing`](skills/technical-writing/), and
+[`travel`](skills/travel/).
 
 ### Installing skills
 

@@ -1,7 +1,7 @@
 # Known Issue Guidelines
 
-This guide explains how to translate a **Bug Report** (a request for a fix) into
-a **Known Issue** (documentation of a limitation).
+This guide explains how to translate a **[Bug Report](bug-reports.md)** (a
+request for a fix) into a **Known Issue** (documentation of a limitation).
 
 ## Intent and Audience
 
@@ -12,11 +12,11 @@ existing platform limitations or "working as intended" design choices.
 
 | Aspect          | Bug Report (Source)                | Known Issue (Target)                               |
 | --------------- | ---------------------------------- | -------------------------------------------------- |
-| **Intent**      | Request a fix from library authors | Help developers use the library as-is              |
-| **Audience**    | Library maintainers                | Developers using the library                       |
-| **Action by**   | Library authors must fix           | Developers must work around                        |
+| **Intent**      | Request a fix from maintainers     | Help users and developers use the system as-is     |
+| **Audience**    | Library, platform, or tool authors | Users and developers working with the tool or API  |
+| **Action by**   | Maintainers must fix               | Users or developers must work around               |
 | **Perspective** | "This is broken"                   | "This is how it works" (or "This is a limitation") |
-| **Tone**        | Assertive, identifying a defect    | Helpful, facilitating success                      |
+| **Tone**        | Objective, identifying a defect    | Helpful, facilitating success                      |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -63,11 +63,12 @@ Writing a Known Issue implies, "We accept this behavior/limitation for now."
 
 **Bug report structure:**
 
-1. **The Defect:** What is wrong.
-1. **Expectation:** How it should work.
-1. **Root Cause/Context:** Deep technical context (stack traces, internal logic)
-   to help the maintainer debug.
-1. **Suggested Fix:** (Optional) Code changes.
+1. **The Defect & Impact:** What is wrong and who or what it affects.
+1. **Expected vs. Actual Behavior:** How it should behave versus what happens.
+1. **Evidence / Relevant Code:** Logs, repro steps, or code pointers to orient
+   maintainers.
+1. **Analysis or Desired Outcome (Optional):** Root-cause hypotheses or the
+   desired contract behavior.
 
 **Known issue structure:**
 
@@ -80,23 +81,23 @@ _Note: Known issues lead with the solution; bug reports lead with the problem._
 
 ## Translation Examples
 
-### Example 1: API Consistency (`RemoteBox`)
+### Example 1: API Consistency (`CompactBox`)
 
 **DON'T (Bug Report Framing):**
 
-> **Title:** `RemoteBox` incorrectly uses Arrangement instead of Alignment
-> **Defect:** `RemoteBox` uses `verticalArrangement` for positioning. This is
-> inconsistent with `RemoteRow`, which uses `RemoteAlignment`. **Expected:** It
-> should use `RemoteAlignment` to match standard semantics. **Suggested fix:**
-> Change the parameter type in `RemoteBox.kt`.
+> **Title:** `CompactBox` incorrectly uses Arrangement instead of Alignment
+> **Defect:** `CompactBox` uses `verticalArrangement` for positioning. This is
+> inconsistent with `CompactRow`, which uses `Alignment`. **Expected:** It
+> should use `Alignment` to match standard semantics. **Desired outcome:** Align
+> the parameter type in `CompactBox.kt`.
 
 **DO (Known Issue Framing):**
 
-> **Title:** `RemoteBox` Vertical Axis Requires `Arrangement`. **Symptom:** You
-> cannot use `RemoteAlignment` constants when configuring a `RemoteBox`.
-> **Workaround:** Use `RemoteArrangement` constants (`Top`, `Center`, `Bottom`)
-> instead. **Context:** This differs from `RemoteRow`, which uses standard
-> Alignment types.
+> **Title:** `CompactBox` Vertical Axis Requires `Arrangement`. **Symptom:** You
+> cannot use `Alignment` constants when configuring a `CompactBox`.
+> **Workaround:** Use `Arrangement` constants (`Top`, `Center`, `Bottom`)
+> instead. **Context:** This differs from `CompactRow`, which uses standard
+> `Alignment` types.
 
 ### Example 2: Functional Limitation (Video Uploads)
 

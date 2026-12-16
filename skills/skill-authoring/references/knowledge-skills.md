@@ -1,20 +1,14 @@
 # Knowledge Skill Guidelines
 
-This guide covers authoring, reorganizing, and maintaining knowledge skills. A
-knowledge skill records facts about particular things the user owns, operates,
-or deals with: machines, services, accounts, domains, devices, households,
-people, and places. Any agent in any workspace can load it by topic. Skills that
-teach how to perform a class of task or operate a tool are workflow skills; see
-[Workflow Skill Guidelines](workflow-skills.md). Skills that define a verifiable
-bar an app or system should satisfy are criterion skills; see
-[Criterion Skill Guidelines](criterion-skills.md).
+This guide covers authoring, reorganizing, and maintaining **knowledge
+skills**—skills that record current facts about particular things the owner
+operates or deals with: machines, services, accounts, domains, devices,
+households, people, and places. Any agent in any workspace can load a knowledge
+skill by topic.
 
-This guide clarifies and expands on the canonical Agent Skills specification and
-authoring documentation at [agentskills.io](https://agentskills.io/); it is not
-intended to conflict with it, and you do not need to read `agentskills.io` to
-follow this guide. If an unintentional discrepancy arises, prefer
-`agentskills.io` unless a deliberate practical amendment is explicitly noted
-here.
+See [Agent Skill Authoring Guidelines](../SKILL.md) for how knowledge skills sit
+alongside workflow and criterion skills, and for the bundled-script rules that
+apply if a knowledge skill includes scripts.
 
 ## Intent and Audience
 
@@ -24,13 +18,15 @@ here.
   occasional reader).
 - **Scope:** Knowledge skills are almost always strictly personal and live in a
   private or employer overlay, never a public repository. They are exempt from
-  the portability rules for reusable skills, but any bundled scripts follow
-  them.
+  the portability and frontier-model bar rules for reusable skills, but any
+  bundled scripts follow the script rules in [SKILL.md](../SKILL.md).
 
 ## What Belongs in a Knowledge Skill
 
 A fact belongs in a knowledge skill when it is true of the thing regardless of
 any particular project or task, and more than one piece of work may need it.
+
+<!-- markdownlint-disable MD013 -->
 
 | Belongs here                                                 | Belongs elsewhere                                                                |
 | ------------------------------------------------------------ | -------------------------------------------------------------------------------- |
@@ -39,6 +35,8 @@ any particular project or task, and more than one piece of work may need it.
 | Accounts, registrars, providers, and their recovery paths    | Work in progress and plans (a project tracker)                                   |
 | People, households, and places, to the extent needed         | The history of how things changed (version control)                              |
 | Standing preferences that apply across many requests         | Decisions or evolving domain notes specific to one project (that project's docs) |
+
+<!-- markdownlint-enable MD013 -->
 
 Project reference pages do not need a skill wrapper. Consider a knowledge,
 workflow, or criterion skill when material is repeatedly needed outside its
@@ -67,7 +65,8 @@ Organize by entity, so each lookup lands on one small file:
   entity files.
 - **`assets/`** holds verbatim captured material, such as configuration files
   copied from a host. Record where each file came from (host and path).
-- **`scripts/`** holds automation, written to the workflow skill rules. List
+- **`scripts/`** holds automation, written to the bundled-script rules in
+  [SKILL.md](../SKILL.md#bundled-scripts--generated-command-indexes). List
   destructive scripts in `permissions/unsafe`.
 
 Within an entity file, keep three kinds of content distinct:
