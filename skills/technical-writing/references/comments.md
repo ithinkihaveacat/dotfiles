@@ -21,7 +21,7 @@ tailored posture:
 
 ## Core Principles
 
-### 1. Calm Restraint and Understatement
+### Calm Restraint and Understatement
 
 Avoid alarmist, emotional, or hyperbolic language (*"critical blocker"*,
 *"completely broken"*, *"unacceptable regression"*). Forceful phrasing triggers
@@ -34,7 +34,7 @@ understatement makes empirical evidence more persuasive:
 - Keep peripheral corrections low-friction: *"Minor note: commit `a1b2c3d`
   applies this timeout across all workers, not just local runs."*
 
-### 2. Demonstrate Severity via Causal Mechanics
+### Demonstrate Severity via Causal Mechanics
 
 Rather than asserting severity with adjectives or priority demands, lay out the
 causal chain from trigger to cost:
@@ -52,7 +52,7 @@ Focus on concrete systemic impacts when explaining the cost:
 - **Expectation Mismatches:** Note where behavior diverges from sibling APIs or
   documented contracts.
 
-### 3. Socratic Framing and Intellectual Humility
+### Socratic Framing and Intellectual Humility
 
 Approach investigations and architectural critiques with curiosity and clear
 boundaries around what you have verified:
@@ -67,7 +67,7 @@ boundaries around what you have verified:
   (*"Just so I understand—this validates static configs at startup, right? How
   does it handle configs reloaded dynamically at runtime?"*).
 
-### 4. Trade-offs Over Dictation
+### Trade-offs Over Dictation
 
 Avoid prescribing a single mandatory fix, especially when changing core engines
 or wire protocols carries high migration churn:
@@ -79,7 +79,7 @@ or wire protocols carries high migration churn:
   clearer error messages/docs), or close with an open question (*"Is there a
   reasonable way to extend this to cover the runtime path?"*).
 
-### 5. Candor and Closing the Loop
+### Candor and Closing the Loop
 
 - **Attribute unverified AI/agent analysis:** Distinguish personal empirical
   verification from automated hypotheses (*"Agent analysis (unverified): ..."*).

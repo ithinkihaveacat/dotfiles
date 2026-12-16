@@ -8,7 +8,9 @@ A bug report captures actionable information that allows engineers to understand
 a defect's impact, verify what is happening, and decide how to fix it.
 
 - **Goal:** Request a fix or investigation from library/tool maintainers with
-  clear, factual evidence tailored to the audience and relationship.
+  clear, factual evidence tailored to the audience and relationship. (When a
+  behavior is confirmed "working as intended" or unlikely to change, convert it
+  using [Known Issues](known-issues.md).)
 - **Audience:** Library, platform, and tool maintainers.
 - **Tone:** Objective, factual, and collegial. Omit speculation from factual
   observations (reserve hypotheses for an optional Analysis section).
@@ -73,13 +75,14 @@ should describe:
 ### Environment
 
 Precise versioning allows for accurate reproduction and source code validation.
+Include the fields relevant to the target system:
 
-- **Device:** Device model and API level (e.g., "Pixel Watch 2, API 33" or
-  "Emulator, Wear OS 4").
-- **Build:** App version code, commit hash, or the specific APK artifact name
-  used (e.g., `app-debug.apk`).
-- **Libraries:** Key library versions involved in the bug (e.g.,
-  `androidx.glance:glance-wear-tiles:1.0.0-alpha05`). **Do not use "latest";**
+- **Platform / Device:** OS, runtime, or device model and API level (e.g.,
+  "Pixel 9, Android 15", "Emulator, Wear OS 5", or "macOS 15, Python 3.13").
+- **Build:** App version code, commit hash, or build artifact name (e.g.,
+  `app-debug.apk`, release tag).
+- **Libraries / Dependencies:** Key library or package versions involved in the
+  bug (e.g., `androidx.work:work-runtime:2.10.0`). **Do not use "latest";**
   provide the exact version, including SNAPSHOT IDs or commit SHAs if running
   against a dev build.
 
@@ -103,10 +106,11 @@ out of 10 times"). Note any patterns (e.g., alternating success/failure).
 
 Detailed, step-by-step instructions to reproduce the bug.
 
-- For user-visible bugs, lead with the cleanest consumer-hardware path (from the
-  launcher, without `adb` where possible) so a non-engineer can confirm the bug
-  firsthand; when a specific device model, assistive setting, or `adb` step is
-  unavoidable, say why and how real users trigger it up front.
+- For user-visible bugs, lead with the cleanest end-user path (for example, from
+  the app launcher or standard UI without `adb` or internal debug harnesses
+  where possible) so a non-engineer can confirm the bug firsthand; when a
+  specific device model, assistive setting, or `adb`/shell step is unavoidable,
+  say why and how real users trigger it up front.
 - Include specific shell commands or scripts where applicable.
 - Mention any necessary conditions (e.g., specific device state, timing).
 
@@ -136,11 +140,11 @@ If a full bug report archive is available, provide:
 
 > **Triggering Code:**
 >
-> [`WidgetCatalogService.kt` (Commit `a1b2c3d`)](https://github.com/example/project/blob/a1b2c3d/app/src/main/java/com/example/WidgetCatalogService.kt#L42-L46):
+> [`MediaSyncWorker.kt` (Commit `a1b2c3d`)](https://github.com/example/project/blob/a1b2c3d/app/src/main/java/com/example/MediaSyncWorker.kt#L42-L46):
 >
 > ```kotlin
-> override fun onTileRequest(requestParams: TileRequest): ListenableFuture<Tile> {
->     return Futures.immediateFuture(renderCatalogTile())
+> override suspend fun doWork(): Result {
+>     return decodeCachedFrame(inputData.getString("frame_id")!!)
 > }
 > ```
 >
@@ -154,8 +158,8 @@ If a full bug report archive is available, provide:
 > **Relevant Log Extract:**
 >
 > ```text
-> 01-06 11:13:46.066 10043 32234 32234 E ProtoTilesTileRendererImpl: Failed to render and attach the tile:  com.google.example.wear_widget/.WidgetCatalogService
-> 01-06 11:13:46.066 10043 32234 32234 E ProtoTilesTileRendererImpl: java.lang.RuntimeException: Failed to read the given Remote Compose document: The `224` operation is unknown
+> 01-06 11:13:46.066 10043 32234 32234 E MediaSyncWorker: Failed to decode cached frame for com.example.mediaplayer/.MediaSyncWorker
+> 01-06 11:13:46.066 10043 32234 32234 E MediaSyncWorker: java.lang.IllegalArgumentException: Unsupported frame format tag: 224
 > ```
 
 <!-- markdownlint-enable MD013 -->
@@ -336,16 +340,17 @@ Evidence validates findings. Ideally, a bug report should include the following,
 though availability may vary. These files should be placed in the same directory
 as the bug report document.
 
-### Required Files
+### Diagnostic Logs & Captures (When Applicable)
 
-- `bugreport.zip` (or similar): The captured system bug report containing logs,
-  thread dumps, and system properties.
+- `bugreport.zip` (or similar diagnostic bundle): On Android/mobile, the
+  captured system bug report containing logs, thread dumps, and device
+  properties; for CLI or backend issues, the relevant log or trace archive.
 
 ### Recommended Files
 
-- **APK**: The specific build artifact used to reproduce the bug. Explicitly
-  listing the filename (e.g., `app/build/outputs/apk/debug/app-debug.apk`)
-  ensures the exact binary is identified.
+- **Build Artifact**: The specific build used to reproduce the bug (e.g., an APK
+  such as `app/build/outputs/apk/debug/app-debug.apk`, binary archive, or
+  container image tag) so the exact build is unambiguous.
 - **Full Reproduction Source Files**: While short triggering snippets belong
   inline in the Description, attach complete source files (e.g.,
   `MainActivity.kt` or `build.gradle.kts`) when a full file reproduction is
