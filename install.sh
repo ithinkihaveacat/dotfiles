@@ -94,8 +94,9 @@ FEATURES=(
   'skills|workstation cloud|Link skill and permission plugins; apply default skills'
   'agents|workstation|Link agent context, hooks and plugins, and synchronize permissions'
   'browse|workstation|Configure browse, the browser-control MCP server, for OpenCode'
-  'upgrades|workstation|Daily: upgrade packages, uv, ruby-build, Android and agent CLIs'
+  'upgrades|workstation|Daily: upgrade packages, uv, ruby-build and Android CLIs'
   'overlay-hooks|workstation|Run each overlay'"'"'s update hook'
+  'agent-doctor|workstation|Warn about coding agents still running a version an update replaced'
 )
 PROFILES="workstation cloud ci"
 PACKAGE_FEATURES="base cli-extras services media android ruby"
@@ -2636,6 +2637,14 @@ function feature_overlay_hooks {
     heading "corp update"
     "$DSTDIR/.corp/update"
   fi
+}
+
+# Agents update themselves on disk, but a running one (a service above all)
+# keeps its old version until restarted. Print nothing when all are current.
+# Findings never fail the run: restarting an agent is the owner's call.
+function feature_agent_doctor {
+  heading "agent doctor"
+  "$SRCDIR/bin/agent" doctor --quiet || true
 }
 
 # Ask for sudo upfront, but only if a selected feature will use it on Linux:

@@ -120,7 +120,8 @@ Jetski, user-wide).
   `opencode`, `agy`, `browse`). Configuration is handled by
   `install.sh --only agents`, not by `agent`. `agent doctor` flags stale running
   processes grouped by systemd unit and leaves restarts to the owner (restarting
-  a Remote Control service ends active sessions).
+  a Remote Control service ends active sessions). `agent update` and a
+  workstation `install.sh` run end with the same check.
 - **`andon`:** Every harness shares one store at
   `${XDG_STATE_HOME:-~/.local/state}/andon`. Triage with `andon list`,
   `andon prompt <id>`, and `andon resolve <id> --all-matching --note "..."`.
