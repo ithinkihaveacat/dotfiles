@@ -7,7 +7,7 @@ TEST_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${TEST_DIR}/../scripts/permission"
 SKILL_SCRIPT="${TEST_DIR}/../scripts/skill"
 
-echo "1..61"
+echo "1..64"
 
 # Temporary directory for configuration simulations
 TMPDIR=$(mktemp -d)
@@ -53,13 +53,10 @@ mkdir -p "$WS"
 git -C "$WS" init -q
 cd "$WS"
 
-if python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 11))' 2>/dev/null; then
-  PERM_CMD=(python3 "${SCRIPT}")
-  SKILL_CMD=(python3 "${SKILL_SCRIPT}")
-else
-  PERM_CMD=(uv run --quiet "${SCRIPT}")
-  SKILL_CMD=(uv run --quiet "${SKILL_SCRIPT}")
-fi
+uv sync -q --script "$SCRIPT"
+PERM_PY=$(uv python find --script "$SCRIPT")
+PERM_CMD=("$PERM_PY" "$SCRIPT")
+SKILL_CMD=("$PERM_PY" "$SKILL_SCRIPT")
 
 # Test 1: running permission with no arguments prints help and exits 0
 if out=$("${PERM_CMD[@]}" 2>/dev/null) && [[ "$out" == *'Usage: permission <command>'* ]]; then
@@ -666,9 +663,17 @@ fi
 TEST_PATH_DIR="${TMPDIR}/mock_project"
 mkdir -p "$TEST_PATH_DIR"
 
+cat >>"$CODEX_HOME/config.toml" <<'EOF'
+[sandbox_workspace_write]
+network_access = true # keep this comment
+writable_roots = ["/existing"]
+EOF
+mkdir -p "$MOCK_HOME/.gemini"
+printf '%s\n' '{"unrelated":"TRUST_FOLDER"}' >"$MOCK_HOME/.gemini/trustedFolders.json"
+
 # Test 51: path add configures agy/jetski-web, claude, and codex
 if out=$("${PERM_CMD[@]}" path add "$TEST_PATH_DIR" 2>&1) &&
-  python3 -c "
+  "$PERM_PY" -c "
 import json
 # agy / web
 cfg = json.load(open('${JETSKI_WEB_CONFIG}'))
@@ -685,8 +690,12 @@ assert 'Read(${TEST_PATH_DIR}/**)' in c_data['permissions']['allow']
 assert 'Edit(${TEST_PATH_DIR}/**)' in c_data['permissions']['allow']
 
 # codex
-tf = json.load(open('${MOCK_HOME}/.gemini/trustedFolders.json'))
-assert tf.get('${TEST_PATH_DIR}') == 'TRUST_FOLDER'
+import tomllib
+data = tomllib.load(open('${CODEX_HOME}/config.toml', 'rb'))
+assert data['sandbox_workspace_write']['writable_roots'] == ['/existing', '${TEST_PATH_DIR}']
+assert data['sandbox_workspace_write']['network_access'] is True
+assert data['projects']
+assert json.load(open('${MOCK_HOME}/.gemini/trustedFolders.json')) == {'unrelated':'TRUST_FOLDER'}
 "; then
   echo "ok 51 - [path add] configures agy, claude, and codex directory permissions"
 else
@@ -733,6 +742,7 @@ fi
 
 # Test 55: clean path removes paths but preserves commands
 if "${PERM_CMD[@]}" clean path >/dev/null 2>&1 &&
+  ! grep -q 'writable_roots' "$CODEX_HOME/config.toml" &&
   out=$("${PERM_CMD[@]}" list 2>/dev/null) &&
   [[ "$out" == *'git status'* ]] &&
   ! grep -q "${TEST_PATH_DIR}" <<<"$out"; then
@@ -754,7 +764,7 @@ fi
 
 # Test 57: path remove revokes directory permissions
 if out=$("${PERM_CMD[@]}" path remove "$TEST_PATH_DIR" 2>&1) &&
-  python3 -c "
+  "$PERM_PY" -c "
 import json
 cfg = json.load(open('${JETSKI_WEB_CONFIG}'))
 allow = cfg['userSettings']['globalPermissionGrants']['allow']
@@ -764,8 +774,11 @@ assert 'write_file(${TEST_PATH_DIR})' not in allow
 c_data = json.load(open('${CLAUDE_CONFIG_DIR}/settings.json'))
 assert '${TEST_PATH_DIR}' not in c_data['permissions']['additionalDirectories']
 
-tf = json.load(open('${MOCK_HOME}/.gemini/trustedFolders.json'))
-assert '${TEST_PATH_DIR}' not in tf
+import tomllib
+data = tomllib.load(open('${CODEX_HOME}/config.toml', 'rb'))
+assert 'writable_roots' not in data['sandbox_workspace_write']
+assert data['sandbox_workspace_write']['network_access'] is True
+assert json.load(open('${MOCK_HOME}/.gemini/trustedFolders.json')) == {'unrelated':'TRUST_FOLDER'}
 "; then
   echo "ok 57 - [path remove] removes directory grants across agents"
 else
@@ -832,7 +845,9 @@ assert 'Edit(${DOWNGRADE_PATH}/**)' not in c_allow, c_allow
   agy_list=$("${PERM_CMD[@]}" path list --agent agy 2>/dev/null) &&
   grep -qF "${DOWNGRADE_PATH} (read-only)" <<<"$agy_list" &&
   claude_list=$("${PERM_CMD[@]}" path list --agent claude 2>/dev/null) &&
-  grep -qF "${DOWNGRADE_PATH} (read-only)" <<<"$claude_list"; then
+  grep -qF "${DOWNGRADE_PATH} (read-only)" <<<"$claude_list" &&
+  codex_list=$("${PERM_CMD[@]}" path list --agent codex 2>/dev/null) &&
+  ! grep -qF "$DOWNGRADE_PATH" <<<"$codex_list"; then
   echo "ok 60 - [path add --ro] downgrades existing read-write grants to read-only"
 else
   echo "not ok 60 - [path add --ro] downgrade failed: $out"
@@ -848,4 +863,38 @@ if (cd "$NON_GIT_WS" && "${PERM_CMD[@]}" apply >/dev/null 2>&1) &&
   echo "ok 61 - [doctor non-git] passes without git-ignore warning in non-VCS directory"
 else
   echo "not ok 61 - [doctor non-git] failed: ${doc_out:-}"
+fi
+
+# Repeated installs must preserve unrelated settings and avoid duplicate roots.
+if "${PERM_CMD[@]}" path add --agent codex "$TEST_PATH_DIR" >/dev/null 2>&1 &&
+  cp "$CODEX_HOME/config.toml" "$TMPDIR/before.toml" &&
+  "${PERM_CMD[@]}" path add --agent codex "$TEST_PATH_DIR" >/dev/null 2>&1 &&
+  "${PERM_CMD[@]}" path add --agent codex --ro "$RO_PATH" >/dev/null 2>&1 &&
+  ! "${PERM_CMD[@]}" path add --agent codex --workspace "$RO_PATH" >/dev/null 2>&1 &&
+  cmp "$TMPDIR/before.toml" "$CODEX_HOME/config.toml" &&
+  grep -qF '# keep this comment' "$CODEX_HOME/config.toml" &&
+  "${PERM_CMD[@]}" path list --agent codex 2>/dev/null | grep -F "$TEST_PATH_DIR (read, write)" >/dev/null; then
+  echo "ok 62 - Codex grants are idempotent and user-scoped"
+else
+  echo "not ok 62 - unexpected Codex grant or config change"
+fi
+
+printf 'broken = [\n' >"$CODEX_HOME/config.toml"
+if ! "${PERM_CMD[@]}" path add --agent codex "$TEST_PATH_DIR" >/dev/null 2>&1 &&
+  grep -Fxq 'broken = [' "$CODEX_HOME/config.toml"; then
+  echo "ok 63 - invalid Codex config is preserved"
+else
+  echo "not ok 63 - invalid Codex config was accepted or overwritten"
+fi
+
+mv "$CODEX_HOME/config.toml" "$TMPDIR/broken.toml"
+if "${PERM_CMD[@]}" path add --agent codex "$TEST_PATH_DIR" >/dev/null 2>&1 &&
+  "$PERM_PY" -c "
+import tomllib
+data = tomllib.load(open('${CODEX_HOME}/config.toml', 'rb'))
+assert data == {'sandbox_workspace_write': {'writable_roots': ['${TEST_PATH_DIR}']}}
+"; then
+  echo "ok 64 - Codex creates missing configuration"
+else
+  echo "not ok 64 - missing or invalid new Codex config"
 fi
