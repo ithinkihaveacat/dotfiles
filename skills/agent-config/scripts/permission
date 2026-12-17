@@ -1,6 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
+# dependencies = ["tomlkit==0.13.3"]
 # ///
 # Tests: skills/agent-config/tests/test-permission
 
@@ -12,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import tomlkit
 
 SKILL_BIN = str(Path(__file__).resolve().parent / "skill")
 
@@ -1275,11 +1278,51 @@ class CodexRulesAdapter(PermissionAdapter):
     def rules_in(self, path: Path) -> dict[str, list[str]]:
         return self._load_rules(path) if path.is_file() else {}
 
-    def _trusted_folders_path(self) -> Path:
-        home = Path.home()
-        if (AGY_CONFIG_DIR / "trustedFolders.json").is_file():
-            return AGY_CONFIG_DIR / "trustedFolders.json"
-        return home / ".gemini" / "trustedFolders.json"
+    def _sandbox_config(self):
+        path = (CODEX_HOME / "config.toml").resolve()
+        try:
+            config = (
+                tomlkit.parse(path.read_text(encoding="utf-8"))
+                if path.exists()
+                else tomlkit.document()
+            )
+        except (OSError, ValueError, tomlkit.exceptions.TOMLKitError) as e:
+            die(f"cannot read {path}: {e}")
+        sandbox = config.setdefault("sandbox_workspace_write", tomlkit.table())
+        if not isinstance(sandbox, dict):
+            die(f"expected a sandbox_workspace_write table in {path}")
+        roots = sandbox.get("writable_roots", [])
+        if not isinstance(roots, list) or not all(isinstance(r, str) for r in roots):
+            die(f"expected writable_roots to be a string array in {path}")
+        return path, config, roots
+
+    def _update_roots(self, target: Path | None, *, grant: bool = False) -> bool:
+        path, config, roots = self._sandbox_config()
+        if target is None:
+            updated = []
+        elif grant:
+            if str(target) in roots:
+                return False
+            updated = [*roots, str(target)]
+        else:
+            updated = [root for root in roots if root != str(target)]
+        if updated == roots:
+            return False
+
+        sandbox = config["sandbox_workspace_write"]
+        if updated:
+            sandbox["writable_roots"] = updated
+        else:
+            del sandbox["writable_roots"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            temp = Path(tmp.name)
+        try:
+            temp.write_text(tomlkit.dumps(config), encoding="utf-8")
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+        return True
 
     def add_path(
         self,
@@ -1288,74 +1331,23 @@ class CodexRulesAdapter(PermissionAdapter):
         access: str = "all",
         scope: str = "user",
     ) -> bool:
-        target_str = str(target_path).rstrip("/")
-        tf_path = self._trusted_folders_path()
-        data = {}
-        if tf_path.is_file():
-            try:
-                with open(tf_path, encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception:
-                data = {}
-        if data.get(target_str) == "TRUST_FOLDER":
-            return False
-        data[target_str] = "TRUST_FOLDER"
-        tf_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_fd, temp_path_str = tempfile.mkstemp(dir=str(tf_path.parent))
-        temp_path = Path(temp_path_str)
-        try:
-            with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-                f.write("\n")
-            os.replace(temp_path, tf_path)
-        except Exception:
-            temp_path.unlink(missing_ok=True)
-            raise
-        return True
+        # The workspace-write sandbox already allows reads. A downgrade
+        # removes the explicit write grant without changing sandbox mode.
+        return self._update_roots(target_path, grant=access == "all")
 
     def remove_path(
         self, workspace_root: Path, target_path: Path, scope: str = "user"
     ) -> bool:
-        target_str = str(target_path).rstrip("/")
-        tf_path = self._trusted_folders_path()
-        if not tf_path.is_file():
-            return False
-        try:
-            with open(tf_path, encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            return False
-        if target_str in data:
-            del data[target_str]
-            tf_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(tf_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-                f.write("\n")
-            return True
-        return False
+        return self._update_roots(target_path)
 
     def paths(self, workspace_root: Path) -> list[dict]:
-        tf_path = self._trusted_folders_path()
-        if not tf_path.is_file():
-            return []
-        try:
-            with open(tf_path, encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            return []
+        _, _, roots = self._sandbox_config()
         return [
-            {"path": p, "access": "read, write", "scope": "user"}
-            for p, val in sorted(data.items())
-            if val == "TRUST_FOLDER"
+            {"path": p, "access": "read, write", "scope": "user"} for p in sorted(roots)
         ]
 
     def clean_paths(self, workspace_root: Path) -> None:
-        tf_path = self._trusted_folders_path()
-        if tf_path.is_file():
-            try:
-                tf_path.unlink()
-            except OSError:
-                pass
+        self._update_roots(None)
 
     def clean(self, workspace_root: Path, kind: str = "all") -> None:
         if kind in ("cmd", "all"):
@@ -2006,13 +1998,23 @@ def cmd_cmd_list(agent: str | None):
         print("No command permission rules configured.", file=sys.stderr)
 
 
+def path_adapters(agent: str | None, ws: Path, scope: str) -> list[PermissionAdapter]:
+    adapters = require_adapters(agent, ws)
+    if scope == "workspace" and any(isinstance(a, CodexRulesAdapter) for a in adapters):
+        if len(adapters) == 1:
+            die("Codex writable roots are user-wide only")
+        print("[codex] skipping user-wide roots for --workspace", file=sys.stderr)
+        return [a for a in adapters if not isinstance(a, CodexRulesAdapter)]
+    return adapters
+
+
 def cmd_path_add(raw_paths: list[str], access: str, scope: str, agent: str | None):
     if not raw_paths:
         print("permission path add: path required", file=sys.stderr)
         print("Try 'permission path add --help' for more information.", file=sys.stderr)
         sys.exit(1)
     ws = get_workspace_root()
-    adapters = require_adapters(agent, ws)
+    adapters = path_adapters(agent, ws, scope)
     for p in raw_paths:
         expanded = Path(os.path.expanduser(os.path.expandvars(p))).resolve()
         for adapter in adapters:
@@ -2036,7 +2038,7 @@ def cmd_path_remove(raw_paths: list[str], scope: str, agent: str | None):
         )
         sys.exit(1)
     ws = get_workspace_root()
-    adapters = require_adapters(agent, ws)
+    adapters = path_adapters(agent, ws, scope)
     for p in raw_paths:
         expanded = Path(os.path.expanduser(os.path.expandvars(p))).resolve()
         for adapter in adapters:
@@ -2150,8 +2152,8 @@ Agents:
                      leaves Claude Code's sandbox settings unchanged.
   codex              Codex CLI. Workspace-local: rules live in the untracked
                      .codex/rules/permission.rules, which Codex loads only for
-                     trusted projects. Path grants update
-                     ~/.gemini/trustedFolders.json. Patterns become prefix_rule()
+                     trusted projects. User-wide write grants update writable_roots
+                     in $CODEX_HOME/config.toml. Patterns become prefix_rule()
                      token prefixes; ask and deny map to Codex's prompt and
                      forbidden, and the most restrictive match wins. 'allow'
                      also runs the command outside the Codex sandbox without
@@ -2212,7 +2214,10 @@ HELP_PATH_ADD = """Usage: permission path add [options] PATH...
 Grant agent read and write access to directories. Paths are canonicalized
 automatically. For Jetski/Agy, this adds read_file and write_file grants
 and enables allowNonWorkspaceAccess. For Claude Code, it updates
-additionalDirectories. For Codex, it marks the folder as trusted.
+additionalDirectories. For Codex, only user-wide grants are supported. These
+update sandbox_workspace_write in config.toml. --ro removes an explicit write
+grant for that path. It cannot restrict writes allowed by a parent root or
+the workspace itself.
 
 Options:
   --ro, --read-only  Grant read-only access (default: read and write)
@@ -2266,7 +2271,8 @@ Options:
 HELP_CLEAN = """Usage: permission clean [cmd|path]
 
 Clear permission rules for detected agents. Clears both command and path
-rules by default, or limits to 'cmd' or 'path' if specified.
+rules by default, or limits to 'cmd' or 'path' if specified. Clearing Codex
+paths removes all user-wide writable_roots, including manually added entries.
 
 Options:
   --agent NAME       Operate on a single agent backend
