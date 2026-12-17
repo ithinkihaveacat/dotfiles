@@ -15,7 +15,8 @@ Commands:
   update [NAME...]    Run each installed agent's own updater, then warn about
                       processes still running a replaced version
   login NAME...       Sign in to installed agents (auto-detects headless/SSH
-                      to avoid opening a browser)
+                      to avoid opening a browser), check that it worked, and
+                      restart the agent's service if it has failed
   doctor [NAME...]    Check each installed agent: where it is, and (on Linux)
                       no process still running an executable that an update
                       replaced; non-zero on warnings or failures
@@ -53,7 +54,8 @@ still edit shell startup files, so install says so after each one. Agents
 mostly update themselves; update runs their updaters now. install and update
 need the network: install refuses, and update skips, when AGENT_OFFLINE is
 set. Nothing here restarts a running agent: doctor says which processes need
-a restart and how.
+a restart and how, and login restarts only a service that has failed or is
+waiting to retry.
 EOF
   exit 0
 }
@@ -384,6 +386,43 @@ login_no_browser() {
   return 1
 }
 
+# Whether an agent is signed in: 0 yes, 1 no, 2 it has no command that says.
+signed_in() { # name bin
+  case $1 in
+    claude) "$2" auth status >/dev/null 2>&1 || return 1 ;;
+    codex) "$2" login status >/dev/null 2>&1 || return 1 ;;
+    agy) "$2" login --status >/dev/null 2>&1 || return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+# A service that failed for want of a sign-in may wait minutes before its next
+# try. An overlay may provide 'agent-service', which knows this machine's
+# services: its 'recover' restarts (and logs) one that has failed or is waiting
+# to retry, and leaves a running one alone, since a restart ends its sessions.
+# Where it is absent, or does not support this machine, print a reminder.
+after_login() { # name bin
+  local status=0
+  signed_in "$1" "$2" || status=$?
+  case $status in
+    1)
+      printf '%s login: %s still reports that it is signed out\n' "$cmd" "$1" >&2
+      return 1
+      ;;
+    2) printf '%s login: cannot check whether %s is signed in\n' "$cmd" "$1" ;;
+    *)
+      printf '%s login: %s is signed in\n' "$cmd" "$1"
+      if command -v agent-service >/dev/null 2>&1 &&
+        agent-service list "$1" >/dev/null 2>&1; then
+        agent-service recover "$1"
+        return
+      fi
+      ;;
+  esac
+  printf '%s login: any %s service or session already running may need a restart to use the new sign-in\n' \
+    "$cmd" "$1"
+}
+
 do_login() {
   local name bin no_browser=0 status failed=0
   if [ "$explicit" -eq 0 ]; then
@@ -456,6 +495,8 @@ do_login() {
     if [ "$status" -ne 0 ]; then
       printf '%s login: %s login failed (exit %d)\n' "$cmd" "$name" "$status" >&2
       failed=1
+    else
+      after_login "$name" "$bin" || failed=1
     fi
   done
   return "$failed"
