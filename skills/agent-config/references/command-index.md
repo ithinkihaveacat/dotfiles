@@ -417,7 +417,8 @@ Commands:
   update [NAME...]    Run each installed agent's own updater, then warn about
                       processes still running a replaced version
   login NAME...       Sign in to installed agents (auto-detects headless/SSH
-                      to avoid opening a browser)
+                      to avoid opening a browser), check that it worked, and
+                      restart the agent's service if it has failed
   doctor [NAME...]    Check each installed agent: where it is, and (on Linux)
                       no process still running an executable that an update
                       replaced; non-zero on warnings or failures
@@ -455,7 +456,8 @@ still edit shell startup files, so install says so after each one. Agents
 mostly update themselves; update runs their updaters now. install and update
 need the network: install refuses, and update skips, when AGENT_OFFLINE is
 set. Nothing here restarts a running agent: doctor says which processes need
-a restart and how.
+a restart and how, and login restarts only a service that has failed or is
+waiting to retry.
 ```
 
 <!-- /generated -->
