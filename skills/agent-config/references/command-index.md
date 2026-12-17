@@ -414,7 +414,8 @@ Install, update and check the coding agent CLIs on this machine.
 Commands:
   list [NAME...]      Table of agents: installed or not, version, path
   install NAME...     Install agents with their vendors' installers
-  update [NAME...]    Run each installed agent's own updater
+  update [NAME...]    Run each installed agent's own updater, then warn about
+                      processes still running a replaced version
   doctor [NAME...]    Check each installed agent: where it is, and (on Linux)
                       no process still running an executable that an update
                       replaced; non-zero on warnings or failures
