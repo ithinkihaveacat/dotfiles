@@ -139,8 +139,8 @@ Agents:
                      leaves Claude Code's sandbox settings unchanged.
   codex              Codex CLI. Workspace-local: rules live in the untracked
                      .codex/rules/permission.rules, which Codex loads only for
-                     trusted projects. Path grants update
-                     ~/.gemini/trustedFolders.json. Patterns become prefix_rule()
+                     trusted projects. User-wide write grants update writable_roots
+                     in $CODEX_HOME/config.toml. Patterns become prefix_rule()
                      token prefixes; ask and deny map to Codex's prompt and
                      forbidden, and the most restrictive match wins. 'allow'
                      also runs the command outside the Codex sandbox without
