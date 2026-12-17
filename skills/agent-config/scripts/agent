@@ -7,13 +7,15 @@ usage() {
   cat <<EOF
 Usage: $cmd COMMAND [NAME...] [OPTIONS]
 
-Install, update and check the coding agent CLIs on this machine.
+Install, update, sign in and check the coding agent CLIs on this machine.
 
 Commands:
   list [NAME...]      Table of agents: installed or not, version, path
   install NAME...     Install agents with their vendors' installers
   update [NAME...]    Run each installed agent's own updater, then warn about
                       processes still running a replaced version
+  login NAME...       Sign in to installed agents (auto-detects headless/SSH
+                      to avoid opening a browser)
   doctor [NAME...]    Check each installed agent: where it is, and (on Linux)
                       no process still running an executable that an update
                       replaced; non-zero on warnings or failures
@@ -26,6 +28,9 @@ Names:
   browse              browse, the browser-control MCP server, for OpenCode
 
 Options:
+  --no-browser        login: avoid opening a browser (device-code or URL flow)
+  --browser           login: allow opening a browser even over SSH or headless
+  --reauth            login: sign out first, then sign in again
   --quiet             doctor: print only warnings and failures, with their
                       fixes; print nothing when every check passes
   -h, --help          Display this help message and exit
@@ -34,6 +39,9 @@ Examples:
   $cmd list
   $cmd install opencode
   $cmd update claude
+  $cmd login claude
+  $cmd login codex --no-browser
+  $cmd login claude --reauth
   $cmd doctor
   $cmd doctor --quiet
 
@@ -85,10 +93,25 @@ ALL_NAMES="claude codex opencode agy browse"
 command=$1
 shift
 quiet=0
+browser_mode=auto
+reauth=0
 names=()
 for arg in "$@"; do
   case $arg in
     --quiet) quiet=1 ;;
+    --no-browser)
+      if [ "$browser_mode" = yes ]; then
+        die "--no-browser and --browser cannot be used together"
+      fi
+      browser_mode=no
+      ;;
+    --browser)
+      if [ "$browser_mode" = no ]; then
+        die "--no-browser and --browser cannot be used together"
+      fi
+      browser_mode=yes
+      ;;
+    --reauth) reauth=1 ;;
     claude | codex | opencode | agy | browse) names+=("$arg") ;;
     -*) die "unknown option '$arg' (try '$cmd --help')" ;;
     *) die "unknown name '$arg' (expected claude, codex, opencode, agy or browse)" ;;
@@ -100,6 +123,12 @@ if [ "$explicit" -eq 0 ]; then
 fi
 if [ "$quiet" -eq 1 ] && [ "$command" != doctor ]; then
   die "--quiet applies to doctor only"
+fi
+if [ "$browser_mode" != auto ] && [ "$command" != login ]; then
+  die "--no-browser and --browser apply to login only"
+fi
+if [ "$reauth" -eq 1 ] && [ "$command" != login ]; then
+  die "--reauth applies to login only"
 fi
 
 XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
@@ -337,6 +366,102 @@ do_update() {
 }
 
 # ---------------------------------------------------------------------------
+# login
+
+# Avoid opening a browser when explicitly requested, over SSH, or on headless
+# Linux with no display.
+login_no_browser() {
+  case $browser_mode in
+    no) return 0 ;;
+    yes) return 1 ;;
+  esac
+  if [ -n "${SSH_CONNECTION:-}${SSH_TTY:-}" ]; then
+    return 0
+  fi
+  if [ "$(uname -s)" = Linux ] && [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    return 0
+  fi
+  return 1
+}
+
+do_login() {
+  local name bin no_browser=0 status failed=0
+  if [ "$explicit" -eq 0 ]; then
+    die_sub "NAME required (claude, codex, opencode or agy); e.g. '$cmd login claude'"
+  fi
+  if is_offline; then
+    die_sub "needs the network, and AGENT_OFFLINE is set"
+  fi
+  if login_no_browser; then
+    no_browser=1
+  fi
+  for name in "${names[@]}"; do
+    if [ "$name" = browse ]; then
+      printf '%s login: browse has no account login; pair a browser with: browse pair\n' "$cmd" >&2
+      failed=1
+      continue
+    fi
+    bin=$(agent_bin "$name")
+    if [ -z "$bin" ]; then
+      printf '%s login: %s is not installed; first: %s install %s\n' \
+        "$cmd" "$name" "$cmd" "$name" >&2
+      failed=1
+      continue
+    fi
+    if [ "$reauth" -eq 1 ]; then
+      printf '%s login: signing out of %s\n' "$cmd" "$name"
+      case $name in
+        claude) "$bin" auth logout || true ;;
+        codex) "$bin" logout || true ;;
+        opencode) "$bin" auth logout || true ;;
+        agy) "$bin" logout || true ;;
+      esac
+    fi
+    if [ "$no_browser" -eq 1 ]; then
+      printf '%s login: %s (no browser)\n' "$cmd" "$name"
+    else
+      printf '%s login: %s\n' "$cmd" "$name"
+    fi
+    status=0
+    case $name in
+      claude)
+        if [ "$no_browser" -eq 1 ]; then
+          env -u DISPLAY -u WAYLAND_DISPLAY BROWSER=none "$bin" auth login || status=$?
+        else
+          "$bin" auth login || status=$?
+        fi
+        ;;
+      codex)
+        if [ "$no_browser" -eq 1 ]; then
+          "$bin" login --device-auth || status=$?
+        else
+          "$bin" login || status=$?
+        fi
+        ;;
+      agy)
+        if [ "$no_browser" -eq 1 ]; then
+          "$bin" login --no-browser || status=$?
+        else
+          "$bin" login || status=$?
+        fi
+        ;;
+      opencode)
+        if [ "$no_browser" -eq 1 ]; then
+          env -u DISPLAY -u WAYLAND_DISPLAY BROWSER=none "$bin" auth login || status=$?
+        else
+          "$bin" auth login || status=$?
+        fi
+        ;;
+    esac
+    if [ "$status" -ne 0 ]; then
+      printf '%s login: %s login failed (exit %d)\n' "$cmd" "$name" "$status" >&2
+      failed=1
+    fi
+  done
+  return "$failed"
+}
+
+# ---------------------------------------------------------------------------
 # doctor
 
 passes=0
@@ -498,6 +623,7 @@ case $command in
   list) do_list ;;
   install) do_install ;;
   update) do_update ;;
+  login) do_login ;;
   doctor) do_doctor ;;
   *) die "unknown command '$command' (try '$cmd --help')" ;;
 esac

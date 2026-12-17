@@ -409,13 +409,15 @@ The block below is `scripts/agent --help`, kept in sync by
 ```text
 Usage: agent COMMAND [NAME...] [OPTIONS]
 
-Install, update and check the coding agent CLIs on this machine.
+Install, update, sign in and check the coding agent CLIs on this machine.
 
 Commands:
   list [NAME...]      Table of agents: installed or not, version, path
   install NAME...     Install agents with their vendors' installers
   update [NAME...]    Run each installed agent's own updater, then warn about
                       processes still running a replaced version
+  login NAME...       Sign in to installed agents (auto-detects headless/SSH
+                      to avoid opening a browser)
   doctor [NAME...]    Check each installed agent: where it is, and (on Linux)
                       no process still running an executable that an update
                       replaced; non-zero on warnings or failures
@@ -428,6 +430,9 @@ Names:
   browse              browse, the browser-control MCP server, for OpenCode
 
 Options:
+  --no-browser        login: avoid opening a browser (device-code or URL flow)
+  --browser           login: allow opening a browser even over SSH or headless
+  --reauth            login: sign out first, then sign in again
   --quiet             doctor: print only warnings and failures, with their
                       fixes; print nothing when every check passes
   -h, --help          Display this help message and exit
@@ -436,6 +441,9 @@ Examples:
   agent list
   agent install opencode
   agent update claude
+  agent login claude
+  agent login codex --no-browser
+  agent login claude --reauth
   agent doctor
   agent doctor --quiet
 

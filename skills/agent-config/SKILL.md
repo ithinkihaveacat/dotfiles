@@ -34,8 +34,8 @@ running `--help`, search [Command Index](references/command-index.md) with
 - **`andon`** — Records and triages defects that agents report in their own
   instructions, skills, rules, and tools.
   `andon list|prompt|resolve|level|doctor|mcp`
-- **`agent`** — Installs, updates, and checks coding agent CLIs and `browse`.
-  `agent list|install|update|doctor`
+- **`agent`** — Installs, updates, signs in, and checks coding agent CLIs and
+  `browse`. `agent list|install|update|login|doctor`
 
 ## Managing Skills (`skill`)
 

@@ -101,13 +101,15 @@ agent() {
   out=$(env -i HOME="$WORK/home" PATH="$WORK/bin" CALLS="$WORK/calls" NO_COLOR=1 \
     ${AGENT_OFFLINE:+AGENT_OFFLINE="$AGENT_OFFLINE"} ${CLAUDE_EXIT:+CLAUDE_EXIT="$CLAUDE_EXIT"} \
     ${NO_BIN:+NO_BIN=1} ${CURL_FAIL:+CURL_FAIL=1} \
+    ${DISPLAY:+DISPLAY="$DISPLAY"} ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY="$WAYLAND_DISPLAY"} \
+    ${SSH_TTY:+SSH_TTY="$SSH_TTY"} ${SSH_CONNECTION:+SSH_CONNECTION="$SSH_CONNECTION"} \
     "$WORK/bin/bash" "$WORK/home/.dotfiles/skills/agent-config/scripts/agent" "$@" 2>&1)
   rc=$?
 }
 
 H="$WORK/home"
 
-echo "1..32"
+echo "1..44"
 
 setup
 agent --help
@@ -244,5 +246,58 @@ else
   echo "ok 32 # SKIP no /proc"
   n=$((n + 5))
 fi
+
+setup
+mock claude '
+case "$*" in
+  --version) echo "1.0.1 (Claude Code)" ;;
+  *) echo "claude $* BROWSER=${BROWSER:-} DISPLAY=${DISPLAY:-}" >>"$CALLS"; exit "${CLAUDE_EXIT:-0}" ;;
+esac'
+mock codex '[ "$1" = --version ] && echo "codex-cli 0.171.0" || echo "codex $*" >>"$CALLS"'
+mock agy '[ "$1" = --version ] && echo 1.5.14 || echo "agy $*" >>"$CALLS"'
+mock opencode '[ "$1" = --version ] && echo "opencode v2.3.2" || echo "opencode $* BROWSER=${BROWSER:-} DISPLAY=${DISPLAY:-}" >>"$CALLS"'
+
+agent login
+ok "login needs a name" "$([[ $rc -eq 1 && "$out" == *"NAME required"* && ! -s "$WORK/calls" ]] && echo 0 || echo 1)"
+
+AGENT_OFFLINE=1 agent login claude
+ok "login refuses offline" "$([[ $rc -eq 1 && "$out" == *"AGENT_OFFLINE is set"* && ! -s "$WORK/calls" ]] && echo 0 || echo 1)"
+
+agent list --no-browser
+ok "--no-browser is refused outside login" "$([[ $rc -eq 1 && "$out" == *"--no-browser and --browser apply to login only"* ]] && echo 0 || echo 1)"
+
+agent list --reauth
+ok "--reauth is refused outside login" "$([[ $rc -eq 1 && "$out" == *"--reauth applies to login only"* ]] && echo 0 || echo 1)"
+
+agent login claude --no-browser --browser
+ok "contradictory browser flags are refused" "$([[ $rc -eq 1 && "$out" == *"cannot be used together"* ]] && echo 0 || echo 1)"
+
+agent login browse
+ok "login browse points to browse pair" "$([[ $rc -eq 1 && "$out" == *"browse pair"* && ! -s "$WORK/calls" ]] && echo 0 || echo 1)"
+
+rm "$WORK/bin/codex"
+agent login codex
+ok "login refuses an uninstalled agent" "$([[ $rc -eq 1 && "$out" == *"codex is not installed; first: agent install codex"* ]] && echo 0 || echo 1)"
+
+mock codex '[ "$1" = --version ] && echo "codex-cli 0.171.0" || echo "codex $*" >>"$CALLS"'
+: >"$WORK/calls"
+DISPLAY=:1 agent login claude codex agy opencode --no-browser
+ok "login --no-browser suppresses browser for all four agents" "$([[ $rc -eq 0 && "$(cat "$WORK/calls")" == $'claude auth login BROWSER=none DISPLAY=\ncodex login --device-auth\nagy login --no-browser\nopencode auth login BROWSER=none DISPLAY=' ]] && echo 0 || echo 1)"
+
+: >"$WORK/calls"
+SSH_TTY=/dev/pts/0 DISPLAY=:1 agent login codex agy
+ok "login auto-detects SSH and avoids opening a browser" "$([[ $rc -eq 0 && "$(cat "$WORK/calls")" == $'codex login --device-auth\nagy login --no-browser' ]] && echo 0 || echo 1)"
+
+: >"$WORK/calls"
+SSH_TTY=/dev/pts/0 DISPLAY=:1 agent login claude codex agy opencode --browser
+ok "login --browser overrides SSH/headless detection" "$([[ $rc -eq 0 && "$(cat "$WORK/calls")" == $'claude auth login BROWSER= DISPLAY=:1\ncodex login\nagy login\nopencode auth login BROWSER= DISPLAY=:1' ]] && echo 0 || echo 1)"
+
+: >"$WORK/calls"
+agent login claude codex agy opencode --reauth --no-browser
+ok "login --reauth logs out before logging in" "$([[ $rc -eq 0 && "$(cat "$WORK/calls")" == $'claude auth logout BROWSER= DISPLAY=\nclaude auth login BROWSER=none DISPLAY=\ncodex logout\ncodex login --device-auth\nagy logout\nagy login --no-browser\nopencode auth logout BROWSER= DISPLAY=\nopencode auth login BROWSER=none DISPLAY=' ]] && echo 0 || echo 1)"
+
+: >"$WORK/calls"
+CLAUDE_EXIT=2 agent login claude agy --no-browser
+ok "a failed login is reported, the rest still run, and exit is non-zero" "$([[ $rc -eq 1 && "$out" == *"claude login failed (exit 2)"* && "$(cat "$WORK/calls")" == *"agy login --no-browser"* ]] && echo 0 || echo 1)"
 
 [ "$fails" -eq 0 ]
