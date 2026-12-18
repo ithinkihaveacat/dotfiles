@@ -1459,7 +1459,44 @@ INSPECTOR_JS = """\
     return Number(n || 0).toLocaleString();
   }
 
-  function formatUsage(u) {
+  function fmtUsd(n) {
+    if (n === null || n === undefined || Number.isNaN(n)) return "—";
+    return n < 0.01 && n > 0 ? `$${n.toFixed(4)}` : `$${n.toFixed(3)}`;
+  }
+
+  const MODEL_RATES = {
+    "gemini-4-hydrogen": { in: 1.5, cached: 0.075, out: 7.5 },
+    "gemini-3.1-pro-preview": { in: 2.0, cached: 0.2, out: 12.0 },
+    "gemini-2.5-pro": { in: 1.25, cached: 0.125, out: 10.0 },
+    "gemini-2.5-flash": { in: 0.3, cached: 0.03, out: 2.5 },
+  };
+
+  function estimateCost(u, model) {
+    if (!u || !model) return null;
+    const rates = MODEL_RATES[model];
+    if (!rates) return null;
+    const prompt = Number(u.prompt_tokens || 0);
+    const cached = Math.min(prompt, Number(u.cached_tokens || 0));
+    const uncached = Math.max(0, prompt - cached);
+    const outTok = Number(u.output_tokens || 0);
+    const thinkTok = Number(u.thought_tokens || 0);
+    const uncachedUsd = (uncached / 1e6) * rates.in;
+    const cachedUsd = (cached / 1e6) * rates.cached;
+    const outUsd = ((outTok + thinkTok) / 1e6) * rates.out;
+    const thinkUsd = (thinkTok / 1e6) * rates.out;
+    const savingsUsd = (cached / 1e6) * (rates.in - rates.cached);
+    return {
+      total: uncachedUsd + cachedUsd + outUsd,
+      uncachedUsd,
+      cachedUsd,
+      outUsd,
+      thinkUsd,
+      savingsUsd,
+      cachePct: prompt > 0 ? (cached / prompt) * 100 : 0,
+    };
+  }
+
+  function formatUsage(u, model) {
     if (!u || !u.calls) return null;
     const parts = [];
     if (u.prompt_tokens) parts.push(`${fmtInt(u.prompt_tokens)} in`);
@@ -1468,7 +1505,9 @@ INSPECTOR_JS = """\
     if (u.cached_tokens) parts.push(`${fmtInt(u.cached_tokens)} cached`);
     const total = u.total_tokens || ((u.prompt_tokens || 0) + (u.output_tokens || 0) + (u.thought_tokens || 0));
     const detail = parts.length ? ` (${parts.join(" · ")})` : "";
-    return `${fmtInt(total)} tok${detail} · ${u.calls} call${u.calls === 1 ? "" : "s"}`;
+    const cost = estimateCost(u, model);
+    const costPart = cost ? ` · ~${fmtUsd(cost.total)}` : "";
+    return `${fmtInt(total)} tok${detail} · ${u.calls} call${u.calls === 1 ? "" : "s"}${costPart}`;
   }
 
   function renderRebuildBanner() {
@@ -1508,11 +1547,18 @@ INSPECTOR_JS = """\
     const runs = d.run_attempts || [];
     const recentErrors = runs.filter((r) => r.status === "error").length;
     let totalTok = 0;
+    let totalCost = 0;
+    let costRuns = 0;
     let tokRuns = 0;
     for (const r of runs) {
       if (r.usage && r.usage.total_tokens) {
         totalTok += r.usage.total_tokens;
         tokRuns += 1;
+        const c = estimateCost(r.usage, r.model);
+        if (c) {
+          totalCost += c.total;
+          costRuns += 1;
+        }
       }
     }
     strip.appendChild(el("span", null, `Today (${d.timezone}): `, el("strong", null, d.today)));
@@ -1521,7 +1567,8 @@ INSPECTOR_JS = """\
     strip.appendChild(el("span", null, "Active cooldowns: ", el("strong", null, String(activeCd))));
     strip.appendChild(el("span", null, "Guidance: ", el("strong", null, `v${d.guidance?.version ?? "?"}`)));
     if (tokRuns > 0) {
-      strip.appendChild(el("span", null, `Recent tokens (${tokRuns} run${tokRuns === 1 ? "" : "s"}): `, el("strong", { class: "mono" }, fmtInt(totalTok))));
+      const costStr = costRuns > 0 ? ` (~${fmtUsd(totalCost)})` : "";
+      strip.appendChild(el("span", null, `Recent (${tokRuns} run${tokRuns === 1 ? "" : "s"}): `, el("strong", { class: "mono" }, `${fmtInt(totalTok)} tok${costStr}`)));
     }
     if (recentErrors > 0) {
       strip.appendChild(badge(`${recentErrors} failed run${recentErrors === 1 ? "" : "s"}`, "err"));
@@ -1555,7 +1602,7 @@ INSPECTOR_JS = """\
       return;
     }
     const statusTone = b.status === "ready" ? "ok" : b.status === "quiet" ? "muted" : "warn";
-    const usageStr = formatUsage(b.producer_notes && b.producer_notes.usage);
+    const usageStr = formatUsage(b.producer_notes && b.producer_notes.usage, b.model);
     root.appendChild(el("div", { class: "card" },
       el("h2", null, "Briefing Metadata ", badge(b.status, statusTone)),
       el("div", { class: "meta-grid" },
@@ -1658,6 +1705,84 @@ INSPECTOR_JS = """\
     }
     root.appendChild(notesCard);
 
+    const usage = pn.usage;
+    if (usage && usage.calls) {
+      const cost = estimateCost(usage, b.model);
+      const costCard = el("div", { class: "card" }, el("h2", null, "Token & Cost Breakdown"));
+      const summaryGrid = el("div", { class: "meta-grid" });
+      if (cost) {
+        summaryGrid.appendChild(el("span", null, "Est. total: ", el("strong", { class: "mono" }, fmtUsd(cost.total))));
+        summaryGrid.appendChild(el("span", null, "Uncached in: ", el("strong", { class: "mono" }, fmtUsd(cost.uncachedUsd))));
+        summaryGrid.appendChild(el("span", null, "Cached in: ", el("strong", { class: "mono" }, `${fmtUsd(cost.cachedUsd)} (${cost.cachePct.toFixed(1)}% hit, saved ${fmtUsd(cost.savingsUsd)})`)));
+        summaryGrid.appendChild(el("span", null, "Out + think: ", el("strong", { class: "mono" }, `${fmtUsd(cost.outUsd)} (think ${fmtUsd(cost.thinkUsd)})`)));
+      }
+      if (usage.stage1_prompt_chars) {
+        summaryGrid.appendChild(el("span", null, "Stage 1 prompt: ", el("strong", { class: "mono" }, `${fmtInt(usage.stage1_prompt_chars)} chars`)));
+      }
+      if (usage.used_fallback_synthesis) {
+        summaryGrid.appendChild(badge("fallback synthesis", "warn"));
+      }
+      costCard.appendChild(summaryGrid);
+
+      const turns = usage.turns || [];
+      if (turns.length) {
+        const tbody = el("tbody");
+        let prevPrefix = null;
+        for (const t of turns) {
+          const tc = estimateCost(t, b.model);
+          const p = Number(t.prompt_tokens || 0);
+          const c = Number(t.cached_tokens || 0);
+          const cacheLabel = c > 0 ? `${fmtInt(c)} (${p ? ((c / p) * 100).toFixed(0) : 0}%)` : (t.call > 1 ? "0 (miss)" : "0");
+          const prefixChanged = prevPrefix && t.prefix_hash && t.prefix_hash !== prevPrefix;
+          if (t.prefix_hash) prevPrefix = t.prefix_hash;
+          tbody.appendChild(el("tr", null,
+            el("td", { class: "mono" }, String(t.call ?? "")),
+            el("td", null, badge(t.phase || "", t.phase === "synthesize" ? "accent" : "muted")),
+            el("td", { class: "mono" }, fmtInt(p)),
+            el("td", { class: "mono" }, c === 0 && t.call > 1 ? badge(cacheLabel, "warn") : cacheLabel),
+            el("td", { class: "mono" }, fmtInt(t.thought_tokens || 0)),
+            el("td", { class: "mono" }, fmtInt(t.output_tokens || 0)),
+            el("td", { class: "mono" }, tc ? fmtUsd(tc.total) : "—"),
+            el("td", { class: "mono" }, t.wall_ms !== undefined ? `${fmtInt(t.wall_ms)} ms` : "—"),
+            el("td", { class: "mono" }, prefixChanged ? badge(`${t.prefix_hash} (changed)`, "err") : (t.prefix_hash || "—")),
+            el("td", { class: "mono" }, t.tool_calls ? `${t.tool_calls} (${fmtInt(t.tool_response_chars || 0)} ch)` : "—"),
+          ));
+        }
+        costCard.appendChild(el("div", { class: "table-wrap" },
+          el("table", null, el("thead", null, el("tr", null,
+            el("th", null, "#"), el("th", null, "Phase"), el("th", null, "Prompt"),
+            el("th", null, "Cached"), el("th", null, "Thought"), el("th", null, "Output"),
+            el("th", null, "Est. USD"), el("th", null, "Latency"), el("th", null, "Prefix"),
+            el("th", null, "Tools"),
+          )), tbody)
+        ));
+      }
+
+      const s1 = usage.stage1_section_chars;
+      const byTool = usage.tool_chars_by_name;
+      if ((s1 && Object.keys(s1).length) || (byTool && Object.keys(byTool).length)) {
+        const det = el("details", null, el("summary", null, "Stage 1 section sizes & tool response totals"));
+        if (s1 && Object.keys(s1).length) {
+          det.appendChild(el("h3", null, "Stage 1 sections (compact JSON chars)"));
+          const tbody = el("tbody");
+          for (const [k, v] of Object.entries(s1)) {
+            tbody.appendChild(el("tr", null, el("td", { class: "mono" }, k), el("td", { class: "mono" }, fmtInt(v))));
+          }
+          det.appendChild(el("div", { class: "table-wrap" }, el("table", null, el("thead", null, el("tr", null, el("th", null, "Section"), el("th", null, "Chars"))), tbody)));
+        }
+        if (byTool && Object.keys(byTool).length) {
+          det.appendChild(el("h3", null, "Tool responses by tool (chars)"));
+          const tbody = el("tbody");
+          for (const [k, v] of Object.entries(byTool).sort((a, b) => b[1] - a[1])) {
+            tbody.appendChild(el("tr", null, el("td", { class: "mono" }, k), el("td", { class: "mono" }, fmtInt(v))));
+          }
+          det.appendChild(el("div", { class: "table-wrap" }, el("table", null, el("thead", null, el("tr", null, el("th", null, "Tool"), el("th", null, "Chars"))), tbody)));
+        }
+        costCard.appendChild(det);
+      }
+      root.appendChild(costCard);
+    }
+
     const scoutAudit = pn.scout_audit || [];
     const trace = b.trace || [];
     const traceCard = el("div", { class: "card" }, el("h2", null, `Execution Trace (${trace.length} tool calls) & Scout Audit (${scoutAudit.length})`));
@@ -1682,11 +1807,13 @@ INSPECTOR_JS = """\
           el("td", { class: "mono" }, String(t.step ?? "")),
           el("td", { class: "mono" }, String(t.tool ?? "")),
           el("td", null, t.ok ? badge("ok", "ok") : badge("error", "err")),
+          el("td", { class: "mono" }, t.response_chars !== undefined ? `${fmtInt(t.response_chars)} ch` : "—"),
+          el("td", { class: "mono" }, t.wall_ms !== undefined ? `${fmtInt(t.wall_ms)} ms` : "—"),
           el("td", { class: "mono" }, JSON.stringify(t.args ?? {})),
         ));
       }
       traceCard.appendChild(el("div", { class: "table-wrap" },
-        el("table", null, el("thead", null, el("tr", null, el("th", null, "Step"), el("th", null, "Tool"), el("th", null, "Status"), el("th", null, "Arguments"))), tbody)
+        el("table", null, el("thead", null, el("tr", null, el("th", null, "Step"), el("th", null, "Tool"), el("th", null, "Status"), el("th", null, "Size"), el("th", null, "Latency"), el("th", null, "Arguments"))), tbody)
       ));
     } else {
       traceCard.appendChild(el("p", { class: "empty" }, "No tool calls recorded in trace_json."));
@@ -1995,7 +2122,7 @@ INSPECTOR_JS = """\
           el("td", null, badge(r.status, tone)),
           el("td", { class: "mono" }, `${r.duration_ms} ms`),
           el("td", { class: "mono" }, r.model),
-          el("td", { class: "mono" }, formatUsage(r.usage) || "—"),
+          el("td", { class: "mono" }, formatUsage(r.usage, r.model) || "—"),
           el("td", null, briefLink(r.brief_id)),
           detailCell,
         ));
