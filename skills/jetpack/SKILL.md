@@ -64,7 +64,7 @@ Run `jetpack --help` for full options. If `--help` is blocked, search
   `stdout` if `≤ 64 KiB`, else prints the extracted path).
 - **`jetpack doctor`** — Checks dependencies, offline mode, and cache state
   (read-only; exits nonzero if anything needs attention).
-- **`jetpack-samples GROUP:ARTIFACT [VERSION] [-o DIR]`** — Downloads AOSP
+- **`jetpack-samples GROUP:ARTIFACT [VERSION] [--output DIR]`** — Downloads AOSP
   reference samples and integration tests (resolves the release commit SHA when
   a version or tier is given; defaults to `androidx-main`).
 
