@@ -3354,7 +3354,12 @@ def compact_snapshot_for_editor(snapshot: dict[str, Any]) -> dict[str, Any]:
 
 
 def _accumulate_usage(
-    acc: dict[str, Any], resp: dict[str, Any], *, phase: str = "investigate"
+    acc: dict[str, Any],
+    resp: dict[str, Any],
+    *,
+    phase: str = "investigate",
+    wall_ms: int | None = None,
+    prefix_hash: str | None = None,
 ) -> dict[str, Any] | None:
     """Sum Gemini usageMetadata token counts across investigation + synthesis calls."""
     meta = resp.get("usageMetadata")
@@ -3374,10 +3379,39 @@ def _accumulate_usage(
             acc[dst] = int(acc.get(dst, 0)) + val
             if dst != "total_tokens":
                 turn[dst] = val
+    if wall_ms is not None:
+        turn["wall_ms"] = wall_ms
+    if prefix_hash:
+        turn["prefix_hash"] = prefix_hash
     turns = acc.setdefault("turns", [])
     if isinstance(turns, list):
         turns.append(turn)
     return turn
+
+
+def _stage1_section_chars(editor_snapshot: dict[str, Any]) -> dict[str, int]:
+    """Measure compact JSON size of each Stage 1 snapshot section for cost attribution."""
+    sizes: dict[str, int] = {}
+    for key, val in editor_snapshot.items():
+        if key == "sources" and isinstance(val, dict):
+            for skey, sval in val.items():
+                sizes[f"sources.{skey}"] = len(
+                    json.dumps(sval, ensure_ascii=False, separators=(",", ":"))
+                )
+        else:
+            sizes[key] = len(json.dumps(val, ensure_ascii=False, separators=(",", ":")))
+    return dict(sorted(sizes.items(), key=lambda kv: kv[1], reverse=True))
+
+
+def _payload_prefix_hash(payload: dict[str, Any]) -> str:
+    """Short hash of the static Gemini request prefix (system + tools + config)."""
+    prefix = {
+        "systemInstruction": payload.get("systemInstruction"),
+        "tools": payload.get("tools"),
+        "generationConfig": payload.get("generationConfig"),
+    }
+    raw = json.dumps(prefix, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
 def _gemini_post(
@@ -3613,11 +3647,13 @@ def run_gemini_editor(
         "total_tokens": 0,
         "stage1_raw_chars": len(raw_snap_json),
         "stage1_prompt_chars": len(user_prompt),
+        "stage1_section_chars": _stage1_section_chars(editor_snapshot),
+        "tool_chars_by_name": {},
+        "used_fallback_synthesis": False,
         "turns": [],
     }
     scout_calls = 0
     scout_wave_completed = False
-    local_only_tools = [t for t in all_tools if t["name"] != "web_scout"]
 
     def execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         nonlocal scout_calls
@@ -3724,15 +3760,22 @@ def run_gemini_editor(
     parsed: dict[str, Any] | None = None
 
     for step in range(MAX_EDITOR_STEPS):
-        active_decls = local_only_tools if scout_wave_completed else all_tools
+        # Keep `tools` constant across all turns so Gemini's implicit prompt
+        # cache prefix is never invalidated after a web_scout wave; chained
+        # web_scout calls remain blocked at runtime in execute_tool().
         payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": sys_prompt}]},
             "contents": contents,
-            "tools": [{"functionDeclarations": active_decls}],
+            "tools": [{"functionDeclarations": all_tools}],
             "generationConfig": gen_config,
         }
+        prefix_hash = _payload_prefix_hash(payload)
+        t0 = time.monotonic()
         resp = _gemini_post(model, payload)
-        turn_rec = _accumulate_usage(usage, resp, phase="investigate")
+        wall_ms = int((time.monotonic() - t0) * 1000)
+        turn_rec = _accumulate_usage(
+            usage, resp, phase="investigate", wall_ms=wall_ms, prefix_hash=prefix_hash
+        )
         candidates = resp.get("candidates") or []
         if not candidates:
             raise Error("Gemini returned no candidates during editor investigation")
@@ -3771,10 +3814,14 @@ def run_gemini_editor(
             fargs = fc.get("args") or {}
             if fname == "web_scout" and not scout_wave_completed:
                 turn_ran_scout = True
+            tool_t0 = time.monotonic()
             out = execute_tool(fname, fargs if isinstance(fargs, dict) else {})
+            tool_ms = int((time.monotonic() - tool_t0) * 1000)
             collect_observed_urls(out, observed_urls)
             resp_chars = len(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
             turn_tool_chars += resp_chars
+            by_name = usage["tool_chars_by_name"]
+            by_name[fname] = int(by_name.get(fname, 0)) + resp_chars
             trace.append(
                 {
                     "step": step + 1,
@@ -3786,6 +3833,7 @@ def run_gemini_editor(
                     ),
                     "ok": "error" not in out,
                     "response_chars": resp_chars,
+                    "wall_ms": tool_ms,
                 }
             )
             fn_responses.append({"functionResponse": {"name": fname, "response": out}})
@@ -3803,7 +3851,7 @@ def run_gemini_editor(
         # Steps 1-3, disable further tool calls via toolConfig mode=NONE, and
         # set cacheControl.mode=OFF to opt out of paid cache writes while still
         # reading the existing cached prefix.
-        active_decls = local_only_tools if scout_wave_completed else all_tools
+        usage["used_fallback_synthesis"] = True
         contents.append(
             {
                 "role": "user",
@@ -3824,13 +3872,22 @@ def run_gemini_editor(
         final_payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": sys_prompt}]},
             "contents": contents,
-            "tools": [{"functionDeclarations": active_decls}],
+            "tools": [{"functionDeclarations": all_tools}],
             "toolConfig": {"functionCallingConfig": {"mode": "NONE"}},
             "generationConfig": gen_config,
             "cacheControl": {"mode": "OFF"},
         }
+        final_prefix_hash = _payload_prefix_hash(final_payload)
+        t0 = time.monotonic()
         final_resp = _gemini_post(model, final_payload)
-        _accumulate_usage(usage, final_resp, phase="synthesize")
+        wall_ms = int((time.monotonic() - t0) * 1000)
+        _accumulate_usage(
+            usage,
+            final_resp,
+            phase="synthesize",
+            wall_ms=wall_ms,
+            prefix_hash=final_prefix_hash,
+        )
         cands = final_resp.get("candidates") or []
         if not cands:
             raise Error("Gemini returned no candidates on structured synthesis")
