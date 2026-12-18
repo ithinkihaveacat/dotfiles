@@ -790,6 +790,9 @@ link_overlay_files() {
     [ -d "$src/$rel" ] || continue
     for f in "$src/$rel"/*; do
       [ -e "$f" ] || continue
+      case "$(basename "$f")" in
+        __pycache__ | *.pyc | *.pyo) continue ;;
+      esac
       target="$dst/$(basename "$f")"
       if [ -e "$target" ] && [ ! -L "$target" ] && [ "$FORCE" -ne 1 ]; then
         echo "$(basename "$0"): refusing to overwrite real file: $target" >&2
