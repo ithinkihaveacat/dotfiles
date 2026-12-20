@@ -71,7 +71,7 @@ $output"
     # -----------------------------------------------------------------
     # Clipboard Backend Logic (Common to both branches)
     # -----------------------------------------------------------------
-    if not is_remote; and type -q pbcopy
+    if not is_remote; and command -sq pbcopy
         printf '%s' "$cmdline" | command pbcopy
         return $exit_status
     end

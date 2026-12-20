@@ -1,9 +1,7 @@
 function pbpaste
-    if not is_remote
-        if type -q pbpaste
-            command pbpaste
-            return
-        end
+    if not is_remote; and command -sq pbpaste
+        command pbpaste
+        return
     end
 
     # For remote sessions, try OSC 52 clipboard read
