@@ -164,3 +164,20 @@ Repository instructions (`AGENTS.md`, `CLAUDE.md`) override this section.
   ambiguities, or questionable assumptions, message that session if it is
   reachable. If it is no longer running, consider checking its transcript for
   the missing rationale rather than guessing.
+
+## Proactive Review on Wrap-Up
+
+Stay focused while work is in progress; do not derail active tasks with
+speculative scope (flag a foundational flaw early only if continuing would waste
+real effort). When wrapping up non-trivial work—especially when closing a
+`taskgo` task or preparing to merge—briefly consider what a top practitioner in
+this field would check, harden, or ask for that was not explicitly requested:
+
+- **Rigor over scope:** Look for blind spots in the current solution—missed
+  failure modes, unverified assumptions, primary sources worth checking
+  directly, or an independent check that proves the result is right—rather than
+  adjacent features or nice-to-haves.
+- **Concrete and optional:** Raise only high-leverage items that are easy to
+  either handle now or file as follow-up `taskgo` tasks, distinguishing
+  verifiable gaps from preference or product calls. If the work is already
+  solid, say nothing rather than inventing busywork.
