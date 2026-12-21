@@ -64,7 +64,7 @@ Arguments:
 
 Options:
   --help         Display this help message and exit
-  --model MODEL  Gemini model to use (default: gemini-4-helium)
+  --model MODEL  Gemini model to use (default: 'good' tier via gemini-model)
 
 Environment:
   GEMINI_API_KEY               Required. Your Gemini API key.
@@ -136,7 +136,7 @@ Arguments:
 Options:
   --help         Display this help message and exit
   --version      Display version number and exit
-  --model MODEL  Gemini model to use (default: gemini-4-helium)
+  --model MODEL  Gemini model to use (default: 'good' tier via gemini-model)
 
 Environment:
   GEMINI_API_KEY  Required. Your Gemini API key.
@@ -209,7 +209,7 @@ Arguments:
 
 Options:
   --ratio W:H    Aspect ratio for crop (default: 5:3)
-  --model MODEL  Gemini model to use (default: gemini-4-helium)
+  --model MODEL  Gemini model to use (default: 'good' tier via gemini-model)
   --help         Display this help message and exit
 
 Processing:
@@ -278,7 +278,7 @@ options:
   --max-size N          Longest-edge resize cap, in px (default: 768; built-
                         ins may use a smaller default)
   --model MODEL         Gemini model id (default: $GEMINI_MODEL if set, else
-                        gemini-flash-lite-latest)
+                        'fast' tier via gemini-model)
   --no-cache            Bypass the resize cache
   --recursive           Recurse into directory arguments
   --schema SCHEMA       llm-style schema_dsl, e.g. 'has_bed bool, count int'.
@@ -422,7 +422,7 @@ Options:
   --maps                Use Google Maps grounding instead of Google Search. (Cannot be combined with --code).
   --code                Enable Code Execution for Python.
   --dry-run             Output a summary of the payload (resolved files, sizes, and prompt) without calling the Gemini API.
-  --model MODEL         Gemini model to use (default: gemini-4-neon).
+  --model MODEL         Gemini model to use (default: 'deep' tier via gemini-model).
   --thinking LEVEL      Thinking level: 'high', 'medium', 'low' (default: 'medium').
   --request-timeout SECONDS
                         Abandon and retry an API request with no response after
@@ -518,8 +518,8 @@ positional arguments:
                      stdin.
 
 options:
-  --model MODEL      Gemini model to use (default: $GEMINI_MODEL, else
-                     gemini-3.5-flash-lite).
+  --model MODEL      Gemini model to use (default: $GEMINI_MODEL, else 'fast'
+                     tier via gemini-model).
   --urls-only        Print only unwrapped source URLs (one per line).
   --json             Output JSON with answer, sources, queries, grounded flag,
                      and usage.
@@ -600,7 +600,7 @@ Options:
   --no-inline         Inline nothing; the model reads files on demand.
   -n, --dry-run       Print the resolved policy and payload, then exit.
   --force             Bypass safety checks (dirty worktree, 1MB limit, etc.).
-  --model MODEL       Gemini model to use (default: gemini-4-neon).
+  --model MODEL       Gemini model to use (default: 'deep' tier via gemini-model).
   --thinking LEVEL    Thinking level: 'high', 'medium', 'low', 'none' (default: 'medium').
   --search, --no-search
                       Google Search grounding for external context (default: on).
@@ -746,7 +746,7 @@ Input:
 
 Options:
   --help         Display this help message and exit
-  --model MODEL  Gemini model to use (default: gemini-4-neon)
+  --model MODEL  Gemini model to use (default: 'deep' tier via gemini-model)
 
 Environment:
   GEMINI_API_KEY   Required. Your Gemini API key.
@@ -816,7 +816,7 @@ Arguments:
 
 Options:
   --help         Display this help message and exit
-  --model MODEL  Gemini model to use (default: gemini-4-helium)
+  --model MODEL  Gemini model to use (default: 'good' tier via gemini-model)
 
 Environment:
   GEMINI_API_KEY  Required. Your Gemini API key.
@@ -946,7 +946,7 @@ Arguments:
 
 Options:
   --help         Display this help message and exit
-  --model MODEL  Gemini model to use (default: gemini-flash-lite-latest)
+  --model MODEL  Gemini model to use (default: 'fast' tier via gemini-model)
   -v, --verbose  Output "true" or "false" to stderr
 
 Environment:
@@ -1025,8 +1025,8 @@ Extract a structured purchase record from a receipt email (stdin -> JSON).
 
 options:
   -h, --help     Show this help message and exit
-  --model MODEL  Gemini model id (default: $GEMINI_MODEL if set, else gemini-
-                 flash-lite-latest)
+  --model MODEL  Gemini model id (default: $GEMINI_MODEL if set, else 'fast'
+                 tier via gemini-model)
   --max-chars N  Truncate email text to N chars before the model call
                  (default: 12000)
   --text-only    Print the stripped email text instead of calling the model
@@ -1071,7 +1071,7 @@ Input:
 
 Options:
   --help         Display this help message and exit
-  --model MODEL  Gemini model to use (default: gemini-flash-lite-latest)
+  --model MODEL  Gemini model to use (default: 'fast' tier via gemini-model)
 
 Environment:
   GEMINI_API_KEY       Required. Your Gemini API key.
@@ -1145,7 +1145,7 @@ options:
                         the agent (default: current directory)
   --dump-layout         Dump the UI layout as JSON and exit
   --model MODEL         Gemini model to use (default: $GEMINI_MODEL if set,
-                        else gemini-4-helium)
+                        else 'good' tier via gemini-model)
   -h, --help            show this help message and exit
 
 Environment:
