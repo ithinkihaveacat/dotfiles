@@ -22,11 +22,11 @@ Load the reference guide matching the skill you are working on:
 
 <!-- markdownlint-disable MD013 -->
 
-| Skill Type                                             | Purpose                                                                          | Shared rules below apply?                    |
-| :----------------------------------------------------- | :------------------------------------------------------------------------------- | :------------------------------------------- |
-| **[Workflow Skills](references/workflow-skills.md)**   | Teach how to perform a class of task or operate a tool (procedures and scripts). | Yes (full shared rules)                      |
-| **[Criterion Skills](references/criterion-skills.md)** | Define a verifiable quality bar, how to check it, and how to build toward it.    | Yes (full shared rules)                      |
-| **[Knowledge Skills](references/knowledge-skills.md)** | Record current facts about particular systems, accounts, people, and places.     | Bundled scripts only (personal/non-portable) |
+| Skill Type                                             | Purpose                                                                          | Naming                                                                                                        | Shared rules below apply?                    |
+| :----------------------------------------------------- | :------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------ | :------------------------------------------- |
+| **[Workflow Skills](references/workflow-skills.md)**   | Teach how to perform a class of task or operate a tool (procedures and scripts). | Tool/domain noun (`git-vcs`, `sql-queries`); verb-first imperative (`make-*`, `extract-*`) for manual actions | Yes (full shared rules)                      |
+| **[Criterion Skills](references/criterion-skills.md)** | Define a verifiable quality bar, how to check it, and how to build toward it.    | Outcome or surface noun phrase (`wear-sensor-efficiency`), never an SDLC phase                                | Yes (full shared rules)                      |
+| **[Knowledge Skills](references/knowledge-skills.md)** | Record current facts about particular systems, accounts, people, and places.     | System, place, or entity noun (`homelab`, `prod-cluster`)                                                     | Bundled scripts only (personal/non-portable) |
 
 <!-- markdownlint-enable MD013 -->
 

@@ -129,6 +129,25 @@ widget's layout (cards, icons, or progress indicators) rather than a blank or
 solid-color placeholder.
 ```
 
+## Naming and Triggering
+
+Distinguish auto-triggered tool or domain workflows from explicit-invocation
+command workflows:
+
+- **Auto-triggered tool or domain workflows use a noun:** Name after the tool,
+  stack, or domain (`git-vcs`, `sql-queries`, `android-testing`) so the skill
+  activates naturally whenever the agent works in that area.
+- **Explicit-invocation action workflows use a verb-first imperative:** When a
+  skill is meant to be run deliberately as a command—typically with
+  `disable-model-invocation: true`—to drive an end-to-end procedure or emit a
+  specific artifact, start with a clear action verb (`make-release-ready`,
+  `extract-user-invariants`, `migrate-workflows`). The verb signals manual
+  invocation and what will be produced.
+- **Keep `description` aligned with the invocation mode:** For auto-triggered
+  workflows, state concrete triggers and non-triggers (*"Use when... Don't use
+  for..."*). For explicit-invocation commands, state upfront that the skill is
+  explicit-invocation only and name the artifact or outcome it produces.
+
 ## Summary Checklist
 
 Before publishing or committing a workflow skill, verify that:
@@ -141,3 +160,6 @@ Before publishing or committing a workflow skill, verify that:
   valid.
 - [ ] Scope stays bounded to one cohesive workflow or tool family rather than
   duplicating instructions owned by separate hosting, build, or device tools.
+- [ ] The skill name and `description` match its invocation mode (tool/domain
+  noun for auto-triggered workflows; verb-first imperative for
+  explicit-invocation command workflows).
