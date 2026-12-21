@@ -64,7 +64,7 @@ Arguments:
 
 Options:
   --help         Display this help message and exit
-  --model MODEL  Gemini model to use (default: gemini-4-hydrogen)
+  --model MODEL  Gemini model to use (default: gemini-4-helium)
 
 Environment:
   GEMINI_API_KEY               Required. Your Gemini API key.
@@ -85,7 +85,7 @@ Examples:
 
 ### Raw API Command
 
-Model: `gemini-4-hydrogen`
+Model: `gemini-4-helium`
 
 ```bash
 B64_FILE=$(mktemp)
@@ -106,7 +106,7 @@ jq -n \
   }' >"$REQ_FILE"
 
 curl -sS -X POST \
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent" \
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-helium:generateContent" \
   -H "x-goog-api-key: $GEMINI_API_KEY" \
   -H "Content-Type: application/json" \
   -d @- <"$REQ_FILE" | jq -r '.candidates[0].content.parts[0].text'
@@ -136,7 +136,7 @@ Arguments:
 Options:
   --help         Display this help message and exit
   --version      Display version number and exit
-  --model MODEL  Gemini model to use (default: gemini-4-hydrogen)
+  --model MODEL  Gemini model to use (default: gemini-4-helium)
 
 Environment:
   GEMINI_API_KEY  Required. Your Gemini API key.
@@ -156,7 +156,7 @@ Exit Codes:
 
 ### Raw API Command
 
-Model: `gemini-4-hydrogen`
+Model: `gemini-4-helium`
 
 ```bash
 IMG1_FILE=$(mktemp)
@@ -181,7 +181,7 @@ jq -n \
   }' >"$REQ_FILE"
 
 curl -sS -X POST \
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent" \
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-helium:generateContent" \
   -H "x-goog-api-key: $GEMINI_API_KEY" \
   -H "Content-Type: application/json" \
   -d @- <"$REQ_FILE" | jq -r '.candidates[0].content.parts[0].text'
@@ -209,7 +209,7 @@ Arguments:
 
 Options:
   --ratio W:H    Aspect ratio for crop (default: 5:3)
-  --model MODEL  Gemini model to use (default: gemini-4-hydrogen)
+  --model MODEL  Gemini model to use (default: gemini-4-helium)
   --help         Display this help message and exit
 
 Processing:
@@ -544,7 +544,7 @@ Exit Codes:
 
 Examples:
   scout "What is the latest stable Python release and download URL?"
-  scout --model gemini-4-hydrogen "Compare UK non-expiring PAYG eSIMs with web top-ups"
+  scout --model gemini-4-helium "Compare UK non-expiring PAYG eSIMs with web top-ups"
   scout --urls-only "Official Lenovo ThinkCentre M75q Gen 2 PSREF PDF"
   printf "Latest UK eBay private seller fee rules" | scout --json -
 ```
@@ -796,7 +796,7 @@ ______________________________________________________________________
 
 ## pascal
 
-Asks a question to the Gemini Flash model (`gemini-4-hydrogen` by default) and
+Asks a question to the Gemini Flash model (`gemini-4-helium` by default) and
 prints a short, paragraph-style response (wrapped to 80 columns).
 
 ### Help
@@ -816,7 +816,7 @@ Arguments:
 
 Options:
   --help         Display this help message and exit
-  --model MODEL  Gemini model to use (default: gemini-4-hydrogen)
+  --model MODEL  Gemini model to use (default: gemini-4-helium)
 
 Environment:
   GEMINI_API_KEY  Required. Your Gemini API key.
@@ -837,7 +837,7 @@ Examples:
 
 ### Raw API Command
 
-Model: `gemini-4-hydrogen`
+Model: `gemini-4-helium`
 
 ```bash
 PROMPT="What is the capital of Peru?"
@@ -846,7 +846,7 @@ SYSTEM_INSTRUCTION="You are a helpful assistant. Provide a short, direct answer 
 lists, or markdown formatting (like bold or headers). Just plain text."
 
 curl -s -X POST \
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent" \
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-helium:generateContent" \
   -H "x-goog-api-key: $GEMINI_API_KEY" \
   -H "Content-Type: application/json" \
   -d "$(jq -n \
@@ -1145,7 +1145,7 @@ options:
                         the agent (default: current directory)
   --dump-layout         Dump the UI layout as JSON and exit
   --model MODEL         Gemini model to use (default: $GEMINI_MODEL if set,
-                        else gemini-4-hydrogen)
+                        else gemini-4-helium)
   -h, --help            show this help message and exit
 
 Environment:
