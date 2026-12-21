@@ -1178,6 +1178,10 @@ function feature_links {
   xmkdir "$XDG_CONFIG_HOME/uv"
   link_overlay_path "etc/uv/uv.toml" "$XDG_CONFIG_HOME/uv/uv.toml"
 
+  heading "gemini"
+  xmkdir "$XDG_CONFIG_HOME/gemini"
+  link_overlay_path "etc/gemini/models.env" "$XDG_CONFIG_HOME/gemini/models.env"
+
   if exists bat || exists batcat; then
     heading "bat"
     xmkdir "$XDG_CONFIG_HOME/bat"
