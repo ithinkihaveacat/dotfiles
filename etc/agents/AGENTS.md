@@ -44,8 +44,8 @@ Repository instructions (`AGENTS.md`, `CLAUDE.md`) override this section.
 ## Bounded Search
 
 Never run broad `find`, `grep`, or recursive listings on large monorepos
-(`/google`), system roots (`/`, `/usr`, `/var`), or `~`. In local Git repos and
-scratch dirs, prefer `rg`, `fd`, and `git grep`; scope every `find` to a
+(`/employer`), system roots (`/`, `/usr`, `/var`), or `~`. In local Git repos
+and scratch dirs, prefer `rg`, `fd`, and `git grep`; scope every `find` to a
 subdirectory with `-maxdepth` or `timeout 30s`.
 
 ## Shell Commands for the User
