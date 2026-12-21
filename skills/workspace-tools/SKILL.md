@@ -64,7 +64,7 @@ layout, replaces any existing block of that type, and runs `direnv allow`:
 Reinstall dependencies after switching runtime versions so native modules
 rebuild for the new runtime.
 
-### Installer Gotchas
+### Runtime and Installer Gotchas
 
 - **`node-install`:** Exits non-zero if that exact version is already installed;
   check `node-install --installed` first. `node-install --default <ver>` always
@@ -76,6 +76,11 @@ rebuild for the new runtime.
   (`install.sh --with ruby`); never install the distro's `ruby-build` package,
   which is too old. Rebuild if Ruby hits a library load error after an OpenSSL
   upgrade.
+- **`uv run --script` cache misses:** If a PEP 723 script misses cached
+  dependencies in an offline or read-only sandbox, run
+  `uv sync --script <script>` or `install.sh --apply --only uv` (online, without
+  `--force`; set `UV_CACHE_DIR` to a writable scratch directory if `~/.cache/uv`
+  is read-only) instead of editing the script's shebang.
 
 ## Git Hooks (`hook`) and `.envrc` (`envrc`)
 
