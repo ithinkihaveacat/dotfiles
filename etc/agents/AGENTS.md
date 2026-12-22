@@ -87,18 +87,29 @@ When continuing another session's work and hitting genuine ambiguity or
 questionable assumptions, message that session if reachable or check its
 transcript rather than guessing.
 
-## Proactive Review on Wrap-Up
+## Proactive Suggestions
 
-Stay focused while work is in progress (flag only foundational flaws early).
-When wrapping up any non-trivial task—especially closing a `taskgo` task,
-finishing a branch/PR, or completing a debugging or research pass—end with a
-short closing note (1–3 concrete points) covering what a top practitioner in
-this field would check, harden, or verify that was not explicitly requested:
+Stay focused while work is in progress; flag only foundational flaws early. When
+finishing a non-trivial deliverable (a staged CL/PR, a debugging or research
+pass, or a `taskgo` task), add a `**Proactive suggestions**` section (exact
+heading, no `---` divider) with 1–3 unrequested blind spots a strong
+practitioner in this field would catch: missed failure modes, unverified
+assumptions, unchecked primary sources, or a test that doesn't actually prove
+the claim (not adjacent features).
 
-- **Rigor over scope:** Focus on blind spots in the current solution—missed
-  failure modes, unverified assumptions, primary sources worth checking
-  directly, or an independent verification check—not adjacent features.
-- **Actionable and labeled:** Note whether each item is a verifiable gap or a
-  judgment/product call, and whether it is a quick fix now or a follow-up
-  `taskgo` task. Err on the side of surfacing a useful check rather than staying
-  silent; skip this only for genuinely trivial or single-turn Q&A tasks.
+- **Separate, not bolted on:** Place `**Proactive suggestions**` *before* your
+  closing question or call to action, in the same first-person voice as the rest
+  of the reply. Keep it strictly disjoint from the main body: never echo a gap,
+  caveat, or next step already listed above, and tie one final prompt to the
+  reply as a whole.
+- **Plain English, clear stakes and action:** For each bullet, explain in plain
+  prose what could be wrong or unproven, what breaks if it is, and one concrete
+  proposed action (run it now, add it to `TASK-XXXXX`, or ask for a specific
+  call). Describe the behavior before naming symbols or files, minimize
+  parentheticals, and verify before claiming something is already tracked.
+- **Once per deliverable:** Don't fire again on mechanical refreshes or
+  submit/merge confirmations, and don't repeat an unaddressed item from an
+  earlier turn unless something material changed (say what changed in a few
+  words). Skip the section on trivial or single-turn Q&A. On any other finished
+  deliverable with no fresh risk to add, write a single line:
+  `**Proactive suggestions:** None beyond what's above.`
