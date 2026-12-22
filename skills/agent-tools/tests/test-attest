@@ -30,7 +30,7 @@ not_ok() {
   return 0
 }
 
-echo "1..38"
+echo "1..40"
 
 REPO="$TMP/repo"
 mkdir -p "$REPO"
@@ -805,4 +805,82 @@ $nt_req_rc == 0 && "$(jq -r .status <<<"$nt_unk")" == "missing" ]]; then
 else
   not_ok "status --nonce and require --nonce default to stored challenge target outside repo" \
     "st=$nt_st req_rc=$nt_req_rc($(cat "$TMP/ent_req")) unk=$nt_unk"
+fi
+
+# 39: sibling plugins/ next to attest auto-loads (including via symlink) without user plugins
+BUNDLE_DIR="$TMP/bundle"
+LINK_DIR="$TMP/link-bin"
+BUNDLE_WS="$TMP/bundle-ws"
+mkdir -p "$BUNDLE_DIR/plugins" "$LINK_DIR" "$BUNDLE_WS/.bvcs"
+cp "$BIN" "$BUNDLE_DIR/attest"
+chmod +x "$BUNDLE_DIR/attest"
+ln -s "$BUNDLE_DIR/attest" "$LINK_DIR/attest"
+cat >"$BUNDLE_DIR/plugins/10_shared.py" <<'PY'
+from pathlib import Path
+
+def register(api):
+    class BundledBackend(api.WorkspaceBackend):
+        name = "bundled"
+
+        def detect(self, target: Path) -> bool:
+            return (target.resolve() / ".bvcs").is_dir()
+
+        def snapshot(self, target: Path):
+            return api.Snapshot(subject="bundled:v1", root=target.resolve(), backend=self.name)
+
+    api.register_backend(BundledBackend)
+PY
+cat >"$BUNDLE_DIR/plugins/20_fallback.py" <<'PY'
+from pathlib import Path
+
+def register(api):
+    class FallbackBackend(api.WorkspaceBackend):
+        name = "fallback"
+
+        def detect(self, target: Path) -> bool:
+            return (target.resolve() / ".bvcs").is_dir()
+
+        def snapshot(self, target: Path):
+            return api.Snapshot(subject="fallback:v1", root=target.resolve(), backend=self.name)
+
+    api.register_backend(FallbackBackend)
+PY
+b_direct=$(ATTEST_PLUGINS_DIR="$TMP/empty-plugins" "$BUNDLE_DIR/attest" subject --target "$BUNDLE_WS" 2>"$TMP/eb1")
+b_link=$(env -u ATTEST_PLUGINS_DIR XDG_CONFIG_HOME="$TMP/empty-xdg" "$LINK_DIR/attest" subject --target "$BUNDLE_WS" 2>"$TMP/eb2")
+if [[ "$b_direct" == "bundled:v1" && "$b_link" == "bundled:v1" ]]; then
+  ok "sibling plugins/ directory auto-loads directly and through symlinks"
+else
+  not_ok "sibling plugins/ directory auto-loads directly and through symlinks" \
+    "direct=$b_direct($(cat "$TMP/eb1")) link=$b_link($(cat "$TMP/eb2"))"
+fi
+
+# 40: user plugin overrides bundled plugin by backend name (preserving order), and broken override keeps bundled intact
+USER_OVR="$TMP/user-override"
+mkdir -p "$USER_OVR"
+cat >"$USER_OVR/10_shared.py" <<'PY'
+from pathlib import Path
+
+def register(api):
+    class UserBundledBackend(api.WorkspaceBackend):
+        name = "bundled"
+
+        def detect(self, target: Path) -> bool:
+            return (target.resolve() / ".bvcs").is_dir()
+
+        def snapshot(self, target: Path):
+            return api.Snapshot(subject="bundled:user-v2", root=target.resolve(), backend=self.name)
+
+    api.register_backend(UserBundledBackend)
+PY
+ovr_subj=$(ATTEST_PLUGINS_DIR="$USER_OVR" "$BUNDLE_DIR/attest" subject --target "$BUNDLE_WS" 2>"$TMP/eovr")
+USER_BAD="$TMP/user-bad"
+mkdir -p "$USER_BAD"
+printf 'raise RuntimeError("bad override")\n' >"$USER_BAD/10_shared.py"
+bad_ovr_subj=$(ATTEST_PLUGINS_DIR="$USER_BAD" "$BUNDLE_DIR/attest" subject --target "$BUNDLE_WS" 2>"$TMP/ebadovr")
+if [[ "$ovr_subj" == "bundled:user-v2" && "$bad_ovr_subj" == "bundled:v1" &&
+  "$(cat "$TMP/ebadovr")" == *"failed to load plugin"* ]]; then
+  ok "user plugin overrides bundled backend by name while broken override preserves bundled backend"
+else
+  not_ok "user plugin overrides bundled backend by name while broken override preserves bundled backend" \
+    "ovr=$ovr_subj($(cat "$TMP/eovr")) bad=$bad_ovr_subj($(cat "$TMP/ebadovr"))"
 fi

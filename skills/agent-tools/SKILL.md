@@ -65,8 +65,8 @@ whole file.
 - **`attest`** — Binds cold-review attestation receipts to exact, read-only
   workspace digests (`subject`, `challenge`, `fetch`, `record`, `status`,
   `require`) without mutating `.git/index` or `.git/objects`, with pluggable
-  workspace backends under `~/.config/attest/plugins/*.py`
-  (`--plugin-template`).
+  workspace backends from sibling `plugins/*.py` and
+  `~/.config/attest/plugins/*.py` (`--plugin-template`).
   `attest challenge --predicate NAME --rubric FILE --target DIR` (`--repo`
   alias)
 - **`satisfies`** — Boolean check on `stdin`; exit code is the answer (`0` true,

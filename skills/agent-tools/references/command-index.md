@@ -909,8 +909,10 @@ Examples:
   attest status --predicate correctness-review --repo /tmp/scratch-copy
 
 Receipts live in $ATTEST_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/attest.
-Workspace backend plugins load alphabetically from $ATTEST_PLUGINS_DIR, else
-${XDG_CONFIG_HOME:-~/.config}/attest/plugins/*.py (built-in Git runs last).
+Workspace backend plugins load alphabetically from any sibling `plugins/*.py`
+beside the `attest` script first, then from $ATTEST_PLUGINS_DIR, else
+${XDG_CONFIG_HOME:-~/.config}/attest/plugins/*.py (user plugins override
+bundled ones by backend name; built-in Git runs last).
 Fingerprinting is strictly read-only. Cooperative subagent mode is a drift and
 bias guardrail rather than an adversarial security boundary; per-agent session
 IDs are compared when available to surface self-signed receipts.

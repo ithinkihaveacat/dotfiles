@@ -367,8 +367,26 @@ class PluginAPI:
             raise ValueError(
                 f"backend {type(instance).__name__} must set a non-empty 'name'"
             )
-        self._backends = [b for b in self._backends if (b.name or "").strip() != name]
+        for i, existing in enumerate(self._backends):
+            if (existing.name or "").strip() == name:
+                self._backends[i] = instance
+                return
         self._backends.append(instance)
+
+
+def bundled_plugins_dirs() -> list[Path]:
+    """Return existing sibling `plugins/` dirs (invocation path and resolved)."""
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for base in (Path(__file__).absolute().parent, Path(__file__).resolve().parent):
+        cand = base / "plugins"
+        if not cand.is_dir():
+            continue
+        resolved = cand.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            dirs.append(cand)
+    return dirs
 
 
 def plugins_dir() -> Path:
@@ -376,6 +394,16 @@ def plugins_dir() -> Path:
         return Path(override).expanduser()
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     return Path(base) / "attest" / "plugins"
+
+
+def plugin_dirs() -> list[Path]:
+    """Return bundled sibling plugin dirs before the user plugin dir."""
+    dirs = bundled_plugins_dirs()
+    seen = {d.resolve() for d in dirs}
+    user_dir = plugins_dir()
+    if user_dir.resolve() not in seen:
+        dirs.append(user_dir)
+    return dirs
 
 
 def _env_bool(name: str) -> bool:
@@ -390,8 +418,8 @@ def _invoke_plugin_register(mod: Any, api: PluginAPI) -> None:
     register(api)
 
 
-def _load_plugin_file(filepath: Path, api: PluginAPI) -> None:
-    module_name = f"attest_plugin_{filepath.stem}"
+def _load_plugin_file(filepath: Path, api: PluginAPI, *, dir_index: int = 0) -> None:
+    module_name = f"attest_plugin_{dir_index}_{filepath.stem}"
     spec = importlib.util.spec_from_file_location(module_name, filepath)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot create module spec for {filepath}")
@@ -412,14 +440,15 @@ def _load_plugin_file(filepath: Path, api: PluginAPI) -> None:
 
 
 def load_backends() -> list[WorkspaceBackend]:
-    """Load alphabetical plugin backends, with built-in GitBackend last."""
+    """Load bundled then user plugin backends alphabetically; Git runs last."""
     api = PluginAPI()
-    directory = plugins_dir()
     debug = _env_bool("ATTEST_DEBUG")
-    if directory.is_dir():
+    for dir_index, directory in enumerate(plugin_dirs()):
+        if not directory.is_dir():
+            continue
         for filepath in sorted(directory.glob("*.py")):
             try:
-                _load_plugin_file(filepath, api)
+                _load_plugin_file(filepath, api, dir_index=dir_index)
             except Exception as err:
                 print(
                     f"{PROG}: warning: failed to load plugin {filepath}: {err}",
@@ -474,9 +503,10 @@ def resolve_snapshot(target: Path, *, expected_backend: str | None = None) -> Sn
             (b for b in backends if (b.name or "").strip() == expected_backend), None
         )
         if match is None:
+            checked = ", ".join(str(d) for d in plugin_dirs())
             raise AttestError(
                 f"attest backend {expected_backend!r} is not installed "
-                f"(checked {plugins_dir()})"
+                f"(checked {checked})"
             )
         return _call_backend_snapshot(match, expanded)
     debug = _env_bool("ATTEST_DEBUG")
@@ -1195,8 +1225,10 @@ Examples:
   attest status --predicate correctness-review --repo /tmp/scratch-copy
 
 Receipts live in $ATTEST_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/attest.
-Workspace backend plugins load alphabetically from $ATTEST_PLUGINS_DIR, else
-${XDG_CONFIG_HOME:-~/.config}/attest/plugins/*.py (built-in Git runs last).
+Workspace backend plugins load alphabetically from any sibling `plugins/*.py`
+beside the `attest` script first, then from $ATTEST_PLUGINS_DIR, else
+${XDG_CONFIG_HOME:-~/.config}/attest/plugins/*.py (user plugins override
+bundled ones by backend name; built-in Git runs last).
 Fingerprinting is strictly read-only. Cooperative subagent mode is a drift and
 bias guardrail rather than an adversarial security boundary; per-agent session
 IDs are compared when available to surface self-signed receipts.
