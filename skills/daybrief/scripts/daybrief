@@ -3975,6 +3975,27 @@ class EditorBackend:
         )
 
 
+def _format_degraded_sources_footnote(sources: dict[str, Any]) -> str:
+    """Return a deterministic briefing footnote for any Stage 1 sources that errored."""
+    failed: list[tuple[str, str]] = []
+    for name, info in (sources or {}).items():
+        if not isinstance(info, dict):
+            continue
+        if info.get("status") == "error" and info.get("error"):
+            err = " ".join(redact_secret_url(str(info["error"])).split())[:140]
+            failed.append((str(name), err))
+    if not failed:
+        return ""
+    if len(failed) == 1:
+        name, err = failed[0]
+        return (
+            f"\n\n*Source issue: `{name}` failed during collection (`{err}`) "
+            "and was omitted from today's briefing.*"
+        )
+    parts = "; ".join(f"`{name}` (`{err}`)" for name, err in failed)
+    return f"\n\n*Source issues omitted from today's briefing: {parts}.*"
+
+
 def summarize_sources_for_run(sources: dict[str, Any]) -> dict[str, Any]:
     """Return a secret-free per-source health/count summary for run_attempts."""
     summary: dict[str, Any] = {}
@@ -4590,6 +4611,16 @@ class Store:
             else datetime.datetime.now(tz).date()
         )
 
+        def _collect_optional(name: str, fn: Any) -> dict[str, Any]:
+            try:
+                return fn()
+            except OfflineError:
+                raise
+            except Error as exc:
+                msg = redact_secret_url(str(exc))[:300]
+                note(f"stage 1 {name} skipped after error: {msg}")
+                return {"available": False, "status": "error", "error": msg}
+
         brands, skills_info = extract_profile_brands(cfg.private_skills)
         if _brands_out is not None:
             _brands_out.extend(brands)
@@ -4599,8 +4630,12 @@ class Store:
             else {"available": False}
         )
         cal_info = collect_calendars(cfg, ref_date, tz)
-        tripit_info = collect_tripit(cfg, ref_date, tz)
-        mail_info = ingest_mail_gateway(cfg.mail_spec, ref_date)
+        tripit_info = _collect_optional(
+            "tripit", lambda: collect_tripit(cfg, ref_date, tz)
+        )
+        mail_info = _collect_optional(
+            "mail", lambda: ingest_mail_gateway(cfg.mail_spec, ref_date)
+        )
 
         # Derive contextual keywords from active projects, calendar, trips, and mail.
         keywords: list[str] = []
@@ -4622,16 +4657,6 @@ class Store:
                 for tok in re.findall(r"[A-Za-z]{4,}", str(m_ev.get("subject") or "")):
                     if tok.lower() not in {"with", "from", "call", "meet", "event"}:
                         keywords.append(tok)
-
-        def _collect_optional(name: str, fn: Any) -> dict[str, Any]:
-            try:
-                return fn()
-            except OfflineError:
-                raise
-            except Error as exc:
-                msg = redact_secret_url(str(exc))[:300]
-                note(f"stage 1 {name} skipped after error: {msg}")
-                return {"available": False, "status": "error", "error": msg}
 
         pinboard_info = collect_pinboard(cfg.pinboard_repo, keywords[:24])
         chalk_info = _collect_optional("chalk", lambda: query_chalk(cfg, brands))
@@ -4836,6 +4861,11 @@ class Store:
                 raise Error(  # noqa: TRY301
                     "editor produced an empty deliver_verbatim_to_user"
                 )
+            degraded_note = _format_degraded_sources_footnote(
+                snapshot.get("sources") or {}
+            )
+            if degraded_note:
+                deliver_md = f"{deliver_md}{degraded_note}"
             items = raw_brief.get("items") or []
             backstage = raw_brief.get("backstage_context_for_followups_only") or {
                 "item_dossiers": [],
